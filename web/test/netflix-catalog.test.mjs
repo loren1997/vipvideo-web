@@ -78,6 +78,20 @@ test('Netflix combines TMDB popularity and scores without attributing them to Do
   assert.deepEqual(scored.items.sort((a, b) => compareQuarkItems(a, b, 'score')).map(item => item.tmdb.id), [3, 1, 2]);
 });
 
+test('Netflix Movies exclude documentaries and TV programs while retaining the Family genre', async t => {
+  const titles = [movie(1, { genre_ids: [16, 10751] }), ...[99, 10762, 10763, 10764, 10766, 10767].map((genre, index) => movie(index + 2, { genre_ids: [18, genre] }))];
+  const source = mockRequest({ countries: ['JP'], discover(url) {
+    return response(url, list(url.pathname.endsWith('/movie') ? titles : [tv(1, { genre_ids: [99] })], 1));
+  } });
+  const catalog = createNetflixCatalog({ token: TOKEN, now: () => NOW, request: source.request });
+  t.after(() => catalog.stop());
+  const listed = await settled(catalog);
+  assert.deepEqual(listed.items.map(item => item.id), ['tmdb:movie:1']);
+  assert.deepEqual(new Set(listed.facets.genres), new Set(['动画', '家庭']));
+  assert.deepEqual(catalog.item('tmdb:movie:2').genres, ['剧情', '纪录片']);
+  assert.deepEqual(catalog.browse(query({ category: 'tv' })).items.map(item => item.id), ['tmdb:tv:1']);
+});
+
 test('Netflix library unions every discovered region, excludes non-Netflix providers and paginates beyond page 25', async t => {
   const source = mockRequest({
     discover(url) {
@@ -116,6 +130,9 @@ test('Netflix library unions every discovered region, excludes non-Netflix provi
   }
   assert.equal(collected.size, 760);
   assert.ok(!collected.has('tmdb:movie:761'));
+  const whole = catalog.browse(query({ page: 26 }), { whole: true });
+  assert.deepEqual(whole.items.map(item => item.id), [...collected]);
+  assert.equal(whole.hasMore, false);
   assert.deepEqual(catalog.browse(query({ category: 'tv' })).items.map(item => item.id), ['tmdb:tv:1']);
   assert.deepEqual(catalog.browse(query({ category: 'anime' })).items.map(item => item.id), ['tmdb:tv:2']);
   assert.deepEqual(catalog.browse(query({ category: 'motion-comic' })).items.map(item => [item.id, item.seriesKey, item.seasonLabel]), [['tmdb:tv:4', undefined, undefined], ['tmdb:tv:5', '万妖图录传', '第三季']]);

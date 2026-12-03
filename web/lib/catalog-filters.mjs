@@ -20,6 +20,16 @@ export function validCountryFilter(value) {
   return typeof value === 'string' && (!value || regionNames.has(value.toLowerCase()));
 }
 
+const nonMovieGenres = new Set(['纪录片', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']);
+
+export function quarkGenreAvailable(category, genre) {
+  return category !== 'movie' || genre !== '短片' && !nonMovieGenres.has(genre);
+}
+
+export function matchesQuarkCategory(item, category) {
+  return item.category === category && (category !== 'movie' || !item.genres?.some(genre => nonMovieGenres.has(genre)));
+}
+
 export function normalizeCountries(value) {
   const names = new Set();
   for (const field of (Array.isArray(value) ? value : [value]).slice(0, 32)) {

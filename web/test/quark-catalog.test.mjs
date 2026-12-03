@@ -141,7 +141,7 @@ test('Netflix routes supported-market pages, posters and namespaced details to t
   assert.deepEqual(result.items, [item]);
   assert.deepEqual(result.coverageRegions, ['JP', 'US']);
   assert.equal(result.hasMore, true);
-  assert.deepEqual(reads, [{ category: 'movie', genre: '儿童', year: '', country: '日本', platform: 'netflix', sort: 'release', page: 26, language: 'all' }]);
+  assert.deepEqual(reads, [{ category: 'movie', genre: '', year: '', country: '日本', platform: 'netflix', sort: 'release', page: 26, language: 'all' }]);
   assert.equal(catalog.poster(id), poster);
   assert.deepEqual(await catalog.detail(id), item);
   await assert.rejects(catalog.detail('tmdb:movie:../11'), { status: 400 });
@@ -213,7 +213,7 @@ test('combined catalogue keeps a Netflix cursor through first sync and replays f
   const { catalog } = fixture(url => response({ items: [], total: 100 }, 200, url.href), {
     netflix: { browse({ page }) {
       pages.push(page);
-      return updatedAt ? { items: [{ id: `tmdb:movie:${page}`, netflix: true }], updatedAt, hasMore: true } : { items: [], syncing: true };
+      return updatedAt ? { items: [{ id: `tmdb:movie:${page}`, category: 'movie', netflix: true }], updatedAt, hasMore: true } : { items: [], syncing: true };
     } },
   });
   t.after(() => catalog.stop());
@@ -629,6 +629,41 @@ test('a film directory rejects TV records even if an upstream recommendation mix
   const { catalog } = fixture(url => response({ items: [film(), film({ id: '2', type: 'tv' })], total: 2 }, 200, url.href));
   t.after(() => catalog.stop());
   assert.deepEqual((await catalog.browse()).items.map(item => item.id), ['123456']);
+});
+
+test('Movies exclude documentaries and television programs from listings while preserving short films', async t => {
+  const short = film({ id: '1', genres: ['家庭', '短片'] });
+  const documentary = film({ id: '2', card_subtitle: '2025 / 中国大陆 / 紀錄片 / 导演' });
+  const reality = film({ id: '3', genres: ['真人秀'] });
+  const netflixId = 'tmdb:movie:100';
+  const netflixDocumentary = { id: netflixId, type: 'movie', category: 'movie', genres: ['纪录片'], releaseStatus: 'released', netflix: true };
+  const { catalog, store } = fixture(url => url.pathname.endsWith('/recommend')
+    ? response({ items: [short, documentary, reality], total: 3 }, 200, url.href) : response(documentary, 200, url.href), {
+    netflix: { browse: () => ({ items: [netflixDocumentary], hasMore: false }), item: id => id === netflixId ? netflixDocumentary : undefined },
+  });
+  t.after(() => catalog.stop());
+  const assertMovies = result => {
+    assert.deepEqual(result.items.map(item => item.id), ['1']);
+    assert.ok(result.facets.genres.includes('家庭'));
+    for (const genre of ['纪录片', '短片', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']) assert.ok(!result.facets.genres.includes(genre));
+  };
+  const ordinary = await catalog.browse({ genre: '短片' });
+  assert.equal(ordinary.genre, '');
+  assertMovies(ordinary);
+  const combined = await catalog.browseCombined({ genre: '儿童' });
+  assert.equal(combined.genre, '');
+  assertMovies(combined);
+  const coverage = new Map([['1', 'zh'], ['2', 'zh'], [netflixId, 'zh']]);
+  assertMovies(await catalog.browseCombined({ subtitles: 'zh' }, coverage));
+  assert.deepEqual((await catalog.detail('2')).genres, ['纪录片']);
+
+  const saved = JSON.parse(store.meta(CACHE_KEY));
+  for (const [, page] of saved.pages) if (page.category === 'movie') page.items.push('2');
+  store.setMeta(CACHE_KEY, JSON.stringify(saved));
+  const restored = fixture(undefined, { store });
+  t.after(() => restored.catalog.stop());
+  assertMovies(await restored.catalog.browse());
+  assert.equal(restored.calls.length, 0);
 });
 
 test('an unavailable animation feed keeps cached matching series and exposes its error until a short retry', async t => {

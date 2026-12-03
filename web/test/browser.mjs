@@ -1341,39 +1341,127 @@ try {
       await p.evaluate(hash => { location.hash = hash; }, hash);
       await p.getByRole('button', { name: `查看 ${films[99].title}`, exact: true }).waitFor();
       const pager = p.getByRole('navigation', { name: '夸克影院分页', exact: true });
+      const topPager = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true });
       const more = pager.getByRole('button', { name: '下一页', exact: true }), previous = pager.getByRole('button', { name: '上一页', exact: true });
-      assert.ok(await previous.isDisabled());
-      await more.click();
-      await p.getByRole('button', { name: `查看 ${films[199].title}`, exact: true }).waitFor();
-      const selected = p.getByRole('button', { name: `查看 ${target.title}`, exact: true });
+      const topMore = topPager.getByRole('button', { name: '下一页', exact: true });
+      const backToTop = p.getByRole('button', { name: '回到顶部', exact: true });
       const cards = p.locator('#quark-library-results .media-card');
+      const [lastCategory, top, firstCard, bottom] = await Promise.all([
+        p.locator('.category-tabs button').last().boundingBox(), topPager.boundingBox(), cards.first().boundingBox(), pager.boundingBox(),
+      ]);
+      assert.ok(top && lastCategory && firstCard && bottom && top.x >= lastCategory.x + lastCategory.width - 1
+        && Math.abs(top.y + top.height / 2 - lastCategory.y - lastCategory.height / 2) <= 2
+        && top.y + top.height <= firstCard.y && bottom.y > firstCard.y, '桌面顶部分页与分类同行靠右，底部分页仍在列表后');
+      async function assertPage(number) {
+        const label = `第 ${number} 页`;
+        assert.equal(await topPager.getByRole('status').textContent(), label);
+        assert.ok(await pager.getByText(label, { exact: true }).isVisible(), '顶底页码保持一致');
+      }
+      await assertPage(1);
+      assert.equal(await pager.getByRole('status').count(), 0, '页码变更只由顶部分页播报');
+      assert.ok(await previous.isDisabled());
+      assert.ok(await topPager.getByRole('button', { name: '上一页', exact: true }).isDisabled());
+      await topMore.click();
+      await p.getByRole('button', { name: `查看 ${films[199].title}`, exact: true }).waitFor();
+      await assertPage(2);
+      const selected = p.getByRole('button', { name: `查看 ${target.title}`, exact: true });
       await p.evaluate(() => document.addEventListener('click', event => {
         if (event.target.closest('#quark-library-results .poster-link')) window.quarkOpeningScroll = window.scrollY;
       }, true));
       for (const browserBack of [false, true]) {
         await selected.click();
-        await p.getByRole('heading', { name: target.title, exact: true }).waitFor();
+        await p.getByRole('heading', { level: 2, name: target.title, exact: true }).waitFor();
+        assert.ok(await backToTop.isHidden(), '悬浮按钮只出现在夸克影院列表');
         assert.ok(await p.evaluate(() => window.quarkOpeningScroll > 200), '从滚动后的第二批影片打开详情');
         if (browserBack) await p.goBack();
         else await p.getByRole('button', { name: '返回夸克影院', exact: true }).click();
         await p.waitForURL(`**/${hash}`);
         await until(() => selected.evaluate(el => el === document.activeElement && Math.abs(window.scrollY - window.quarkOpeningScroll) <= 2), '恢复海报焦点及打开详情前的滚动位置');
         assert.equal(await cards.count(), 100, '返回保留第二页的100部影片');
-        assert.equal(await pager.getByRole('status').textContent(), '第 2 页');
+        await assertPage(2);
         assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4'], '返回不重新请求已经加载的目录页');
       }
+      await p.setViewportSize({ width: 390, height: 844 });
+      await p.evaluate(() => window.scrollTo(0, 1200));
+      await backToTop.waitFor();
+      assert.ok(await backToTop.evaluate(button => {
+        const bounds = button.getBoundingClientRect(), nav = document.querySelector('.sidebar').getBoundingClientRect();
+        return getComputedStyle(button).position === 'fixed' && bounds.top >= 0 && bounds.bottom <= nav.top
+          && bounds.left >= 0 && bounds.right <= innerWidth && document.documentElement.scrollWidth <= innerWidth + 1;
+      }), '手机悬浮按钮位于底部导航上方，页面无横向溢出');
+      await backToTop.click();
+      const activeCategory = p.locator('.category-tabs button[aria-pressed="true"]');
+      await until(() => activeCategory.evaluate(button => Math.abs(window.scrollY) <= 2 && document.activeElement === button), '回到顶部并聚焦当前分类');
+      await backToTop.waitFor({ state: 'hidden' });
+      await assertPage(2);
+      assert.equal(await cards.count(), 100);
+      assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4'], '回到顶部保留已加载影片且不重查');
       await more.click();
       await p.getByRole('button', { name: `查看 ${films.at(-1).title}`, exact: true }).waitFor();
+      await assertPage(3);
       assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4', '5'], '返回后从原分页继续');
       assert.equal(await cards.count(), 20);
-      assert.ok(await more.isDisabled());
+      assert.ok(await more.isDisabled() && await topMore.isDisabled());
       await previous.click(); await selected.waitFor();
-      assert.equal(await pager.getByRole('status').textContent(), '第 2 页');
+      await assertPage(2);
       assert.equal(requests.length, 5, '上一页直接显示已读取影片');
       await p.getByLabel('夸克上映年份', { exact: true }).selectOption('2024');
-      await until(() => requests.at(-2)?.year === '2024' && requests.at(-2)?.page === '1' && pager.getByRole('status').textContent().then(text => text === '第 1 页'), '更改筛选后开启新目录');
+      await until(() => requests.at(-2)?.year === '2024' && requests.at(-2)?.page === '1' && topPager.getByRole('status').textContent().then(text => text === '第 1 页'), '更改筛选后开启新目录');
     });
-    console.log('PASS 夸克影院返回按钮与浏览器后退保持筛选、已加载影片、滚动和焦点，继续原分页且筛选后重新请求');
+    console.log('PASS 夸克影院顶底分页同步、手机回到顶部、返回时恢复筛选和分页以及滚动焦点');
+  }
+
+  async function verifyQuarkChronology() {
+    await withCloudFixture(async open => {
+      const { page: p } = await open({ hash: '#home' });
+      const revision = '364f2b4c-f152-42fb-acef-ddabf934713f';
+      const films = Array.from({ length: 201 }, (_, i) => {
+        const id = String(9400000 + i);
+        return { ...cloudMovie, id, key: `quark-library:${id}`, title: `上映顺序样例 ${i + 1}`, year: '2026',
+          releaseDate: new Date(Date.UTC(2026, 10, 28 - i)).toISOString().slice(0, 10), catalogOrder: [i, ''] };
+      });
+      const requests = [];
+      await p.route('**/api/quark/library?*', route => {
+        const query = new URL(route.request().url()).searchParams, page = Number(query.get('page'));
+        assert.equal(query.get('sort'), 'release');
+        requests.push({ page, revision: query.get('catalogRevision'), genre: query.get('genre') });
+        if (requests.length === 1) return route.fulfill({ json: { indexing: true, genre: '' } });
+        if (page === 3) return route.fulfill({ status: 409, json: { error: '上映时间排序的片库已更新，请重新加载。' } });
+        return route.fulfill({ json: { items: films.slice((page - 1) * 100, page * 100), hasMore: true,
+          genre: '', catalogRevision: revision, sortLabel: '按上映时间从新到旧', facets: { genres: ['剧情', '动作'], years: ['2026'] }, errors: [] } });
+      });
+      await p.evaluate(() => { location.hash = '#quark?category=movie&sort=release&genre=真人秀'; });
+      const results = p.locator('#quark-library-results'), titles = results.locator('.card-title');
+      const genre = p.getByLabel('夸克影片类型', { exact: true });
+      const top = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true });
+      const next = top.getByRole('button', { name: '下一页', exact: true });
+      const expectPage = async (page, first, end) => {
+        await top.getByText(`第 ${page} 页`, { exact: true }).waitFor();
+        assert.deepEqual(await titles.allTextContents(), films.slice(first, end).map(item => item.title));
+      };
+      await results.getByText('正在整理按上映时间排序的片库…', { exact: true }).waitFor();
+      await expectPage(1, 0, 100);
+      assert.equal(await genre.inputValue(), '');
+      assert.deepEqual(await genre.locator('option').allTextContents(), ['全部类型', '剧情', '动作'], '无效电影类型从选项与当前筛选移除');
+      assert.equal(await p.locator('.filter-note').textContent(), '按上映时间从新到旧');
+      await next.click();
+      await expectPage(2, 100, 200);
+      await next.click();
+      await results.getByText('上映时间排序的片库已更新，请重新加载。', { exact: true }).waitFor();
+      assert.ok(await next.isDisabled());
+      await expectPage(2, 100, 200);
+      assert.deepEqual(requests, [
+        { page: 1, revision: null, genre: '真人秀' },
+        { page: 1, revision: null, genre: '' },
+        { page: 2, revision, genre: '' },
+        { page: 3, revision, genre: '' },
+      ]);
+      await results.getByRole('button', { name: '重新加载', exact: true }).click();
+      await until(() => requests.length === 5, '重载从第一页请求新快照');
+      await expectPage(1, 0, 100);
+      assert.equal(requests[4].revision, null);
+    });
+    console.log('PASS 夸克影院上映排序快照准备、首次分页前排序、类型规范化及快照过期重载');
   }
 
   async function verifyQuarkMotionComics() {
@@ -1409,7 +1497,7 @@ try {
       assert.equal(await firstCard.getAttribute('data-focus-scope'), `film:${first.key}`, '按季合并后保留在先的播放标识');
       await picker.locator('summary').click();
       assert.deepEqual(await picker.getByRole('button').allTextContents(), ['第一季 · 2025', '第二季 · 2026'], '同季重复片目去重并保留不同季');
-      assert.ok(await p.getByRole('button', { name: '下一页', exact: true }).isDisabled(), '源已结束时分页禁用下一页');
+      assert.ok(await p.getByRole('navigation', { name: '夸克影院分页', exact: true }).getByRole('button', { name: '下一页', exact: true }).isDisabled(), '源已结束时分页禁用下一页');
       const tab = p.locator('.category-tabs').getByRole('button', { name: '动态漫 / AI 漫剧', exact: true });
       await tab.click();
       await p.getByRole('button', { name: `查看 ${comic.title}`, exact: true }).waitFor();
@@ -2836,7 +2924,7 @@ try {
 
     const cloud = p.locator('#quark-library-results'), pager = p.getByRole('navigation', { name: '夸克影院分页', exact: true });
     const next = pager.getByRole('button', { name: '下一页', exact: true }), previous = pager.getByRole('button', { name: '上一页', exact: true });
-    const indicator = pager.getByRole('status'), titles = cloud.locator('.card-title');
+    const indicator = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true }).getByRole('status'), titles = cloud.locator('.card-title');
     const films = Array.from({ length: 210 }, (_, index) => ({ ...cloudMovie, id: String(7900000 + index), title: `混合目录分页样例 ${index + 1}` }));
     const slices = [films.slice(0, 46), [], films.slice(44, 94), films.slice(94, 143), films.slice(143, 193), films.slice(193)];
     const requests = [], netflixCursors = [];
@@ -2961,7 +3049,7 @@ try {
     console.log('PASS 首页平台筛选与夸克混合目录字幕、年份、地区、排序及每页100部分页');
   }
   if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
-  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkMotionComics(); }
+  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
   else if (process.argv.includes('--quark-web-fallback-only')) await verifyQuarkAutomaticWebFallback();
@@ -3949,6 +4037,7 @@ try {
   await verifyQuarkPictureReadiness();
   await verifyQuarkPublicSearch();
   await verifyQuarkReturnState();
+  await verifyQuarkChronology();
   await verifyQuarkMotionComics();
   await verifyCatalogFilters();
   await verifyQuarkSearchRetry();

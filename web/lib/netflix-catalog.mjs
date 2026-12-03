@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, motionComicTitle, normalizeCountries } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, motionComicTitle, normalizeCountries, quarkGenreAvailable } from './catalog-filters.mjs';
 import { request as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
@@ -332,7 +332,7 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
   }
 
   return {
-    browse(values) {
+    browse(values, { whole = false } = {}) {
       shutdown.signal.throwIfAborted();
       const at = snapshot?.at;
       const expired = at === undefined || now() - at >= DAY;
@@ -343,8 +343,8 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       const matching = [], language = catalogLanguage(values.language);
       const genres = new Set(), years = new Set(), countries = new Set(), languages = new Set();
       for (const item of current?.items.values() || []) {
-        if (item.category !== values.category) continue;
-        for (const genre of item.genres) genres.add(genre);
+        if (!matchesQuarkCategory(item, values.category)) continue;
+        for (const genre of item.genres) if (quarkGenreAvailable(values.category, genre)) genres.add(genre);
         if (values.genre && !item.genres.includes(values.genre)) continue;
         const inYear = !values.year || item.year === values.year, inCountry = !values.country || item.countries.includes(values.country);
         if (inCountry && inYear && item.language) languages.add(item.language);
@@ -361,7 +361,7 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       matching.sort((a, b) => compareQuarkItems(a, b, values.sort, 'tmdb') || a.id.localeCompare(b.id));
       const start = (values.page - 1) * PAGE_SIZE;
       const sortLabel = values.sort === 'score' ? 'TMDB 高分优先' : values.sort === 'release-score' ? 'TMDB 热度与评分综合排序' : '上映时间优先';
-      return { ...values, items: structuredClone(matching.slice(start, start + PAGE_SIZE)), total: matching.length, hasMore: start + PAGE_SIZE < matching.length,
+      return { ...values, items: whole ? matching : structuredClone(matching.slice(start, start + PAGE_SIZE)), total: matching.length, hasMore: !whole && start + PAGE_SIZE < matching.length,
         facets: { genres: [...genres].sort((a, b) => a.localeCompare(b, 'zh-CN')), years: [...years].sort().reverse(),
           countries: [...countries].sort((a, b) => a.localeCompare(b, 'zh-CN')), languages: [...languages].sort() },
         errors: accessToken ? warning ? [warning] : [] : ['请先在 NAS 配置 TMDB API Read Access Token。'], unconfigured: !accessToken,
