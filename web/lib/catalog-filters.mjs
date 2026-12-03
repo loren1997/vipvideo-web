@@ -20,6 +20,25 @@ export function validCountryFilter(value) {
   return typeof value === 'string' && (!value || regionNames.has(value.toLowerCase()));
 }
 
+export const QUARK_COUNTRIES = Object.freeze(['中国', '美国', '日本', '韩国', '泰国', '印度', '英国', '法国', '德国', '加拿大', '西班牙', '意大利', '澳大利亚', '其他']);
+const chinaRegions = new Set(Object.values(display));
+
+function quarkCountryBucket(region) {
+  if (region) return chinaRegions.has(region) ? '中国' : QUARK_COUNTRIES.includes(region) ? region : '其他';
+}
+
+export function normalizeQuarkCountry(value = '') {
+  if (typeof value !== 'string') return undefined;
+  const label = value.normalize('NFKC').trim().toLowerCase();
+  if (!label) return '';
+  if (['其他', '其它', 'other'].includes(label)) return '其他';
+  return quarkCountryBucket(regionNames.get(label));
+}
+
+export function matchesQuarkCountry(countries, country) {
+  return country === '' || Boolean(country && countries?.some(credit => typeof credit === 'string' && quarkCountryBucket(regionNames.get(credit.toLowerCase())) === country));
+}
+
 const nonMovieGenres = new Set(['纪录片', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']);
 const quarkMovieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
 
@@ -140,18 +159,20 @@ export function catalogLanguage(value) {
   return languageAliases.get(label) || (/^[a-z]{2,3}$/.test(label) && !unknownLanguages.has(label) ? label : '');
 }
 
-// Normalize provider ranks to the same scale as catalog ratings.
+// Normalize popularity ranks so catalogue providers can be compared.
 export const catalogPopularity = rank => 10 / Math.sqrt(1 + rank / 10);
 
 const premiere = ({ releaseDate, year = '' }) => releaseDate && (!year || releaseDate.slice(0, 4) <= year) ? releaseDate : year;
-const combinedRating = item => (item.catalogPopularity ?? 0) + (item.douban?.score ?? item.tmdb?.score ?? 0);
+const releaseYear = item => [String(item.year ?? ''), item.releaseDate?.slice(0, 4)].find(year => /^[1-9]\d{3}$/.test(year)) || '';
 
 export function quarkItemOrder(item, sort, scoreProvider = 'douban') {
-  return [sort === 'score' ? item[scoreProvider]?.score ?? -1 : sort === 'release-score' ? combinedRating(item) : 0, premiere(item)];
+  const rank = sort === 'score' ? item[scoreProvider]?.score ?? -1 : sort === 'release-score' || sort === 'latest-hot' ? item.catalogPopularity ?? 0 : 0;
+  return [rank, premiere(item)];
 }
 
 export function compareQuarkItems(a, b, sort, scoreProvider = 'douban') {
   const [aRank, aDate] = quarkItemOrder(a, sort, scoreProvider), [bRank, bDate] = quarkItemOrder(b, sort, scoreProvider);
+  if (sort === 'latest-hot') return releaseYear(b).localeCompare(releaseYear(a)) || bRank - aRank || bDate.localeCompare(aDate);
   return bRank - aRank || bDate.localeCompare(aDate);
 }
 

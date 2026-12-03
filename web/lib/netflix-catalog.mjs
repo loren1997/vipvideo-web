@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, motionComicTitle, normalizeCountries, quarkGenreAvailable, quarkGenreFacets } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, motionComicTitle, normalizeCountries, normalizeQuarkCountry, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets } from './catalog-filters.mjs';
 import { request as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
@@ -341,30 +341,30 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       const current = visible(), provisional = !snapshot && !!current;
       const syncProgress = progress || (checkpoint && { completed: checkpoint.coverageRegions.length, total: checkpoint.targetRegions.length });
       const matching = [], language = catalogLanguage(values.language);
+      const country = normalizeQuarkCountry(values.country);
       const selectedGenre = NETFLIX_GENRES.has(values.genre) && !quarkGenreAvailable(values.category, values.genre) ? '' : values.genre;
-      const genres = new Set(), years = new Set(), countries = new Set(), languages = new Set();
+      const genres = new Set(), years = new Set(), languages = new Set();
       for (const item of current?.items.values() || []) {
         if (!matchesQuarkCategory(item, values.category)) continue;
         if (values.category !== 'movie') for (const genre of item.genres) genres.add(genre);
         if (selectedGenre && !item.genres.includes(selectedGenre)) continue;
-        const inYear = !values.year || item.year === values.year, inCountry = !values.country || item.countries.includes(values.country);
+        const inYear = !values.year || item.year === values.year, inCountry = matchesQuarkCountry(item.countries, country);
         if (inCountry && inYear && item.language) languages.add(item.language);
         if (language && item.language !== language) continue;
         if (inCountry && item.year) years.add(item.year);
-        if (inYear) for (const country of item.countries) countries.add(country);
         if (inCountry && inYear) matching.push(item);
       }
-      if (values.sort === 'release-score') {
+      if (values.sort === 'release-score' || values.sort === 'latest-hot') {
         matching.sort((a, b) => (b.tmdb.popularity ?? -1) - (a.tmdb.popularity ?? -1) || b.tmdb.votes - a.tmdb.votes
           || compareQuarkItems(a, b, 'release') || a.id.localeCompare(b.id));
         for (let rank = 0; rank < matching.length; rank++) matching[rank] = { ...matching[rank], catalogPopularity: catalogPopularity(rank) };
       }
       matching.sort((a, b) => compareQuarkItems(a, b, values.sort, 'tmdb') || a.id.localeCompare(b.id));
       const start = (values.page - 1) * PAGE_SIZE;
-      const sortLabel = values.sort === 'score' ? 'TMDB 高分优先' : values.sort === 'release-score' ? 'TMDB 热度与评分综合排序' : '上映时间优先';
-      return { ...values, genre: selectedGenre, items: whole ? matching : structuredClone(matching.slice(start, start + PAGE_SIZE)), total: matching.length, hasMore: !whole && start + PAGE_SIZE < matching.length,
+      const sortLabel = { score: 'TMDB 高分优先', 'release-score': '按 TMDB 热度排序', 'latest-hot': '按上映年份从新到旧，同年按热度排序' }[values.sort] || '上映时间优先';
+      return { ...values, genre: selectedGenre, country, items: whole ? matching : structuredClone(matching.slice(start, start + PAGE_SIZE)), total: matching.length, hasMore: !whole && start + PAGE_SIZE < matching.length,
         facets: { genres: quarkGenreFacets(values.category, [...genres].sort((a, b) => a.localeCompare(b, 'zh-CN'))), years: [...years].sort().reverse(),
-          countries: [...countries].sort((a, b) => a.localeCompare(b, 'zh-CN')), languages: [...languages].sort() },
+          countries: [...QUARK_COUNTRIES], languages: [...languages].sort() },
         errors: accessToken ? warning ? [warning] : [] : ['请先在 NAS 配置 TMDB API Read Access Token。'], unconfigured: !accessToken,
         unavailable: !!accessToken && !current && !job, syncing: !!job, ...(syncProgress ? { syncProgress: { ...syncProgress } } : {}),
         stale: !!snapshot && expired, provisional, coverageRegions: [...(current?.coverageRegions || [])], updatedAt: current?.at, attribution: ATTRIBUTION, sortLabel,

@@ -59,7 +59,7 @@ test('catalog languages normalize Chinese audio aliases independently of product
   for (const raw of ['中文字幕', '中国大陆', 'unknown', 'und', 'all', '']) assert.equal(catalogLanguage(raw), '');
 });
 
-test('Netflix combines TMDB popularity and scores without attributing them to Douban', async t => {
+test('Netflix orders TMDB popularity separately from ratings and premieres', async t => {
   const titles = [movie(1, { release_date: '2025-02-01', vote_average: 8.7, popularity: 600 }),
     movie(2, { release_date: '2025-01-01', vote_average: 9, popularity: 2 }),
     movie(3, { release_date: '2025-06-01', vote_average: 8, popularity: 20 })];
@@ -68,8 +68,8 @@ test('Netflix combines TMDB popularity and scores without attributing them to Do
   t.after(() => catalog.stop());
   const ids = result => result.items.map(item => item.tmdb.id);
   const popular = await settled(catalog);
-  assert.deepEqual(ids(popular), [1, 2, 3]);
-  assert.match(popular.sortLabel, /TMDB 热度与评分/);
+  assert.deepEqual(ids(popular), [1, 3, 2]);
+  assert.match(popular.sortLabel, /TMDB 热度排序/);
   const scored = catalog.browse(query({ sort: 'score' }));
   assert.deepEqual(ids(scored), [2, 1, 3]);
   assert.match(scored.sortLabel, /TMDB 高分/);
@@ -97,6 +97,25 @@ test('Netflix Movies exclude documentaries and TV programs while retaining the F
   assert.deepEqual(youth.facets.genres, listed.facets.genres);
   assert.deepEqual(catalog.item('tmdb:movie:2').genres, ['剧情', '纪录片']);
   assert.deepEqual(catalog.browse(query({ category: 'tv' })).items.map(item => item.id), ['tmdb:tv:1']);
+});
+
+test('Netflix country facets preserve source credits and respect Quark country buckets', async t => {
+  const titles = [movie(1, { origin_country: ['HK'] }), movie(2, { origin_country: ['TW', 'BR'] }), movie(3, { origin_country: ['MO'] }),
+    movie(4, { origin_country: ['CN'] }), movie(5, { origin_country: ['FR', 'NZ'] }), movie(6, { origin_country: ['ZZ'] })];
+  const source = mockRequest({ countries: ['JP'], discover(url) {
+    return response(url, list(url.pathname.endsWith('/movie') ? titles : [], 1));
+  } });
+  const catalog = createNetflixCatalog({ token: TOKEN, now: () => NOW, request: source.request });
+  t.after(() => catalog.stop());
+  const all = await settled(catalog);
+  assert.deepEqual(all.facets.countries, ['中国', '美国', '日本', '韩国', '泰国', '印度', '英国', '法国', '德国', '加拿大', '西班牙', '意大利', '澳大利亚', '其他']);
+  const ids = result => result.items.map(item => item.tmdb.id).sort();
+  const china = catalog.browse(query({ country: '台灣' }));
+  assert.equal(china.country, '中国');
+  assert.deepEqual(ids(china), [1, 2, 3, 4]);
+  assert.deepEqual(new Set(china.items.find(item => item.tmdb.id === 2).countries), new Set(['中国台湾', '巴西']));
+  assert.deepEqual(ids(catalog.browse(query({ country: '其他' }))), [2, 5]);
+  assert.deepEqual(ids(catalog.browse(query({ country: 'FR' }))), [5]);
 });
 
 test('Netflix library unions every discovered region, excludes non-Netflix providers and paginates beyond page 25', async t => {

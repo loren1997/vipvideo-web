@@ -14,6 +14,7 @@ const ORIGIN = 'https://m.douban.com';
 const CACHE_KEY = 'quark-library-douban-v1';
 const HOUR = 3600000;
 const movieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
+const quarkCountries = ['中国', '美国', '日本', '韩国', '泰国', '印度', '英国', '法国', '德国', '加拿大', '西班牙', '意大利', '澳大利亚', '其他'];
 function memoryStore() {
   const values = new Map();
   return { values, meta: key => values.get(key), setMeta: (key, value) => values.set(key, value) };
@@ -63,7 +64,7 @@ test('official public catalog supplies posters, scores and metadata without sour
   assert.equal(result.hasMore, false);
   assert.deepEqual(result.facets.genres, movieGenres);
   assert.deepEqual(result.facets.years, ['2025']);
-  assert.deepEqual(result.facets.countries, ['中国大陆']);
+  assert.deepEqual(result.facets.countries, quarkCountries);
   assert.equal(calls[0].url.origin, ORIGIN);
   assert.equal(calls[0].url.pathname, '/rexxar/api/v2/movie/recommend');
   assert.equal(calls[0].url.searchParams.get('sort'), 'U');
@@ -122,7 +123,7 @@ test('facets follow released upstream pages, normalized co-productions and the c
   assert.deepEqual((await catalog.browse()).facets.years, ['2025']);
   const second = await catalog.browse({ page: 2 });
   assert.deepEqual(second.facets.years, ['2025', '1990']);
-  assert.deepEqual(new Set(second.facets.countries), new Set(['中国大陆', '美国', '法国']));
+  assert.deepEqual(second.facets.countries, quarkCountries);
   assert.deepEqual((await catalog.browse({ page: 2, country: '美国' })).items.map(i => i.id), ['2']);
   at += HOUR + 1; firstYear = '2024';
   assert.deepEqual((await catalog.browse()).facets.years, ['2024']);
@@ -148,6 +149,68 @@ test('Netflix routes supported-market pages, posters and namespaced details to t
   await assert.rejects(catalog.detail('tmdb:movie:../11'), { status: 400 });
   await assert.rejects(catalog.browse({ page: 26 }), { status: 400 });
   assert.equal(calls.length, 0);
+});
+
+test('Quark country buckets share grouped Douban reads and keep credited co-productions in every matching bucket', async t => {
+  const rows = [film({ id: '1', countries: ['CN'] }), film({ id: '2', countries: ['HK'] }), film({ id: '3', countries: ['台湾'] }),
+    film({ id: '4', countries: ['MO'] }), film({ id: '5', countries: ['FR'], production_countries: [{ iso_3166_1: 'NZ' }] }),
+    film({ id: '6', countries: ['SE'] }), film({ id: '7', countries: ['ZZ'], card_subtitle: '2025 / 未知 / 剧情' })];
+  const { catalog, calls } = fixture(url => response({ items: rows, total: rows.length }, 200, url.href));
+  t.after(() => catalog.stop());
+  const ids = result => result.items.map(item => item.id).sort();
+  const all = await catalog.browse({ sort: 'release-score' });
+  assert.deepEqual(all.facets.countries, quarkCountries);
+  assert.deepEqual(ids(all), ['1', '2', '3', '4', '5', '6', '7']);
+  for (const alias of ['中国', 'CN', '香港', 'Taiwan', '澳门']) {
+    const china = await catalog.browse({ country: alias, sort: 'release-score' });
+    assert.equal(china.country, '中国');
+    assert.deepEqual(ids(china), ['1', '2', '3', '4']);
+    assert.deepEqual(china.items.find(item => item.id === '2').countries, ['中国香港']);
+  }
+  for (const alias of ['其他', '其它', 'Sweden']) {
+    const other = await catalog.browse({ country: alias, sort: 'release-score' });
+    assert.equal(other.country, '其他');
+    assert.deepEqual(ids(other), ['5', '6']);
+    assert.deepEqual(other.items.find(item => item.id === '5').countries, ['法国', '新西兰']);
+  }
+  assert.equal(calls.length, 1, 'grouped filters reuse the unfiltered candidate page');
+  assert.equal(calls[0].url.searchParams.get('tags'), '');
+  const france = await catalog.browse({ country: 'France', sort: 'release-score' });
+  assert.deepEqual(ids(france), ['5']);
+  assert.equal(france.country, '法国');
+  assert.equal(calls.filter(({ url }) => url.pathname.endsWith('/recommend')).at(-1).url.searchParams.get('tags'), '法国');
+});
+
+test('Combined Quark country buckets filter both sources and reuse cached chronological lists', async t => {
+  const hk = film({ id: '1', countries: ['HK'], pubdate: ['2025-01-01'] });
+  const jp = film({ id: '2', countries: ['JP'], pubdate: ['2025-03-01'] });
+  const other = film({ id: '3', countries: ['BR'], pubdate: ['2025-05-01'] });
+  const movie = (id, countries) => ({ id: `tmdb:movie:${id}`, category: 'movie', type: 'movie', title: '奈飞电影', year: '2025',
+    genres: ['剧情'], countries, releaseDate: '2025-02-01', releaseStatus: 'released', netflix: true });
+  const rows = [movie(4, ['中国台湾', '新西兰']), movie(5, ['美国']), movie(6, [])];
+  const { catalog, calls } = fixture(url => response({ items: [hk, jp, other], total: 3 }, 200, url.href), {
+    netflix: { browse: () => ({ items: rows, hasMore: false }), item: id => rows.find(item => item.id === id) },
+  });
+  t.after(() => catalog.stop());
+  const ids = result => result.items.map(item => item.id).sort();
+  const mixed = await catalog.browseCombined({ country: 'HK', sort: 'release-score' });
+  assert.equal(mixed.country, '中国');
+  assert.deepEqual(ids(mixed), ['1', 'tmdb:movie:4']);
+  assert.deepEqual(mixed.facets.countries, quarkCountries);
+  const coverage = new Map(['1', '2', '3', ...rows.map(item => item.id)].map(id => [id, 'zh']));
+  const legacy = await catalog.browseCombined({ country: '其他', sort: 'release', subtitles: 'zh' }, coverage);
+  assert.deepEqual(ids(legacy), ['3', 'tmdb:movie:4']);
+  assert.deepEqual(legacy.facets.countries, quarkCountries);
+
+  let chronological = await catalog.browseCombined({ country: '中国', sort: 'release' });
+  for (let attempt = 0; chronological.indexing && attempt < 100; attempt++) {
+    assert.deepEqual(chronological.facets.countries, quarkCountries);
+    await new Promise(resolve => setImmediate(resolve));
+    chronological = await catalog.browseCombined({ country: '中国', sort: 'release' });
+  }
+  assert.deepEqual(chronological.items.map(item => item.id), ['tmdb:movie:4', '1']);
+  assert.deepEqual(ids(await catalog.browseCombined({ country: '其他', sort: 'release' })), ['3', 'tmdb:movie:4']);
+  assert.equal(calls.length, 1, 'chronological country groups reuse the same unfiltered index');
 });
 
 test('audio language uses verified detail rather than translated titles, country or candidate tags', async t => {
@@ -287,7 +350,7 @@ test('an upgrade keeps regular catalog pages and ignores old tag-only Netflix pa
   }
 });
 
-test('Quark orders ratings, actual premieres and recent popularity with ratings independently', async t => {
+test('Quark orders ratings, actual premieres and recent popularity independently', async t => {
   const entries = [film({ id: '1', year: '2026', pubdate: ['2026-02-01'], rating: { value: 8.7, count: 100 } }),
     film({ id: '4', year: '2026', pubdate: ['2027-01-01(重映)'], rating: { value: 0, count: 0 } }),
     film({ id: '3', year: '2026', pubdate: ['2026-06-01'], rating: { value: 8.2, count: 200 } }),
@@ -297,9 +360,9 @@ test('Quark orders ratings, actual premieres and recent popularity with ratings 
   assert.deepEqual((await catalog.browse({ sort: 'release' })).items.map(item => item.id), ['3', '1', '4', '2']);
   assert.deepEqual((await catalog.browse({ sort: 'score' })).items.map(item => item.id), ['2', '1', '3', '4']);
   const popular = await catalog.browse({ sort: 'release-score' });
-  assert.deepEqual(popular.items.map(item => item.id), ['1', '2', '3', '4']);
-  assert.equal(popular.items[3].douban.score, null);
-  assert.match(popular.sortLabel, /近期热度与评分/);
+  assert.deepEqual(popular.items.map(item => item.id), ['1', '4', '3', '2']);
+  assert.equal(popular.items[1].douban.score, null);
+  assert.match(popular.sortLabel, /近期热度排序/);
   assert.deepEqual(calls.map(({ url }) => url.searchParams.get('sort')), ['U', 'S', 'U']);
   const restarted = fixture(() => assert.fail('persisted heat should be reused'), { store });
   t.after(() => restarted.catalog.stop());
