@@ -21,9 +21,14 @@ export function validCountryFilter(value) {
 }
 
 const nonMovieGenres = new Set(['纪录片', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']);
+const quarkMovieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
 
 export function quarkGenreAvailable(category, genre) {
-  return category !== 'movie' || genre !== '短片' && !nonMovieGenres.has(genre);
+  return category !== 'movie' || quarkMovieGenres.includes(genre);
+}
+
+export function quarkGenreFacets(category, genres = []) {
+  return category === 'movie' ? [...quarkMovieGenres] : genres;
 }
 
 export function matchesQuarkCategory(item, category) {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { request as networkRequest, readText } from './network.mjs';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, quarkGenreAvailable, quarkItemOrder, shortDramaGenre, validCountryFilter } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, quarkGenreAvailable, quarkGenreFacets, quarkItemOrder, shortDramaGenre, validCountryFilter } from './catalog-filters.mjs';
 import { isNetflixId, NETFLIX_GENRES } from './netflix-catalog.mjs';
 
 const ORIGIN = 'https://m.douban.com';
@@ -19,6 +19,7 @@ const CATEGORY_NAME = { movie: '电影', tv: '电视剧', anime: '动漫', 'moti
 const markComic = item => Object.assign(item, { category: 'motion-comic', typeName: CATEGORY_NAME['motion-comic'] });
 const POSTER_HOSTS = new Set(['img1.doubanio.com', 'img2.doubanio.com', 'img3.doubanio.com', 'img5.doubanio.com', 'img9.doubanio.com']);
 const GENRES = ['剧情', '喜剧', '爱情', '动作', '科幻', '动画', '悬疑', '犯罪', '惊悚', '恐怖', '冒险', '奇幻', '家庭', '历史', '战争', '传记', '音乐', '歌舞', '武侠', '古装', '运动', '灾难', '西部', '纪录片', '短片', '真人秀', '脱口秀'];
+const supportsDoubanGenre = genre => !genre || genre === '青春' || GENRES.includes(genre);
 const ADULT = /^(?:情色|色情|成人|伦理|倫理|三级|三級|限制级|限制級|里番|裏番|hentai|r-?18\+?)$/i;
 const failure = (message, status = 502) => Object.assign(new Error(message), { status });
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -54,8 +55,9 @@ function metadata(raw, detailed = false, now = Date.now(), confirmedComic = fals
   if (!id || !title || raw.is_restrictive === true) return null;
   const parts = Array.isArray(raw.genres) ? raw.genres.map(value => text(value, 40)) : (subtitle.split(' / ')[2] || '').split(/\s+/);
   if (parts.some(value => ADULT.test(value))) return null;
-  const genres = [...new Set(parts.map(value => /^[纪紀][录錄](?:片)?$/u.test(value) ? '纪录片' : value).filter(value => GENRES.includes(value)))];
   const tags = Array.isArray(raw.tags) ? raw.tags.slice(0, 24).map(tag => tag?.name || tag?.title || tag) : [];
+  const genres = [...new Set(parts.map(value => /^[纪紀][录錄](?:片)?$/u.test(value) ? '纪录片' : value).filter(value => GENRES.includes(value)))];
+  if (raw.type === 'movie' && (parts.includes('青春') || tags.includes('青春'))) genres.push('青春');
   const animated = genres.includes('动画');
   const comic = confirmedComic || motionComicTitle(title) || motionComicTitle(raw.original_title) || motionComicTags([...parts, ...tags], animated)
     || animated && (parts.some(shortDramaGenre) || [title, raw.original_title].some(knownMotionComicSeries));
@@ -165,6 +167,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     const old = subjects.get(item.id);
     const merged = !detailed && old?.detailed ? { ...old.item, poster: item.poster || old.item.poster, douban: item.douban.score === null ? old.item.douban : item.douban } : item;
     if (item.category === 'motion-comic' && merged.type === 'series') markComic(merged);
+    if (merged.type === 'movie' && !merged.genres.includes('青春') && (item.genres.includes('青春') || old?.item.genres.includes('青春'))) merged.genres = [...merged.genres, '青春'];
     if (old && old.at + 6 * HOUR > now()) {
       if (!merged.countries.length) merged.countries = item.countries.length ? item.countries : old.item.countries;
       if (!merged.languages?.length) merged.languages = item.languages?.length ? item.languages : old.item.languages ?? item.languages;
@@ -370,11 +373,13 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
   function filters(options) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw failure('夸克影院筛选条件无效', 400);
     const category = options.category || 'movie', year = String(options.year || ''), sort = options.sort || 'release', page = Number(options.page ?? 1);
-    const genre = quarkGenreAvailable(category, options.genre) ? options.genre || '' : '';
+    const requestedGenre = options.genre || '';
+    const obsolete = category === 'movie' && !quarkGenreAvailable(category, requestedGenre) && (GENRES.includes(requestedGenre) || NETFLIX_GENRES.has(requestedGenre));
+    const genre = obsolete ? '' : requestedGenre;
     const { country = '', platform = '', language: selectedLanguage = 'all' } = options;
     const language = selectedLanguage === 'all' ? 'all' : catalogLanguage(selectedLanguage);
     if (!validCountryFilter(country) || !['', 'netflix', 'all'].includes(platform) || !language) throw failure('夸克影院国家、平台或语言筛选条件无效', 400);
-    const validGenre = !genre || platform !== 'netflix' && GENRES.includes(genre) || platform && NETFLIX_GENRES.has(genre);
+    const validGenre = !genre || (category === 'movie' ? quarkGenreAvailable(category, genre) : platform !== 'netflix' && GENRES.includes(genre) || platform && NETFLIX_GENRES.has(genre));
     const maxPage = platform ? Math.floor(Number.MAX_SAFE_INTEGER / 30) : 25;
     if (typeof category !== 'string' || !Object.hasOwn(CATEGORY_NAME, category) || !validGenre || year && !validYear(year, now()) || !['release', 'release-score', 'score'].includes(sort) || !Number.isSafeInteger(page) || page < 1 || page > maxPage) throw failure('夸克影院筛选条件无效', 400);
     return { category, genre, year, country: normalizeCountries(country)[0] || '', platform, sort, page, language };
@@ -395,7 +400,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     const languages = [...new Set(observed.filter(item => inCountry(item) && inYear(item)).flatMap(item => item.languages ?? []))].sort();
     const years = [...new Set(observed.filter(item => inCountry(item) && inLanguage(item)).map(item => item.year).filter(year => validYear(year, now())))].sort().reverse();
     const countries = [...new Set(observed.filter(item => inYear(item) && inLanguage(item)).flatMap(item => item.countries))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
-    return { ...values, items: clone(items), hasMore: entry.hasMore, facets: { genres: GENRES.filter(genre => quarkGenreAvailable(values.category, genre)), years, countries, languages }, errors: [...errors], stale,
+    return { ...values, items: clone(items), hasMore: entry.hasMore, facets: { genres: quarkGenreFacets(values.category, [...GENRES]), years, countries, languages }, errors: [...errors], stale,
       attribution: '豆瓣公开目录', sortLabel: SORTS[values.sort][1] };
   }
 
@@ -484,7 +489,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     const { category, genre, year, country } = values;
     if (category === 'anime' || category === 'motion-comic') await refreshComicIndex();
     const items = [], deadline = Date.now() + 6500;
-    let missed = 0;
+    let missed = 0, verifiedYouth = false;
     await Promise.all([0, 1].map(async offset => {
       for (let i = offset; i < ids.length; i += 2) {
         const id = ids[i];
@@ -493,11 +498,22 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           if (!item && Date.now() < deadline) item = await catalog.detail(id);
           if (!item) { missed++; continue; }
           if (item.category === 'anime' && (comicIds.has(id) || learnedComicFamilies.has(motionComicSeriesKey(item.title)))) item = markComic({ ...item });
-          if (matchesQuarkCategory(item, category) && ['released', 'screened'].includes(item.releaseStatus) && (!genre || item.genres.includes(genre)) && (!year || item.year === year)
-            && (!country || item.countries.includes(country))) items.push(item);
+          if (!matchesQuarkCategory(item, category) || !['released', 'screened'].includes(item.releaseStatus) || year && item.year !== year || country && !item.countries.includes(country)) continue;
+          if (genre === '青春' && item.douban && !item.genres.includes(genre)) {
+            const budget = Math.min(1400, deadline - Date.now());
+            if (budget <= 0) { missed++; continue; }
+            const { tags } = await load(`youth-tags:${id}`, signal => fetchJson(`movie/${id}/tags?count=50`, AbortSignal.any([signal, AbortSignal.timeout(budget)])));
+            if (!Array.isArray(tags)) { missed++; continue; }
+            if (tags.slice(0, 50).some(tag => (tag?.name || tag?.title || tag) === genre)) {
+              item = register({ ...item, genres: [...item.genres, genre] }, subjects.get(id)?.detailed === true);
+              verifiedYouth = true;
+            }
+          }
+          if (!genre || item.genres.includes(genre)) items.push(item);
         } catch { missed++; }
       }
     }));
+    if (verifiedYouth) persist();
     return { items, facets: { years: items.map(item => item.year).filter(Boolean), countries: items.flatMap(item => item.countries) }, incomplete: missed > 0,
       unavailable: missed > 0 && missed === ids.length, errors: missed ? ['部分已核实字幕的影片目录暂不可读取，可稍后重新加载。'] : [] };
   }
@@ -513,9 +529,9 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       const feeds = [];
       if (subtitles !== 'all') feeds.push(await confirmedSubtitles(ids, values));
       else {
-        if (!genre || GENRES.includes(genre)) {
+        if (supportsDoubanGenre(genre)) {
           const { index } = releaseIndex(values);
-          if (!index) return { ...values, subtitles, indexing: true, items: [], hasMore: false };
+          if (!index) return { ...values, subtitles, indexing: true, items: [], hasMore: false, facets: { genres: quarkGenreFacets(category) } };
           const errors = [...(index.errors || [])];
           if (index.retryAt) errors.push('豆瓣目录暂未能完整刷新，已显示可用片目。');
           feeds.push({ ...index, incomplete: !!index.retryAt, errors });
@@ -538,7 +554,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         .sort((a, b) => compareQuarkItems(a, b, 'release') || a.id.localeCompare(b.id));
       const facet = name => [...new Set(feeds.flatMap(feed => feed.facets?.[name] || []))];
       view = { key, items, incomplete: feeds.some(feed => feed.incomplete), unavailable: !items.length && feeds.some(feed => feed.unavailable), errors: [...new Set(feeds.flatMap(feed => feed.errors || []))],
-        facets: { genres: [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])].filter(genre => quarkGenreAvailable(category, genre)), years: facet('years').sort().reverse(), countries: facet('countries').sort((a, b) => a.localeCompare(b, 'zh-CN')) } };
+        facets: { genres: quarkGenreFacets(category, [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])]), years: facet('years').sort().reverse(), countries: facet('countries').sort((a, b) => a.localeCompare(b, 'zh-CN')) } };
       revision = randomUUID();
     }
     retain(releaseViews, revision, view, 12);
@@ -642,6 +658,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           const id = idOf(raw.id), known = subjects.get(id);
           const item = metadata(raw, false, now(), comicIds.has(id) || known?.item.category === 'motion-comic');
           if (!item || item.releaseStatus === 'upcoming') continue;
+          // Douban indexes 青春 as a subject tag rather than a structured movie genre.
+          if (kind === 'movie' && values.genre === '青春' && !item.genres.includes('青春')) item.genres.push('青春');
           if (item.category === 'anime' && (values.category === 'motion-comic' || learnedComicFamilies.has(motionComicSeriesKey(item.title)))) markComic(item);
           entries.push({ item, hasShowFlag: typeof raw.is_show === 'boolean' });
         }
@@ -705,6 +723,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
               if (idOf(raw.id) !== item.id || raw.type !== kind) return;
               const checked = metadata(raw, true, now(), item.category === 'motion-comic');
               if (!checked) return;
+              if (item.genres.includes('青春') && !checked.genres.includes('青春')) checked.genres.push('青春');
               if (!checked.countries.length) checked.countries = item.countries;
               checked.languages ??= item.languages ?? [];
               if (checked.releaseStatus === 'unknown' && !releaseUnknown) checked.releaseStatus = item.releaseStatus;
@@ -760,7 +779,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         || options.netflixRevision !== undefined && !/^(?:\d{1,16}:[01])?$/.test(options.netflixRevision)) throw failure('奈飞片库分页参数无效', 400);
       if (subtitles === 'all') {
         const feeds = [];
-        if (page <= 25 && (!genre || GENRES.includes(genre))) feeds.push(() => catalog.browse({ ...values, platform: '' }, warm));
+        if (page <= 25 && supportsDoubanGenre(genre)) feeds.push(() => catalog.browse({ ...values, platform: '' }, warm));
         if (netflix && (!genre || NETFLIX_GENRES.has(genre))) feeds.push(async () => {
           const query = { ...values, platform: 'netflix', sort: sort === 'score' ? 'release' : sort };
           let feed = await netflix.browse({ ...query, page: netflixPage });
@@ -802,7 +821,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       items.sort((a, b) => compareQuarkItems(a, b, sort));
       const facet = key => [...new Set(groups.flatMap(feed => feed.facets?.[key] || []))];
       return { ...values, subtitles, items, hasMore, netflixPage, netflixRevision, errors: [...new Set(errors)], unavailable, ...(incomplete ? { incomplete: true } : {}),
-        facets: { genres: [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])].filter(genre => quarkGenreAvailable(category, genre)), years: facet('years'), countries: facet('countries') },
+        facets: { genres: quarkGenreFacets(category, [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])]), years: facet('years'), countries: facet('countries') },
         sortLabel: { score: '豆瓣高分优先，未收录豆瓣评分的影片排在后面', release: '按上映时间从新到旧', 'release-score': '综合近期热度和评分' }[sort] };
     },
 

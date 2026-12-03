@@ -87,7 +87,14 @@ test('Netflix Movies exclude documentaries and TV programs while retaining the F
   t.after(() => catalog.stop());
   const listed = await settled(catalog);
   assert.deepEqual(listed.items.map(item => item.id), ['tmdb:movie:1']);
-  assert.deepEqual(new Set(listed.facets.genres), new Set(['动画', '家庭']));
+  assert.deepEqual(listed.items[0].genres, ['动画', '家庭']);
+  assert.deepEqual(listed.facets.genres, ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春']);
+  const obsoleteGenre = catalog.browse(query({ genre: '家庭' }));
+  assert.equal(obsoleteGenre.genre, '');
+  assert.deepEqual(obsoleteGenre.items, listed.items);
+  const youth = catalog.browse(query({ genre: '青春' }));
+  assert.deepEqual(youth.items, []);
+  assert.deepEqual(youth.facets.genres, listed.facets.genres);
   assert.deepEqual(catalog.item('tmdb:movie:2').genres, ['剧情', '纪录片']);
   assert.deepEqual(catalog.browse(query({ category: 'tv' })).items.map(item => item.id), ['tmdb:tv:1']);
 });

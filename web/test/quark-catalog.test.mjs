@@ -13,6 +13,7 @@ import { createRequest } from '../lib/network.mjs';
 const ORIGIN = 'https://m.douban.com';
 const CACHE_KEY = 'quark-library-douban-v1';
 const HOUR = 3600000;
+const movieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
 function memoryStore() {
   const values = new Map();
   return { values, meta: key => values.get(key), setMeta: (key, value) => values.set(key, value) };
@@ -60,7 +61,7 @@ test('official public catalog supplies posters, scores and metadata without sour
   assert.deepEqual(result.errors, []);
   assert.equal(result.stale, false);
   assert.equal(result.hasMore, false);
-  assert.ok(result.facets.genres.includes('惊悚'));
+  assert.deepEqual(result.facets.genres, movieGenres);
   assert.deepEqual(result.facets.years, ['2025']);
   assert.deepEqual(result.facets.countries, ['中国大陆']);
   assert.equal(calls[0].url.origin, ORIGIN);
@@ -644,8 +645,8 @@ test('Movies exclude documentaries and television programs from listings while p
   t.after(() => catalog.stop());
   const assertMovies = result => {
     assert.deepEqual(result.items.map(item => item.id), ['1']);
-    assert.ok(result.facets.genres.includes('家庭'));
-    for (const genre of ['纪录片', '短片', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']) assert.ok(!result.facets.genres.includes(genre));
+    assert.deepEqual(result.items[0].genres, ['家庭', '短片']);
+    assert.deepEqual(result.facets.genres, movieGenres);
   };
   const ordinary = await catalog.browse({ genre: '短片' });
   assert.equal(ordinary.genre, '');
@@ -664,6 +665,49 @@ test('Movies exclude documentaries and television programs from listings while p
   t.after(() => restored.catalog.stop());
   assertMovies(await restored.catalog.browse());
   assert.equal(restored.calls.length, 0);
+});
+
+test('Movies use Douban subject tag evidence for 青春 in normal, chronological and subtitle views', async t => {
+  const youth = film({ id: '1', title: '青春片目', genres: ['剧情'] });
+  const documentary = film({ id: '2', genres: ['纪录片'] });
+  const subtitled = film({ id: '3', genres: ['爱情'] });
+  const unrelated = film({ id: '4', genres: ['动作'] });
+  const titled = [youth, documentary, subtitled, unrelated];
+  const handler = url => {
+    if (url.pathname.endsWith('/recommend')) {
+      assert.equal(url.searchParams.get('tags'), '青春');
+      return response({ items: [{ ...youth, is_released: undefined, rating: undefined }, documentary], total: 2 }, 200, url.href);
+    }
+    const id = url.pathname.split('/').at(url.pathname.endsWith('/tags') ? -2 : -1);
+    if (url.pathname.endsWith('/tags')) return response({ tags: id === '3' ? ['青春'] : ['青春剧'] }, 200, url.href);
+    return response(titled.find(item => item.id === id), 200, url.href);
+  };
+  const { catalog, store } = fixture(handler);
+  t.after(() => catalog.stop());
+  const ordinary = await catalog.browse({ genre: '青春' });
+  assert.deepEqual(ordinary.items.map(item => [item.id, item.genres]), [['1', ['剧情', '青春']]]);
+  assert.deepEqual(ordinary.facets.genres, movieGenres);
+  const restored = fixture(handler, { store });
+  t.after(() => restored.catalog.stop());
+  assert.deepEqual((await restored.catalog.browse({ genre: '青春' })).items.map(item => item.id), ['1']);
+  assert.equal(restored.calls.length, 0);
+  const coverage = new Map([['1', 'zh'], ['3', 'zh'], ['4', 'zh']]);
+  const verified = await restored.catalog.browseCombined({ genre: '青春', subtitles: 'zh' }, coverage);
+  assert.deepEqual(verified.items.map(item => item.id).sort(), ['1', '3']);
+  assert.deepEqual(verified.facets.genres, movieGenres);
+  const verifiedChronological = await restored.catalog.browseCombined({ genre: '青春', subtitles: 'zh', sort: 'release' }, coverage);
+  assert.deepEqual(verifiedChronological.items.map(item => item.id).sort(), ['1', '3']);
+  assert.deepEqual(verifiedChronological.facets.genres, movieGenres);
+
+  let chronological = await restored.catalog.browseCombined({ genre: '青春', sort: 'release' });
+  assert.equal(chronological.indexing, true);
+  assert.deepEqual(chronological.facets.genres, movieGenres);
+  for (let attempt = 0; chronological.indexing && attempt < 100; attempt++) {
+    await new Promise(resolve => setImmediate(resolve));
+    chronological = await restored.catalog.browseCombined({ genre: '青春', sort: 'release' });
+  }
+  assert.deepEqual(chronological.items.map(item => item.id), ['1']);
+  assert.deepEqual(chronological.facets.genres, movieGenres);
 });
 
 test('an unavailable animation feed keeps cached matching series and exposes its error until a short retry', async t => {

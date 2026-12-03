@@ -1415,22 +1415,27 @@ try {
     await withCloudFixture(async open => {
       const { page: p } = await open({ hash: '#home' });
       const revision = '364f2b4c-f152-42fb-acef-ddabf934713f';
+      const movieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
       const films = Array.from({ length: 201 }, (_, i) => {
         const id = String(9400000 + i);
         return { ...cloudMovie, id, key: `quark-library:${id}`, title: `上映顺序样例 ${i + 1}`, year: '2026',
-          releaseDate: new Date(Date.UTC(2026, 10, 28 - i)).toISOString().slice(0, 10), catalogOrder: [i, ''] };
+          genres: [i === 0 ? '青春' : '动作'], releaseDate: new Date(Date.UTC(2026, 10, 28 - i)).toISOString().slice(0, 10), catalogOrder: [i, ''] };
       });
       const requests = [];
       await p.route('**/api/quark/library?*', route => {
         const query = new URL(route.request().url()).searchParams, page = Number(query.get('page'));
         assert.equal(query.get('sort'), 'release');
         requests.push({ page, revision: query.get('catalogRevision'), genre: query.get('genre') });
-        if (requests.length === 1) return route.fulfill({ json: { indexing: true, genre: '' } });
+        const genre = movieGenres.includes(query.get('genre')) ? query.get('genre') : '';
+        if (requests.length === 1 || genre === '青春' && requests.filter(row => row.genre === genre).length === 1) {
+          return route.fulfill({ json: { indexing: true, genre } });
+        }
         if (page === 3) return route.fulfill({ status: 409, json: { error: '上映时间排序的片库已更新，请重新加载。' } });
-        return route.fulfill({ json: { items: films.slice((page - 1) * 100, page * 100), hasMore: true,
-          genre: '', catalogRevision: revision, sortLabel: '按上映时间从新到旧', facets: { genres: ['剧情', '动作'], years: ['2026'] }, errors: [] } });
+        const matching = genre ? films.filter(item => item.genres.includes(genre)) : films;
+        return route.fulfill({ json: { items: matching.slice((page - 1) * 100, page * 100), hasMore: page * 100 < matching.length,
+          genre, catalogRevision: revision, sortLabel: '按上映时间从新到旧', facets: { genres: movieGenres, years: ['2026'] }, errors: [] } });
       });
-      await p.evaluate(() => { location.hash = '#quark?category=movie&sort=release&genre=真人秀'; });
+      await p.evaluate(() => { location.hash = '#quark?category=movie&sort=release&genre=纪录片'; });
       const results = p.locator('#quark-library-results'), titles = results.locator('.card-title');
       const genre = p.getByLabel('夸克影片类型', { exact: true });
       const top = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true });
@@ -1442,7 +1447,8 @@ try {
       await results.getByText('正在整理按上映时间排序的片库…', { exact: true }).waitFor();
       await expectPage(1, 0, 100);
       assert.equal(await genre.inputValue(), '');
-      assert.deepEqual(await genre.locator('option').allTextContents(), ['全部类型', '剧情', '动作'], '无效电影类型从选项与当前筛选移除');
+      assert.deepEqual(await genre.locator('option').evaluateAll(options => options.map(option => [option.value, option.label, option.hidden, option.disabled])),
+        [['', '全部类型', false, false], ...movieGenres.map(value => [value, value, false, false])], '电影类型按指定顺序显示，旧类型从选项与筛选移除');
       assert.equal(await p.locator('.filter-note').textContent(), '按上映时间从新到旧');
       await next.click();
       await expectPage(2, 100, 200);
@@ -1451,7 +1457,7 @@ try {
       assert.ok(await next.isDisabled());
       await expectPage(2, 100, 200);
       assert.deepEqual(requests, [
-        { page: 1, revision: null, genre: '真人秀' },
+        { page: 1, revision: null, genre: '纪录片' },
         { page: 1, revision: null, genre: '' },
         { page: 2, revision, genre: '' },
         { page: 3, revision, genre: '' },
@@ -1460,6 +1466,11 @@ try {
       await until(() => requests.length === 5, '重载从第一页请求新快照');
       await expectPage(1, 0, 100);
       assert.equal(requests[4].revision, null);
+      await genre.selectOption('青春');
+      await results.getByText('正在整理按上映时间排序的片库…', { exact: true }).waitFor();
+      await expectPage(1, 0, 1);
+      assert.equal(await genre.inputValue(), '青春');
+      assert.deepEqual(requests.slice(5), [{ page: 1, revision: null, genre: '青春' }, { page: 1, revision: null, genre: '青春' }]);
     });
     console.log('PASS 夸克影院上映排序快照准备、首次分页前排序、类型规范化及快照过期重载');
   }

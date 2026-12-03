@@ -759,8 +759,8 @@ async function renderQuarkLibrary(params, stamp) {
         if (!current()) return;
         const errors = (data.errors || []).map(error => typeof error === 'string' ? error : error.error || error.message || '目录暂时不可用');
         if (typeof data.genre === 'string') filters.genre = data.genre;
+        filterBar.update(data.facets, nextSourcePage);
         if (data.indexing === true) {
-          filterBar.update(data.facets, nextSourcePage);
           if (indexingRetries === 0 && !pages.length) {
             const pendingIndex = node('p', '正在整理按上映时间排序的片库…', 'loading');
             pendingIndex.setAttribute('role', 'status');
@@ -773,7 +773,6 @@ async function renderQuarkLibrary(params, stamp) {
         }
         if (data.unavailable) throw new Error(errors.join('；') || '目录暂时不可用');
         if (typeof data.catalogRevision === 'string') catalogRevision = data.catalogRevision;
-        filterBar.update(data.facets, nextSourcePage);
         sortNote.textContent = data.sortLabel ? catalogRevision ? data.sortLabel : `${data.sortLabel}，排序针对当前已加载片目。` : '';
         rows = mergeQuarkCatalog(rows, (Array.isArray(data.items) ? data.items : []).map(item => ({ ...item, id: String(item.id), source: 'quark-library', category: item.category || category })), Boolean(catalogRevision));
         items = new Map((dedupeTitles ? groupQuarkTitles(rows) : rows).map(item => [cardKey(item), item]));
