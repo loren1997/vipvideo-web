@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, motionComicTitle, normalizeCountries, normalizeQuarkCountry, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets } from './catalog-filters.mjs';
 import { request as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
@@ -18,10 +18,12 @@ const GENRE = {
   12: '冒险', 14: '奇幻', 16: '动画', 18: '剧情', 27: '恐怖', 28: '动作',
   35: '喜剧', 36: '历史', 37: '西部', 53: '惊悚', 80: '犯罪', 99: '纪录片',
   878: '科幻', 9648: '悬疑', 10402: '音乐', 10749: '爱情', 10751: '家庭',
-  10752: '战争', 10759: '动作', 10762: '儿童', 10763: '新闻', 10764: '真人秀',
-  10765: '科幻', 10766: '肥皂剧', 10767: '脱口秀', 10768: '战争',
+  10752: '战争', 10759: '动作冒险', 10762: '儿童', 10763: '新闻', 10764: '真人秀',
+  10765: '科幻与奇幻', 10766: '肥皂剧', 10767: '脱口秀', 10768: '战争',
 };
-export const NETFLIX_GENRES = new Set(Object.values(GENRE));
+export const NETFLIX_GENRES = new Set(normalizeQuarkSourceGenres(Object.values(GENRE)));
+const namedGenres = new Set([...NETFLIX_GENRES, '短片', '歌舞']);
+const upcomingStatuses = new Set(['rumored', 'planned', 'in production', 'post production', 'canceled']);
 const VARIETY = new Set([10763, 10764, 10767]);
 const failure = (message, status = 502) => Object.assign(new Error(message), { status });
 const text = (value, max = 300) => typeof value === 'string' ? value.replace(/<[^>]*>|[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
@@ -45,27 +47,36 @@ function summarize(raw, kind) {
   const title = text(raw.title || raw.name) || originalTitle;
   if (!title) return null;
   const genreIds = [...new Set((Array.isArray(raw.genre_ids) ? raw.genre_ids : Array.isArray(raw.genres) ? raw.genres.map(genre => genre?.id) : []).filter(id => Number.isInteger(id) && Object.hasOwn(GENRE, id)))];
-  const releaseDate = date(raw.release_date || raw.first_air_date);
+  const enteredDate = raw.release_date || raw.first_air_date;
+  const releaseDate = date(enteredDate);
+  const enteredYear = String(raw.year || enteredDate || '');
+  const year = releaseDate.slice(0, 4) || (/^(?:18|19|20)\d{2}$/u.test(enteredYear) ? enteredYear : '');
+  const nameFields = Array.isArray(raw.genre_names) ? raw.genre_names : Array.isArray(raw.genres) ? raw.genres.map(genre => genre?.name || genre) : [];
+  const genreNames = normalizeQuarkSourceGenres(nameFields.slice(0, 40).map(value => text(value, 80))).filter(genre => namedGenres.has(genre));
+  const unreleased = raw.unreleased === true || raw.is_released === false || upcomingStatuses.has(text(raw.status).toLowerCase());
   const votes = Number.isSafeInteger(raw.vote_count) && raw.vote_count > 0 ? raw.vote_count : 0;
   const score = votes && Number.isFinite(raw.vote_average) && raw.vote_average > 0 && raw.vote_average <= 10 ? raw.vote_average : null;
   const popularity = Number.isFinite(raw.popularity) && raw.popularity >= 0 ? raw.popularity : undefined;
   const posterPath = typeof raw.poster_path === 'string' && POSTER.test(raw.poster_path) ? raw.poster_path : '';
   const countryCodes = regionCodes([...(Array.isArray(raw.origin_country) ? raw.origin_country : []), ...(Array.isArray(raw.production_countries) ? raw.production_countries.map(country => country?.iso_3166_1) : [])]);
   return { kind, id: raw.id, title, original_title: originalTitle, original_language: catalogLanguage(raw.original_language),
-    genre_ids: genreIds, release_date: releaseDate, vote_count: votes, vote_average: score, popularity, poster_path: posterPath, origin_country: countryCodes };
+    genre_ids: genreIds, ...(genreNames.length ? { genre_names: genreNames } : {}), release_date: releaseDate, year,
+    ...(unreleased ? { unreleased: true } : {}), vote_count: votes, vote_average: score, popularity, poster_path: posterPath, origin_country: countryCodes };
 }
 
 function itemOf(summary, regions) {
   const { kind, id: externalId, title, original_title: originalTitle, genre_ids: genreIds, release_date: releaseDate } = summary;
   const id = `tmdb:${kind}:${externalId}`, type = kind === 'movie' ? 'movie' : 'series';
-  const animated = genreIds.includes(16);
+  const genres = normalizeQuarkSourceGenres([...genreIds.map(genre => GENRE[genre]), ...(summary.genre_names || [])]);
+  const animated = genres.includes('动画');
   const comic = [title, originalTitle].some(motionComicTitle) || animated && [title, originalTitle].some(knownMotionComicSeries);
   const category = kind === 'movie' ? 'movie' : comic ? 'motion-comic' : animated ? 'anime'
     : genreIds.some(genre => VARIETY.has(genre)) ? 'variety' : 'tv';
   const typeName = { movie: '电影', tv: '电视剧', anime: '动漫', 'motion-comic': '漫剧', variety: '综艺' }[category];
   return { source: 'quark-library', id, key: `quark-library:${id}`, title, originalTitle, aliases: originalTitle && originalTitle !== title ? [originalTitle] : [],
-    type, typeName, category, ...(type === 'series' ? catalogSeason(title) : undefined), language: summary.original_language, year: releaseDate.slice(0, 4), releaseDate, releaseStatus: 'released', countries: normalizeCountries(summary.origin_country),
-    genres: [...new Set(genreIds.map(genre => GENRE[genre]))], netflix: true, availabilityRegions: regions,
+    type, typeName, category, ...(type === 'series' ? catalogSeason(title) : undefined), language: summary.original_language, year: summary.year, releaseDate,
+    releaseStatus: summary.unreleased ? 'upcoming' : 'released', countries: normalizeCountries(summary.origin_country),
+    genres, netflix: true, availabilityRegions: regions,
     poster: summary.poster_path ? `https://image.tmdb.org/t/p/w342${summary.poster_path}` : '',
     tmdb: { id: externalId, score: summary.vote_average, votes: summary.vote_count, popularity: summary.popularity, url: `https://www.themoviedb.org/${kind}/${externalId}`, attribution: 'TMDB' },
   };
@@ -296,6 +307,11 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
               old.regions.add(region);
               old.original_language ||= row.original_language;
               old.popularity ??= row.popularity;
+              if (row.release_date && (!old.release_date || row.release_date < old.release_date)) {
+                old.release_date = row.release_date;
+                old.year = row.year;
+                old.unreleased = row.unreleased;
+              } else old.year ||= row.year;
             } else rows.set(key, { ...row, regions: new Set([region]) });
           }
           completed.add(region);
@@ -345,9 +361,9 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       const selectedGenre = NETFLIX_GENRES.has(values.genre) && !quarkGenreAvailable(values.category, values.genre) ? '' : values.genre;
       const genres = new Set(), years = new Set(), languages = new Set();
       for (const item of current?.items.values() || []) {
-        if (!matchesQuarkCategory(item, values.category)) continue;
+        if (!matchesQuarkCategory(item, values.category) || !isQuarkReleased(item, now())) continue;
         if (values.category !== 'movie') for (const genre of item.genres) genres.add(genre);
-        if (selectedGenre && !item.genres.includes(selectedGenre)) continue;
+        if (!matchesQuarkGenre(item, selectedGenre)) continue;
         const inYear = !values.year || item.year === values.year, inCountry = matchesQuarkCountry(item.countries, country);
         if (inCountry && inYear && item.language) languages.add(item.language);
         if (language && item.language !== language) continue;
@@ -406,6 +422,12 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         if (!summary) throw failure('此 TMDB 条目不在夸克影院展示范围。', 404);
         const listed = visible()?.items.get(id);
         const item = itemOf(summary, listed?.availabilityRegions || []);
+        if (listed?.releaseDate && (!item.releaseDate || listed.releaseDate < item.releaseDate)) {
+          item.releaseDate = listed.releaseDate;
+          item.year = listed.year;
+          item.releaseStatus = listed.releaseStatus;
+        }
+        if (!isQuarkReleased(item, now())) item.releaseStatus = 'upcoming';
         item.language ||= listed?.language || '';
         const episodes = episodesOf(kind, raw);
         const overview = text(raw.overview, 1600), chinese = /\p{Script=Han}/u.test(overview);

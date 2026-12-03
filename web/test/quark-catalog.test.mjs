@@ -285,7 +285,7 @@ test('combined catalogue keeps a Netflix cursor through first sync and replays f
   const { catalog } = fixture(url => response({ items: [], total: 100 }, 200, url.href), {
     netflix: { browse({ page }) {
       pages.push(page);
-      return updatedAt ? { items: [{ id: `tmdb:movie:${page}`, category: 'movie', netflix: true }], updatedAt, hasMore: true } : { items: [], syncing: true };
+      return updatedAt ? { items: [{ id: `tmdb:movie:${page}`, category: 'movie', releaseStatus: 'released', netflix: true }], updatedAt, hasMore: true } : { items: [], syncing: true };
     } },
   });
   t.after(() => catalog.stop());
@@ -378,18 +378,23 @@ test('Quark orders ratings, actual premieres and recent popularity independently
 });
 
 test('default catalog excludes announced future titles but keeps genuinely released unrated films', async t => {
-  const time = Date.UTC(2026, 9, 14), unrated = { count: 0, value: 0 };
+  const time = Date.UTC(2026, 11, 4), unrated = { count: 0, value: 0 };
   const entries = [film(), film({ id: '2', is_released: false, rating: { value: 8.9, count: 100 } }),
-    film({ id: '3', is_released: undefined, year: '2027' }), film({ id: '4', is_released: undefined, pubdate: ['2026-12-20'] }),
+    film({ id: '3', year: '2027' }), film({ id: '4', pubdate: ['2026-12-20'] }),
     film({ id: '5', rating: unrated }), film({ id: '6', is_released: undefined, rating: unrated, playable_date: '2026-10-13 00:00:00' }),
     film({ id: '7', is_released: undefined, rating: unrated, pubdate: ['2026-10-12(中国大陆)'] }),
-    film({ id: '8', is_released: true, year: '1994', pubdate: ['2026-12-01(重映)'] })];
-  const { catalog, calls } = fixture(url => response({ items: entries, total: 8 }, 200, url.href), { now: () => time });
+    film({ id: '8', is_released: true, year: '1994', pubdate: ['2026-12-30(重映)'] }),
+    film({ id: '9', year: '2027', pubdate: ['2027-01-05(中国大陆)', '2025-11-01(日本)'] })];
+  const { catalog, calls } = fixture(url => response({ items: entries, total: entries.length }, 200, url.href), { now: () => time });
   t.after(() => catalog.stop());
-  const items = (await catalog.browse()).items;
-  assert.deepEqual(new Set(items.map(item => item.id)), new Set(['123456', '5', '6', '7', '8']));
+  const { items, facets } = await catalog.browse();
+  assert.deepEqual(new Set(items.map(item => item.id)), new Set(['123456', '5', '6', '7', '8', '9']));
   assert.ok(items.filter(item => ['5', '6', '7'].includes(item.id)).every(item => item.douban.score === null && item.releaseStatus === 'released'));
   assert.equal(items.find(item => item.id === '6').releaseDate, '');
+  assert.equal(items.find(item => item.id === '8').year, '1994');
+  assert.equal(items.find(item => item.id === '9').year, '2025');
+  assert.equal(items.find(item => item.id === '9').releaseDate, '2025-11-01');
+  assert.deepEqual(facets.years, ['2025', '1994']);
   assert.equal(calls.length, 1);
 });
 
@@ -703,25 +708,29 @@ test('a film directory rejects TV records even if an upstream recommendation mix
   assert.deepEqual((await catalog.browse()).items.map(item => item.id), ['123456']);
 });
 
-test('Movies exclude documentaries and television programs from listings while preserving short films', async t => {
-  const short = film({ id: '1', genres: ['家庭', '短片'] });
+test('Movies use recognized source genre aliases and exclude documentary, short and music titles', async t => {
+  const feature = film({ id: '1', genres: ['家庭', '動作冒險', 'Sci‑Fi', 'Science Fiction', '驚悚片'] });
   const documentary = film({ id: '2', card_subtitle: '2025 / 中国大陆 / 紀錄片 / 导演' });
   const reality = film({ id: '3', genres: ['真人秀'] });
+  const short = film({ id: '4', genres: ['动作', 'Short Film'] });
+  const concert = film({ id: '5', genres: ['剧情', 'Concert Film'] });
+  const titles = [feature, documentary, reality, short, concert];
   const netflixId = 'tmdb:movie:100';
   const netflixDocumentary = { id: netflixId, type: 'movie', category: 'movie', genres: ['纪录片'], releaseStatus: 'released', netflix: true };
   const { catalog, store } = fixture(url => url.pathname.endsWith('/recommend')
-    ? response({ items: [short, documentary, reality], total: 3 }, 200, url.href) : response(documentary, 200, url.href), {
+    ? response({ items: titles, total: titles.length }, 200, url.href) : response(documentary, 200, url.href), {
     netflix: { browse: () => ({ items: [netflixDocumentary], hasMore: false }), item: id => id === netflixId ? netflixDocumentary : undefined },
   });
   t.after(() => catalog.stop());
   const assertMovies = result => {
     assert.deepEqual(result.items.map(item => item.id), ['1']);
-    assert.deepEqual(result.items[0].genres, ['家庭', '短片']);
+    assert.deepEqual(result.items[0].genres, ['家庭', '动作', '冒险', '科幻', '惊悚']);
     assert.deepEqual(result.facets.genres, movieGenres);
   };
   const ordinary = await catalog.browse({ genre: '短片' });
   assert.equal(ordinary.genre, '');
   assertMovies(ordinary);
+  assertMovies(await catalog.browse({ genre: '悬疑' }));
   const combined = await catalog.browseCombined({ genre: '儿童' });
   assert.equal(combined.genre, '');
   assertMovies(combined);

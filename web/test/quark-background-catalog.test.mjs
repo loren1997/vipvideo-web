@@ -66,6 +66,7 @@ test('cold Quark snapshots wait for one background index per category and share 
   assert.equal(canada.country, '加拿大');
   assert.deepEqual(ids(canada), ['5', '1']);
   assert.ok(canada.catalogRevision);
+  assert.equal(canada.scopePending, true);
   const america = await catalog.browseCombined({ ...movieView, country: '美国', genre: '科幻', sort: 'score' });
   assert.deepEqual(ids(america).sort(), ['2', '5']);
   assert.deepEqual(ids(await catalog.browseCombined({ ...movieView, genre: '青春' })), ['5']);
@@ -75,17 +76,18 @@ test('cold Quark snapshots wait for one background index per category and share 
   for (const [category, id] of [['tv', '901'], ['anime', '902'], ['variety', '903'], ['motion-comic', '904']]) {
     assert.deepEqual(ids(await catalog.browseCombined({ ...movieView, category })), [id]);
   }
-  assert.equal(requests.length, warmedRequests, 'filter changes and category switches reuse the warmed indexes');
+  assert.ok(requests.slice(warmedRequests).every(url => ['加拿大', '科幻,美国', '青春', '德国'].includes(url.searchParams.get('tags'))),
+    'ready categories only refresh the precisely selected scopes');
 
-  let restartReads = 0;
+  const restartReads = [];
   const restarted = createQuarkCatalog({ store, now: () => START, request: async address => {
-    restartReads++;
+    restartReads.push(new URL(address).searchParams.get('tags'));
     return response(new URL(address), {}, 503);
   } });
   t.after(() => restarted.stop());
   assert.deepEqual(ids(await restarted.browseCombined({ ...movieView, country: '加拿大' })), ['5', '1']);
   assert.deepEqual(ids(await restarted.browseCombined({ ...movieView, category: 'anime' })), ['902']);
-  assert.equal(restartReads, 0);
+  assert.deepEqual(restartReads, ['加拿大'], 'restored categories stay ready while the selected scope refreshes');
 });
 
 test('an unavailable source with no saved Quark catalogue ends the pending state', { timeout: 5000 }, async t => {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { request as networkRequest, readText } from './network.mjs';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, normalizeQuarkCountry, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkItemOrder, shortDramaGenre } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkItemOrder, shortDramaGenre } from './catalog-filters.mjs';
 import { isNetflixId, NETFLIX_GENRES } from './netflix-catalog.mjs';
 
 const ORIGIN = 'https://m.douban.com';
@@ -58,11 +58,13 @@ function metadata(raw, detailed = false, now = Date.now(), confirmedComic = fals
   const names = [originalTitle, ...(Array.isArray(raw.aka) ? raw.aka.slice(0, 20).map(value => text(value)) : [])];
   const title = names.find(value => /\p{Script=Han}/u.test(value)) || originalTitle;
   if (!id || !title || raw.is_restrictive === true) return null;
-  const parts = Array.isArray(raw.genres) ? raw.genres.map(value => text(value, 40)) : (subtitle.split(' / ')[2] || '').split(/\s+/);
+  const subtitleGenres = subtitle.split(' / ')[2] || '';
+  const parts = Array.isArray(raw.genres) && raw.genres.length ? raw.genres.map(value => text(value?.name || value, 80)) : [subtitleGenres, ...subtitleGenres.split(/\s+/)];
   if (parts.some(value => ADULT.test(value))) return null;
   const tags = Array.isArray(raw.tags) ? raw.tags.slice(0, 24).map(tag => tag?.name || tag?.title || tag) : [];
-  const genres = [...new Set(parts.map(value => /^[纪紀][录錄](?:片)?$/u.test(value) ? '纪录片' : value).filter(value => GENRES.includes(value)))];
-  if (raw.type === 'movie' && (parts.includes('青春') || tags.includes('青春'))) genres.push('青春');
+  const normalizedGenres = normalizeQuarkSourceGenres(parts);
+  const genres = normalizedGenres.filter(value => GENRES.includes(value));
+  if (raw.type === 'movie' && (normalizedGenres.includes('青春') || tags.includes('青春'))) genres.push('青春');
   const animated = genres.includes('动画');
   const comic = confirmedComic || motionComicTitle(title) || motionComicTitle(raw.original_title) || motionComicTags([...parts, ...tags], animated)
     || animated && (parts.some(shortDramaGenre) || [title, raw.original_title].some(knownMotionComicSeries));
@@ -70,13 +72,15 @@ function metadata(raw, detailed = false, now = Date.now(), confirmedComic = fals
     : raw.is_show === true || genres.some(value => ['真人秀', '脱口秀'].includes(value)) ? 'variety' : 'tv';
   const type = raw.type === 'movie' ? 'movie' : 'series';
   const card = subtitle.split(/\s+\/\s+/);
-  const year = [String(raw.year ?? ''), card[0]].find(y => /^(?:18|19|20)\d{2}$/.test(y)) || '';
+  let year = [String(raw.year ?? ''), card[0]].find(y => /^(?:18|19|20)\d{2}$/.test(y)) || '';
   let countries = [...new Set([...normalizeCountries(raw.countries), ...normalizeCountries(raw.production_countries)])];
   if (!countries.length && /^\d{4}$/.test(card[0])) countries = normalizeCountries(card[1]);
   const languageLabels = Array.isArray(raw.languages) ? raw.languages.slice(0, 24)
     : typeof raw.languages === 'string' ? raw.languages.slice(0, 600).split(/[,，/、]+/) : undefined;
   const languages = languageLabels && [...new Set(languageLabels.map(catalogLanguage).filter(Boolean))];
-  const releaseDate = dateOf([...(Array.isArray(raw.pubdate) ? raw.pubdate : [raw.pubdate]), raw.release_date]);
+  const premiereDates = [...(Array.isArray(raw.pubdate) ? raw.pubdate : [raw.pubdate]), raw.release_date]
+    .filter(value => !/(?:重映|重播|再上映|\bre[ -]?release\b)/i.test(String(value ?? '')));
+  const releaseDate = dateOf(premiereDates);
   const aliases = [], seen = new Set([normalized(title)]);
   for (const value of [raw.original_title, ...names].map(value => text(value))) {
     const key = normalized(value);
@@ -86,8 +90,9 @@ function metadata(raw, detailed = false, now = Date.now(), confirmedComic = fals
   const score = raw.rating?.count === 0 || raw.rating?.max !== undefined && raw.rating.max !== 10 ? null : scoreOf(raw.rating?.value ?? raw.rate);
   const votes = Number.isSafeInteger(raw.rating?.count) && raw.rating.count >= 0 ? raw.rating.count : undefined;
   const today = new Date(now).toISOString().slice(0, 10), availableDate = dateOf(raw.playable_date);
+  if (releaseDate && releaseDate <= today && year > today.slice(0, 4)) year = releaseDate.slice(0, 4);
   const releaseStatus = raw.is_released === false ? 'upcoming' : raw.is_released === true ? 'released'
-    : year && Number(year) > Number(today.slice(0, 4)) || releaseDate && releaseDate > today ? 'upcoming'
+    : (releaseDate ? releaseDate > today : year && Number(year) > Number(today.slice(0, 4))) ? 'upcoming'
     : releaseDate && releaseDate <= today || availableDate && availableDate <= today ? 'released'
       : score !== null && votes > 0 ? 'screened' : 'unknown';
   const synopsis = text(raw.intro, 1600), han = [...synopsis.matchAll(/\p{Script=Han}/gu)].length;
@@ -405,9 +410,9 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
 
   function result(entry, values, errors = entry.errors || [], stale = entry.stale === true) {
     const resolve = item => subjects.get(item.id)?.item || item;
-    const eligible = item => ['released', 'screened'].includes(item.releaseStatus) &&
+    const eligible = item => isQuarkReleased(item, now()) &&
       matchesQuarkCategory(item, values.category) && (values.category !== 'anime' || !comicIds.has(item.id) && !learnedComicFamilies.has(motionComicSeriesKey(item.title))) &&
-      (!values.genre || item.genres.includes(values.genre));
+      matchesQuarkGenre(item, values.genre);
     const inCountry = item => matchesQuarkCountry(item.countries, values.country);
     const inYear = item => !values.year || item.year === values.year;
     const inLanguage = item => values.language === 'all' || item.languages?.includes(values.language);
@@ -441,8 +446,9 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
   }
 
   function collectReleaseRows(rows, items, keepHeat = true) {
+    const at = now();
     for (const item of items) {
-      if (!idOf(item?.id) || !['released', 'screened'].includes(item.releaseStatus)) continue;
+      if (!idOf(item?.id) || !isQuarkReleased(item, at)) continue;
       const { catalogPopularity, catalogOrder, subtitleStatus, netflix, ...record } = item;
       if (keepHeat && catalogPopularity !== undefined) record.catalogPopularity = catalogPopularity;
       const combined = mergeReleaseItem(rows.get(item.id), record);
@@ -469,10 +475,19 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     return index;
   }
 
-  function releaseIndex(values, warm) {
+  function archiveReleaseScope(category, items) {
+    const key = JSON.stringify([category, '', '', '']);
+    const index = releaseIndexes.get(key);
+    if (!index || index.partial || !items.length) return;
+    const rows = new Map(index.items.map(item => [item.id, item]));
+    collectReleaseRows(rows, items, false);
+    saveReleaseIndex(key, `quark-release-douban-v1:${category}`, { ...index, items: [...rows.values()] });
+  }
+
+  function releaseIndex(values, warm, scopeSort = 'release-score') {
     const { category, genre, year } = values;
     const country = doubanCountryTag(values.country);
-    const key = JSON.stringify([category, genre, year, country]);
+    const key = JSON.stringify([category, genre, year, country, ...(scopeSort === 'score' ? [scopeSort] : [])]);
     const storageKey = !genre && !year && !country && `quark-release-douban-v1:${category}`;
     let previous = releaseIndexes.get(key);
     if (!previous && storageKey) {
@@ -497,17 +512,17 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     if (!stopped && !job && releaseJobs.size < 2 && (refresh || warm && !previous.retryAt)) {
       job = (async () => {
         const discovered = new Map(), errors = new Set();
-        async function scan(query, limit, keepHeat = false) {
+        async function scan(query, limit, keepHeat = false, recordErrors = false) {
           for (let page = 1; page <= limit && !stopped; page++) {
             const feed = await catalog.browse({ category, sort: 'release-score', ...query, page }, false, false);
             collectReleaseRows(discovered, feed.items, keepHeat);
-            if (keepHeat) for (const error of feed.errors) errors.add(error);
+            if (recordErrors) for (const error of feed.errors) errors.add(error);
             if (feed.stale || feed.unavailable) return false;
             if (!feed.hasMore) break;
           }
           return true;
         }
-        const failed = refresh && !await scan({ genre, year, country }, RELEASE_SOURCE_PAGES, true);
+        const failed = refresh && !await scan({ genre, year, country, sort: scopeSort }, RELEASE_SOURCE_PAGES, scopeSort !== 'score', true);
         if (warm && !failed && !stopped) {
           if (!previous && storageKey) saveReleaseIndex(key, storageKey, { at: now(), items: [...discovered.values()], errors: [...errors] });
           // Supplement the category pool without ranking regional or high-score charts as overall heat.
@@ -528,6 +543,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         } else {
           const current = failed && prior && (!prior.partial || prior.items.length >= discovered.size) ? prior : { at, items: [...discovered.values()], errors: [...errors] };
           saveReleaseIndex(key, storageKey, failed ? { ...current, partial: current === prior ? prior.partial : true, retryAt: at + 5 * 60000 } : current);
+          if (!failed || current !== prior) archiveReleaseScope(category, current.items);
         }
       })().catch(error => {
         if (!stopped) {
@@ -564,7 +580,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           if (!item && Date.now() < deadline) item = await catalog.detail(id);
           if (!item) { missed++; continue; }
           if (item.category === 'anime' && (comicIds.has(id) || learnedComicFamilies.has(motionComicSeriesKey(item.title)))) item = markComic({ ...item });
-          if (!matchesQuarkCategory(item, category) || !['released', 'screened'].includes(item.releaseStatus) || year && item.year !== year || !matchesQuarkCountry(item.countries, country)) continue;
+          if (!matchesQuarkCategory(item, category) || !isQuarkReleased(item, now()) || year && item.year !== year || !matchesQuarkCountry(item.countries, country)) continue;
           if (genre === '青春' && item.douban && !item.genres.includes(genre)) {
             const budget = Math.min(1400, deadline - Date.now());
             if (budget <= 0) { missed++; continue; }
@@ -575,7 +591,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
               verifiedYouth = true;
             }
           }
-          if (!genre || item.genres.includes(genre)) items.push(item);
+          if (matchesQuarkGenre(item, genre)) items.push(item);
         } catch { missed++; }
       }
     }));
@@ -584,27 +600,34 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       unavailable: missed > 0 && missed === ids.length, errors: missed ? ['部分已核实字幕的影片目录暂不可读取，可稍后重新加载。'] : [] };
   }
 
-  async function browseRelease(values, coverage, subtitles, revision, snapshot = false) {
+  async function browseRelease(values, coverage, subtitles, revision, snapshot = false, statusOnly = false) {
     if (revision && !/^[0-9a-f-]{36}$/u.test(revision)) throw failure('上映时间目录版本无效', 400);
     const { category, genre, year, country, page, sort } = values;
     const ids = subtitles === 'all' ? [] : subtitleIds(coverage, subtitles);
     const key = JSON.stringify([category, genre, year, country, subtitles, ids, sort, snapshot]);
     let view = releaseViews.get(revision);
     if (revision && view?.key !== key) throw failure('上映时间目录已刷新，请重新打开列表。', 409);
+    const douban = subtitles === 'all' && supportsDoubanGenre(genre);
+    const source = !view && douban ? releaseIndex(snapshot ? { category, genre: '', year: '', country: '' } : values) : undefined;
+    if (source && !source.index) return { ...values, subtitles, indexing: true, ...(!source.job ? { queued: true } : {}), items: [], hasMore: false,
+      facets: { genres: quarkGenreFacets(category), countries: [...QUARK_COUNTRIES] } };
+    const scopeEnabled = view ? view.scopeEnabled : snapshot && douban && Boolean(genre || year || doubanCountryTag(country)) && !(source.index.partial && !source.index.items.length);
+    const scope = scopeEnabled ? releaseIndex(values, undefined, sort === 'score' ? 'score' : 'release-score') : undefined;
+    const scopePending = Boolean(scope && (!scope.index || scope.job));
     if (!view) {
+      const at = now();
       const feeds = [];
       if (subtitles !== 'all') feeds.push(await confirmedSubtitles(ids, values));
       else {
-        if (supportsDoubanGenre(genre)) {
-          const { index, job } = releaseIndex(snapshot ? { category, genre: '', year: '', country: '' } : values);
-          if (!index) return { ...values, subtitles, indexing: true, ...(!job ? { queued: true } : {}), items: [], hasMore: false,
-            facets: { genres: quarkGenreFacets(category), countries: [...QUARK_COUNTRIES] } };
+        if (source) {
+          const { index } = source;
           const errors = [...(index.errors || [])];
           if (index.retryAt) errors.push('豆瓣目录暂未能完整刷新，已显示可用片目。');
-          const years = snapshot ? index.items.filter(item => (!genre || item.genres.includes(genre)) && matchesQuarkCountry(item.countries, country))
-            .map(releaseCatalogueYear).filter(Boolean) : index.facets.years;
+          const years = index.items.filter(item => matchesQuarkCategory(item, category) && isQuarkReleased(item, at) && matchesQuarkGenre(item, genre) && matchesQuarkCountry(item.countries, country))
+            .map(releaseCatalogueYear).filter(Boolean);
           feeds.push({ ...index, facets: { years }, incomplete: !!index.retryAt, unavailable: index.partial === true && !index.items.length, errors });
         }
+        if (scope?.index) feeds.push({ ...scope.index, incomplete: !!scope.index.retryAt });
         if (netflix && (!genre || NETFLIX_GENRES.has(genre))) {
           try {
             const feed = await netflix.browse({ ...values, sort: sort === 'latest-hot' ? 'release-score' : sort === 'score' ? 'release' : sort }, { whole: true });
@@ -612,29 +635,33 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           } catch { feeds.push({ incomplete: true, errors: ['奈飞片库暂时无法读取。'] }); }
         }
       }
-      const items = [...new Map(feeds.flatMap(feed => feed.items || []).map(item => [item.id, item])).values()]
+      const merged = new Map();
+      for (const item of feeds.flatMap(feed => feed.items || [])) merged.set(item.id, mergeReleaseItem(merged.get(item.id), item));
+      const items = [...merged.values()]
         .map(item => {
           const current = subjects.get(item.id)?.item;
           const record = current ? mergeReleaseItem(item, current) : item;
           return { ...record, ...(snapshot ? { year: releaseCatalogueYear(record) } : {}) };
         })
-        .filter(item => matchesQuarkCategory(item, category) && ['released', 'screened'].includes(item.releaseStatus) && (!genre || item.genres.includes(genre))
+        .filter(item => matchesQuarkCategory(item, category) && isQuarkReleased(item, at) && matchesQuarkGenre(item, genre)
           && (!year || item.year === year) && matchesQuarkCountry(item.countries, country)
           && (category !== 'anime' || !comicIds.has(item.id) && !learnedComicFamilies.has(motionComicSeriesKey(item.title))))
         .sort((a, b) => compareQuarkItems(a, b, sort) || a.id.localeCompare(b.id));
       const facet = name => [...new Set(feeds.flatMap(feed => feed.facets?.[name] || []))];
-      view = { key, items, incomplete: feeds.some(feed => feed.incomplete), unavailable: !items.length && feeds.some(feed => feed.unavailable), errors: [...new Set(feeds.flatMap(feed => feed.errors || []))],
+      view = { key, items, scopeEnabled, scopeIndex: scope?.index, incomplete: feeds.some(feed => feed.incomplete), unavailable: !items.length && feeds.some(feed => feed.unavailable), errors: [...new Set(feeds.flatMap(feed => feed.errors || []))],
         facets: { genres: quarkGenreFacets(category, [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])]), years: facet('years').sort().reverse(), countries: [...QUARK_COUNTRIES] } };
       revision = randomUUID();
     }
     retain(releaseViews, revision, view, 12);
+    const scopeUpdated = Boolean(scope?.index && !scopePending && scope.index !== view.scopeIndex && (!scope.index.retryAt || !view.scopeIndex && scope.index.items.length));
+    if (statusOnly) return { catalogRevision: revision, scopePending, scopeUpdated };
     const start = (page - 1) * RELEASE_PAGE_SIZE;
     const items = view.items.slice(start, start + RELEASE_PAGE_SIZE).map(item => ({ ...item, netflix: item.netflix === true || netflix?.matchesTitle?.(item) === true,
       subtitleStatus: coverage.get(item.id) || 'unknown', catalogOrder: quarkItemOrder(item, sort) }));
     const sortLabel = sort === 'release' ? '按片库上映时间从新到旧，缺少日期的片目按年份排列' : sort === 'latest-hot' ? SORTS[sort][1]
       : sort === 'score' ? '豆瓣高分优先，未收录豆瓣评分的影片排在后面' : '按片库热度排序';
     return { ...values, subtitles, catalogRevision: revision, items, hasMore: start + RELEASE_PAGE_SIZE < view.items.length,
-      errors: view.errors, incomplete: view.incomplete, unavailable: view.unavailable, facets: view.facets,
+      ...(scope ? { scopePending, scopeUpdated } : {}), errors: view.errors, incomplete: view.incomplete, unavailable: view.unavailable && !scopePending, facets: view.facets,
       sortLabel };
   }
 
@@ -672,7 +699,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       }
       const comicIndex = values.category === 'anime' ? refreshComicIndex() : undefined;
       const extra = values.category === 'motion-comic' ? [...subjects.values()].filter(({ item, comicDiscovery }) => comicDiscovery && item.category === 'motion-comic'
-        && (!values.year || item.year === values.year) && (!values.genre || item.genres.includes(values.genre))
+        && (!values.year || item.year === values.year) && matchesQuarkGenre(item, values.genre)
         && (!item.countries.length || matchesQuarkCountry(item.countries, values.country))
         && (!filterLanguage || !item.languages?.length || item.languages.includes(values.language)))
         .sort((a, b) => Number(a.item.id) - Number(b.item.id)) : [];
@@ -689,7 +716,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         const started = Date.now();
         const kind = values.category === 'movie' ? 'movie' : 'tv';
         const errors = [], rows = [], unconfirmed = new Map();
-        const tags = values.category === 'motion-comic' ? ['漫剧'] : [...new Set([values.category === 'anime' ? '动画' : values.category === 'variety' ? '综艺' : kind === 'tv' ? '电视剧' : '', values.genre, values.year, values.country, values.language === 'zh' ? '华语' : ''].filter(Boolean))];
+        const genreTag = kind === 'movie' && values.genre === '悬疑' ? '' : values.genre;
+        const tags = values.category === 'motion-comic' ? ['漫剧'] : [...new Set([values.category === 'anime' ? '动画' : values.category === 'variety' ? '综艺' : kind === 'tv' ? '电视剧' : '', genreTag, values.year, values.country, values.language === 'zh' ? '华语' : ''].filter(Boolean))];
         const query = new URLSearchParams({ refresh: '0', start: String(offset), count: String(PAGE_SIZE), uncollect: 'false', tags: tags.join(','), sort: SORTS[values.sort][0] });
         let data;
         try {
@@ -716,7 +744,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
             }
             return;
           }
-          if (values.year && item.year !== values.year || values.genre && !item.genres.includes(values.genre)) return;
+          if (values.year && item.year !== values.year || !matchesQuarkGenre(item, values.genre)) return;
           const fresh = known && known.at + 6 * HOUR > now();
           const category = fresh && known.detailed && item.category !== 'motion-comic' ? known.item.category : item.category;
           const needsCategory = values.category === 'variety' && category === 'tv' && !hasShowFlag && !(fresh && known.detailed);
@@ -731,7 +759,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           const needsCountry = values.country && !item.countries.length && !(fresh && known.detailed);
           const needsLanguage = filterLanguage && (!item.languages?.length && !(fresh && known.detailed && item.languages));
           if (releaseUnknown || needsCountry || needsLanguage || needsCategory) unconfirmed.set(item.id, { item, releaseUnknown, needsCountry, needsLanguage, needsCategory });
-          else { const registered = register(item, false); if (['released', 'screened'].includes(registered.releaseStatus)) rows.push(registered); }
+          else { const registered = register(item, false); if (isQuarkReleased(registered, now())) rows.push(registered); }
         }
         const entries = [];
         for (const raw of data.items) {
@@ -813,7 +841,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
               if (needsLanguage) pendingLanguages--;
               if (needsCategory) pendingCategories--;
               if (values.category !== 'motion-comic' && checked.category === 'motion-comic' && checked.releaseStatus !== 'upcoming') verifiedComics.push(checked);
-              const matches = ['released', 'screened'].includes(checked.releaseStatus) && matchesQuarkCategory(checked, values.category) && (!values.year || checked.year === values.year) && (!values.genre || checked.genres.includes(values.genre));
+              const matches = isQuarkReleased(checked, now()) && matchesQuarkCategory(checked, values.category) && (!values.year || checked.year === values.year) && matchesQuarkGenre(checked, values.genre);
               if (matches || needsCategory || checked.releaseStatus === 'upcoming') register(checked, true);
               if (matches) rows.push(checked);
             } catch { /* 汇总到下方可重试提示，不让单条核验失败阻塞已确认的片目。 */ }
@@ -851,7 +879,9 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       const values = filters({ ...options, platform: 'all', language: 'all' });
       const subtitles = options.subtitles ?? 'all';
       if (!['all', 'zh', 'foreign'].includes(subtitles)) throw failure('夸克影院字幕筛选条件无效', 400);
-      if (options.snapshot === '1' && subtitles === 'all') return browseRelease(values, coverage, subtitles, options.catalogRevision, true);
+      const snapshot = options.snapshot === '1' && subtitles === 'all';
+      if (options.scopeStatus !== undefined && (options.scopeStatus !== '1' || !snapshot || !options.catalogRevision)) throw failure('筛选片库读取状态参数无效', 400);
+      if (snapshot) return browseRelease(values, coverage, subtitles, options.catalogRevision, true, options.scopeStatus === '1');
       if (options.sort === 'release' || options.sort === 'latest-hot') return browseRelease(values, coverage, subtitles, options.catalogRevision);
       const { page, genre, year, country, category, sort } = values;
       const errors = [], groups = [];
@@ -898,7 +928,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         errors.push(...feed.errors);
         groups.push(feed);
       }
-      const items = groups.flatMap(feed => feed.items || []).filter(item => matchesQuarkCategory(item, category) && matchesQuarkCountry(item.countries, country)).map(item => ({ ...item, netflix: item.netflix === true || netflix?.matchesTitle?.(item) === true,
+      const items = groups.flatMap(feed => feed.items || []).filter(item => matchesQuarkCategory(item, category) && matchesQuarkCountry(item.countries, country) && isQuarkReleased(item, now())).map(item => ({ ...item, netflix: item.netflix === true || netflix?.matchesTitle?.(item) === true,
         subtitleStatus: coverage.get(item.id) || 'unknown', catalogOrder: quarkItemOrder(item, sort) }));
       items.sort((a, b) => compareQuarkItems(a, b, sort));
       const facet = key => [...new Set(groups.flatMap(feed => feed.facets?.[key] || []))];

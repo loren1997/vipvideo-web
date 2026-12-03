@@ -728,6 +728,10 @@ async function renderQuarkLibrary(params, stamp) {
   const filterBar = quarkFilterTags(filters, next => goto('quark', { category, ...next }));
   page.append(filterBar.row);
   const sortNote = node('p', undefined, 'filter-note muted'); page.append(sortNote);
+  const scopeNotice = node('div', undefined, 'filter-note muted');
+  scopeNotice.hidden = true;
+  scopeNotice.setAttribute('role', 'status');
+  page.append(scopeNotice);
   const listing = node('div'); listing.id = 'quark-library-results'; page.append(listing);
   const pagers = [controls, page].map(parent => {
     const top = parent === controls;
@@ -751,6 +755,7 @@ async function renderQuarkLibrary(params, stamp) {
   let columns = gridColumns(), carry = new Map();
   let rows = [], items = new Map(), nextSourcePage = 1, currentPage = 0, sourceHasMore = true, loadError = '', loading = false;
   let netflixPage = 1, netflixRevision = '', catalogRevision = '', incomplete = false, revisionExpired = false;
+  let watchingScope = false;
   const cardKey = item => item.browseKey || `id:${item.id}`;
   const wholeRows = count => count - count % columns;
   let pageSize = wholeRows(maxPageSize);
@@ -859,6 +864,37 @@ async function renderQuarkLibrary(params, stamp) {
     }
     updatePager();
   }
+  function libraryPath(sourcePage, extra = {}) {
+    return `/api/quark/library?${new URLSearchParams({
+      category, ...filters, sort, platform: 'all', snapshot: '1', page: sourcePage, netflixPage, netflixRevision,
+      ...(catalogRevision ? { catalogRevision } : {}), ...extra,
+    })}`;
+  }
+  async function watchScope() {
+    if (watchingScope || !catalogRevision) return;
+    const revision = catalogRevision;
+    const current = () => valid() && catalogRevision === revision && !revisionExpired;
+    watchingScope = true;
+    scopeNotice.textContent = '正在后台补查更多符合条件的影片…';
+    scopeNotice.hidden = false;
+    try {
+      while (current()) {
+        await new Promise(resolve => setTimeout(resolve, 4000));
+        if (!current()) return;
+        const status = await api(libraryPath(1, { scopeStatus: '1' }));
+        if (!current()) return;
+        if (status.scopeUpdated) {
+          if (currentPage === 0 && !loading && listing.getBoundingClientRect().top >= 0) void renderRoute();
+          else scopeNotice.replaceChildren(button('查看新补充的影片', () => void renderRoute(), 'button subtle small'));
+          return;
+        }
+        if (!status.scopePending) break;
+      }
+      if (current()) scopeNotice.hidden = true;
+    } catch {
+      if (current()) scopeNotice.hidden = true;
+    } finally { watchingScope = false; }
+  }
   async function load(index = 0) {
     if (loading || !valid() || index < 0) return;
     if (pages[index]) { display(index); return; }
@@ -866,14 +902,12 @@ async function renderQuarkLibrary(params, stamp) {
     const requestStamp = stamp;
     const current = () => stamp === requestStamp && valid();
     let scanUntil = performance.now() + 10000;
-    let indexing = false;
+    let indexing = false, scopePending = false;
     if (!pages.length) listing.replaceChildren(node('p', '正在加载夸克影院…', 'loading'));
     loadError = '';
     try {
       while (sourceHasMore && pending().length < pageSize) {
-        const data = await api(`/api/quark/library?${new URLSearchParams({
-          category, ...filters, sort, platform: 'all', snapshot: '1', page: nextSourcePage, netflixPage, netflixRevision, ...(catalogRevision ? { catalogRevision } : {}),
-        })}`);
+        const data = await api(libraryPath(nextSourcePage));
         if (!current()) return;
         const errors = (data.errors || []).map(error => typeof error === 'string' ? error : error.error || error.message || '目录暂时不可用');
         if (typeof data.genre === 'string') filters.genre = data.genre;
@@ -898,6 +932,7 @@ async function renderQuarkLibrary(params, stamp) {
         }
         if (data.unavailable) throw new Error(errors.join('；') || '目录暂时不可用');
         if (typeof data.catalogRevision === 'string') catalogRevision = data.catalogRevision;
+        scopePending ||= data.scopePending === true;
         sortNote.textContent = data.sortLabel ? catalogRevision ? data.sortLabel : `${data.sortLabel}，排序针对当前已加载片目。` : '';
         rows = mergeQuarkCatalog(rows, (Array.isArray(data.items) ? data.items : []).map(item => ({ ...item, id: String(item.id), source: 'quark-library', category: item.category || category })), sort, Boolean(catalogRevision));
         items = new Map((dedupeTitles ? groupQuarkTitles(rows) : rows).map(item => [cardKey(item), item]));
@@ -931,6 +966,7 @@ async function renderQuarkLibrary(params, stamp) {
       if (!loadError && sourceHasMore) notify('本轮未找到新的影片，可继续查找下一页。');
     }
     resize();
+    if (scopePending) void watchScope();
     if (loadError && pages.length) notify(loadError, true);
   }
   await load();
@@ -3413,6 +3449,16 @@ window.addEventListener('resize', () => {
   quarkLibraryPage?.resize();
   quarkLibraryPage?.updateBackToTop();
 }, { passive: true });
+if (typeof ResizeObserver === 'function') {
+  let previousWidth;
+  new ResizeObserver(([entry]) => {
+    const width = entry.contentRect.width;
+    if (width === previousWidth) return;
+    previousWidth = width;
+    quarkLibraryPage?.resize();
+    quarkLibraryPage?.updateBackToTop();
+  }).observe(content);
+}
 window.addEventListener('keydown', event => {
   const current = player, target = event.target;
   if ((current?.fullFilmControls || document.fullscreenElement?.classList.contains('player-frame')) && target instanceof Element && (event.key === 'Tab' || /^Media/.test(event.key) || tvMode && target === document.body && /^Arrow/.test(event.key) || $('#player-host')?.contains(target))) current.showFilmControls?.(true);

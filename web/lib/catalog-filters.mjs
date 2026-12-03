@@ -39,8 +39,36 @@ export function matchesQuarkCountry(countries, country) {
   return country === '' || Boolean(country && countries?.some(credit => typeof credit === 'string' && quarkCountryBucket(regionNames.get(credit.toLowerCase())) === country));
 }
 
-const nonMovieGenres = new Set(['纪录片', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']);
+const nonMovieGenres = new Set(['纪录片', '短片', '音乐', '歌舞', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']);
 const quarkMovieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
+const genreAliases = new Map(Object.entries({
+  动作: ['action', '动作片', '動作', '動作片'], 冒险: ['adventure', '冒险片', '冒險', '冒險片'],
+  喜剧: ['comedy', '喜剧片', '喜劇', '喜劇片'], 爱情: ['romance', '爱情片', '愛情', '愛情片'],
+  科幻: ['science fiction', 'sci-fi', 'sci fi', 'scifi', '科幻片'], 奇幻: ['fantasy', '奇幻片'],
+  犯罪: ['crime', '犯罪片'], 恐怖: ['horror', '恐怖片'], 动画: ['animation', '动画片', '動畫', '動畫片'],
+  战争: ['war', '战争片', '戰爭', '戰爭片'], 悬疑: ['mystery', 'suspense', '悬疑片', '懸疑', '懸疑片'],
+  惊悚: ['thriller', '惊悚片', '驚悚', '驚悚片'], 灾难: ['disaster', '灾难片', '災難', '災難片'], 青春: ['青春片'],
+  纪录片: ['documentary', 'documentary film', '纪录', '记录片', '紀錄', '紀錄片', '記錄片', '纪录电影', '紀錄電影'],
+  短片: ['short', 'short film', 'short films', 'short film collection', '短片集', '短电影', '短電影'],
+  音乐: ['music', '音乐片', '音乐电影', '音樂', '音樂片', '音樂電影', '演唱会', '演唱會', '音乐会', '音樂會', 'concert', 'concert film', 'live concert'],
+  歌舞: ['musical', 'musical film', '歌舞片', '歌舞电影', '歌舞電影', '音乐剧', '音樂劇'],
+}).flatMap(([genre, aliases]) => aliases.map(alias => [alias, [genre]])));
+for (const alias of ['动作冒险', '動作冒險', 'action adventure', 'action & adventure', 'action and adventure']) genreAliases.set(alias, ['动作', '冒险']);
+for (const alias of ['科幻与奇幻', 'sci-fi & fantasy']) genreAliases.set(alias, ['科幻', '奇幻']);
+for (const alias of ['动画短片', '動畫短片', 'animated short', 'animated short film']) genreAliases.set(alias, ['动画', '短片']);
+for (const alias of ['音乐纪录片', '音樂紀錄片', 'music documentary']) genreAliases.set(alias, ['音乐', '纪录片']);
+
+export function normalizeQuarkSourceGenres(labels) {
+  const genres = new Set();
+  for (const label of labels) {
+    if (typeof label !== 'string') continue;
+    for (const part of label.normalize('NFKC').replace(/\p{Dash_Punctuation}/gu, '-').split(/[,;/、|]/u)) {
+      const value = part.trim();
+      if (value) for (const genre of genreAliases.get(value.toLowerCase()) || [value]) genres.add(genre);
+    }
+  }
+  return [...genres];
+}
 
 export function quarkGenreAvailable(category, genre) {
   return category !== 'movie' || quarkMovieGenres.includes(genre);
@@ -52,6 +80,17 @@ export function quarkGenreFacets(category, genres = []) {
 
 export function matchesQuarkCategory(item, category) {
   return item.category === category && (category !== 'movie' || !item.genres?.some(genre => nonMovieGenres.has(genre)));
+}
+
+export function matchesQuarkGenre(item, genre) {
+  return !genre || item.genres?.includes(genre) || item.category === 'movie' && genre === '悬疑' && item.genres?.includes('惊悚');
+}
+
+export function isQuarkReleased(item, at = Date.now()) {
+  if (!['released', 'screened'].includes(item.releaseStatus)) return false;
+  const today = new Date(at).toISOString().slice(0, 10);
+  if (item.releaseDate) return item.releaseDate <= today;
+  return !item.year || Number(item.year) <= Number(today.slice(0, 4));
 }
 
 export function normalizeCountries(value) {

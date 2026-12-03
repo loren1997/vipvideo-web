@@ -206,7 +206,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         }
         if (path === '/api/quark/settings' && method === 'GET') return json(res, 200, quarkStatus(await quarkService.settings()));
         if (path === '/api/quark/library' && method === 'GET') {
-          const options = Object.fromEntries(['category', 'genre', 'year', 'country', 'platform', 'sort', 'page', 'language', 'subtitles', 'netflixPage', 'netflixRevision', 'catalogRevision', 'snapshot'].filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)]));
+          const options = Object.fromEntries(['category', 'genre', 'year', 'country', 'platform', 'sort', 'page', 'language', 'subtitles', 'netflixPage', 'netflixRevision', 'catalogRevision', 'snapshot', 'scopeStatus'].filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)]));
           if (options.subtitles !== undefined && options.platform && options.platform !== 'all') throw badRequest('字幕筛选适用于统一夸克片库');
           const result = (options.platform === 'all' || options.subtitles !== undefined) && typeof cloudCatalog.browseCombined === 'function'
             ? await cloudCatalog.browseCombined(options, quarkService.subtitleCoverage?.()) : await cloudCatalog.browse(options);

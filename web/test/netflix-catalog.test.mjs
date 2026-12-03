@@ -78,8 +78,9 @@ test('Netflix orders TMDB popularity separately from ratings and premieres', asy
   assert.deepEqual(scored.items.sort((a, b) => compareQuarkItems(a, b, 'score')).map(item => item.tmdb.id), [3, 1, 2]);
 });
 
-test('Netflix Movies exclude documentaries and TV programs while retaining the Family genre', async t => {
-  const titles = [movie(1, { genre_ids: [16, 10751] }), ...[99, 10762, 10763, 10764, 10766, 10767].map((genre, index) => movie(index + 2, { genre_ids: [18, genre] }))];
+test('Netflix Movies use the same thriller and confirmed non-feature genre rules', async t => {
+  const titles = [movie(1, { genre_ids: [16, 10751, 53] }), ...[99, 10762, 10763, 10764, 10766, 10767, 10402].map((genre, index) => movie(index + 2, { genre_ids: [18, genre] })),
+    movie(9, { genres: [{ name: 'Short Film' }] }), movie(10, { genres: [{ name: 'Musical' }] })];
   const source = mockRequest({ countries: ['JP'], discover(url) {
     return response(url, list(url.pathname.endsWith('/movie') ? titles : [tv(1, { genre_ids: [99] })], 1));
   } });
@@ -87,7 +88,8 @@ test('Netflix Movies exclude documentaries and TV programs while retaining the F
   t.after(() => catalog.stop());
   const listed = await settled(catalog);
   assert.deepEqual(listed.items.map(item => item.id), ['tmdb:movie:1']);
-  assert.deepEqual(listed.items[0].genres, ['动画', '家庭']);
+  assert.deepEqual(listed.items[0].genres, ['动画', '家庭', '惊悚']);
+  assert.deepEqual(catalog.browse(query({ genre: '悬疑' })).items, listed.items);
   assert.deepEqual(listed.facets.genres, ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春']);
   const obsoleteGenre = catalog.browse(query({ genre: '家庭' }));
   assert.equal(obsoleteGenre.genre, '');
@@ -97,6 +99,29 @@ test('Netflix Movies exclude documentaries and TV programs while retaining the F
   assert.deepEqual(youth.facets.genres, listed.facets.genres);
   assert.deepEqual(catalog.item('tmdb:movie:2').genres, ['剧情', '纪录片']);
   assert.deepEqual(catalog.browse(query({ category: 'tv' })).items.map(item => item.id), ['tmdb:tv:1']);
+});
+
+test('Netflix keeps future titles in its saved snapshot and shows them only after premiere', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'quark-netflix-premiere-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const earlyDate = Date.UTC(2026, 11, 4);
+  const titles = [movie(2, { title: 'Trable s láskou', release_date: '2027-01-04' }), movie(3, { release_date: '', year: '2027' }),
+    movie(4, { release_date: '', status: 'Planned' })];
+  const source = mockRequest({ discover(url) {
+    const regional = url.searchParams.get('watch_region') === 'JP' ? '2027-04-05' : '2025-11-01';
+    return response(url, list(url.pathname.endsWith('/movie') ? [movie(1, { release_date: regional }), ...titles] : [], 1));
+  } });
+  const catalog = createNetflixCatalog({ token: TOKEN, dataDir, now: () => earlyDate, request: source.request });
+  t.after(() => catalog.stop());
+  const first = await settled(catalog);
+  assert.deepEqual(first.items.map(item => [item.id, item.releaseDate]), [['tmdb:movie:1', '2025-11-01']]);
+  assert.deepEqual(first.facets.years, ['2025']);
+
+  const restarted = createNetflixCatalog({ token: TOKEN, dataDir, now: () => Date.UTC(2027, 0, 5), request: async () => { throw new Error('offline'); } });
+  t.after(() => restarted.stop());
+  const published = restarted.browse(query());
+  assert.deepEqual(published.items.map(item => item.id).sort(), ['tmdb:movie:1', 'tmdb:movie:2', 'tmdb:movie:3']);
+  assert.deepEqual(published.facets.years, ['2027', '2025']);
 });
 
 test('Netflix country facets preserve source credits and respect Quark country buckets', async t => {

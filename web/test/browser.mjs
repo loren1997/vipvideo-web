@@ -1434,6 +1434,18 @@ try {
       await previous.click(); await selected.waitFor();
       await assertPage(2);
       assert.equal(requests.length, 5, '上一页直接显示已读取影片');
+      await p.evaluate(() => {
+        window.quarkResizeSuppressed = false;
+        window.addEventListener('resize', event => {
+          window.quarkResizeSuppressed = true;
+          event.stopImmediatePropagation();
+        }, { capture: true });
+      });
+      await p.setViewportSize({ width: 1440, height: 900 });
+      await expectTitles(96, 192);
+      await assertPage(2);
+      assert.ok(await p.evaluate(() => window.quarkResizeSuppressed), '缺少普通窗口缩放回调时仍按实际列数重新分页');
+      assert.equal(requests.length, 5, '从窄屏调宽只重排已经读取的影片');
       await filterTag(quarkFilter(p, '上映年份'), '2024').click();
       await until(() => requests.at(-2)?.year === '2024' && requests.at(-2)?.page === '1' && topPager.getByRole('status').textContent().then(text => text === '第 1 页'), '更改筛选后开启新目录');
     });
@@ -1476,7 +1488,7 @@ try {
       await expectPage(1, 0, 100);
       assert.equal(await filterTag(genre, '全部类型').getAttribute('aria-pressed'), 'true');
       assert.deepEqual(await genre.getByRole('button').allTextContents(), ['全部类型', ...quarkMovieGenres], '电影类型按指定顺序显示，旧类型从选项与筛选移除');
-      assert.equal(await p.locator('.filter-note').textContent(), '按上映时间从新到旧');
+      assert.equal(await p.locator('p.filter-note').textContent(), '按上映时间从新到旧');
       await next.click();
       await expectPage(2, 100, 200);
       await next.click();
@@ -1570,6 +1582,62 @@ try {
       assert.ok(await preparing.isHidden(), '真实来源故障仍显示错误');
     });
     console.log('PASS 夸克影院索引持续准备、自动展示结果、离开停止轮询、预热后重开和来源错误反馈');
+  }
+
+  async function verifyQuarkScopeExpansion() {
+    await withCloudFixture(async open => {
+      for (const paged of [false, true]) {
+        const { page: p } = await open({ hash: '#home', clock: true, viewport: { width: 1200, height: 900 } });
+        const initial = '364f2b4c-f152-42fb-acef-ddabf934713f', expanded = 'd1db0b09-773f-47d7-afce-7af53dd94d58';
+        const country = '美国', genre = '科幻';
+        const film = (id, title) => ({ ...cloudMovie, id, key: `quark-library:${id}`, title, countries: [country], genres: [genre] });
+        const cached = Array.from({ length: paged ? 101 : 1 }, (_, i) => film(String(9401000 + i), `美国科幻缓存样例 ${i + 1}`));
+        const added = film('9401999', '美国科幻补充样例');
+        const facets = { genres: quarkMovieGenres, years: ['2026'], countries: quarkCountries };
+        const requests = [];
+        let finished = false;
+        await p.route('**/api/quark/library?*', route => {
+          const query = new URL(route.request().url()).searchParams;
+          if (query.get('country') !== country || query.get('genre') !== genre) return route.fallback();
+          const page = Number(query.get('page')), revision = query.get('catalogRevision'), status = query.get('scopeStatus');
+          requests.push([page, revision, status, query.get('sort'), query.get('snapshot')]);
+          if (status) {
+            finished = true;
+            return route.fulfill({ json: { catalogRevision: initial, scopePending: false, scopeUpdated: true } });
+          }
+          const useExpanded = finished && !revision, rows = useExpanded ? [added, ...cached] : cached;
+          return route.fulfill({ json: { country, genre, items: rows.slice((page - 1) * 100, page * 100), hasMore: page * 100 < rows.length,
+            catalogRevision: useExpanded ? expanded : initial, scopePending: !useExpanded, facets, errors: [] } });
+        });
+        await p.evaluate(() => { location.hash = '#quark?category=movie&country=美国&genre=科幻'; });
+        const results = p.locator('#quark-library-results');
+        const pager = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true });
+        await results.getByRole('button', { name: '查看 美国科幻缓存样例 1', exact: true }).waitFor();
+        await p.getByText('正在后台补查更多符合条件的影片…', { exact: true }).waitFor();
+        assert.equal(requests.length, 1, '展示缓存不等待背景补查');
+        if (paged) {
+          await pager.getByRole('button', { name: '下一页', exact: true }).click();
+          await results.getByRole('button', { name: '查看 美国科幻缓存样例 101', exact: true }).waitFor();
+        } else await p.evaluate(() => window.scrollTo(0, 0));
+        await p.clock.fastForward(4000);
+        const refresh = p.getByRole('button', { name: '查看新补充的影片', exact: true });
+        if (paged) {
+          await refresh.waitFor();
+          assert.equal(await pager.getByRole('status').textContent(), '第 2 页');
+          assert.ok(await results.getByRole('button', { name: '查看 美国科幻缓存样例 101', exact: true }).isVisible());
+          assert.equal(requests.length, 3, '翻页后补查完成不会自动换版本');
+          await refresh.click();
+        }
+        await results.getByRole('button', { name: '查看 美国科幻补充样例', exact: true }).waitFor();
+        assert.deepEqual(requests, [
+          [1, null, null, 'latest-hot', '1'],
+          ...(paged ? [[2, initial, null, 'latest-hot', '1']] : []),
+          [1, initial, '1', 'latest-hot', '1'],
+          [1, null, null, 'latest-hot', '1'],
+        ], '状态查询只读旧版本，展示新增片目时才取得新版本');
+      }
+    });
+    console.log('PASS 夸克影院后台补查保留旧片目、首页自动补充、翻页后手动换版本');
   }
 
   async function verifyQuarkMotionComics() {
@@ -3169,7 +3237,7 @@ try {
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
   if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
-  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkMotionComics(); }
+  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
   else if (process.argv.includes('--quark-web-fallback-only')) await verifyQuarkAutomaticWebFallback();
@@ -4159,6 +4227,7 @@ try {
   await verifyQuarkReturnState();
   await verifyQuarkChronology();
   await verifyQuarkIndexWait();
+  await verifyQuarkScopeExpansion();
   await verifyQuarkMotionComics();
   await verifyCatalogFilters();
   await verifyQuarkSearchRetry();
