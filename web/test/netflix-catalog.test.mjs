@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { catalogLanguage } from '../lib/catalog-filters.mjs';
+import { catalogLanguage, compareQuarkItems } from '../lib/catalog-filters.mjs';
 import { createNetflixCatalog, isNetflixId } from '../lib/netflix-catalog.mjs';
 
 const TOKEN = 'fake.tmdb.read-token';
@@ -59,6 +59,25 @@ test('catalog languages normalize Chinese audio aliases independently of product
   for (const raw of ['中文字幕', '中国大陆', 'unknown', 'und', 'all', '']) assert.equal(catalogLanguage(raw), '');
 });
 
+test('Netflix combines TMDB popularity and scores without attributing them to Douban', async t => {
+  const titles = [movie(1, { release_date: '2025-02-01', vote_average: 8.7, popularity: 600 }),
+    movie(2, { release_date: '2025-01-01', vote_average: 9, popularity: 2 }),
+    movie(3, { release_date: '2025-06-01', vote_average: 8, popularity: 20 })];
+  const source = mockRequest({ countries: ['JP'], discover(url) { return response(url, list(url.pathname.endsWith('/movie') ? titles : [], 1)); } });
+  const catalog = createNetflixCatalog({ token: TOKEN, now: () => NOW, request: source.request });
+  t.after(() => catalog.stop());
+  const ids = result => result.items.map(item => item.tmdb.id);
+  const popular = await settled(catalog);
+  assert.deepEqual(ids(popular), [1, 2, 3]);
+  assert.match(popular.sortLabel, /TMDB 热度与评分/);
+  const scored = catalog.browse(query({ sort: 'score' }));
+  assert.deepEqual(ids(scored), [2, 1, 3]);
+  assert.match(scored.sortLabel, /TMDB 高分/);
+  assert.ok(scored.items.every(item => !item.douban));
+  assert.deepEqual(ids(catalog.browse(query({ sort: 'release' }))), [3, 1, 2]);
+  assert.deepEqual(scored.items.sort((a, b) => compareQuarkItems(a, b, 'score')).map(item => item.tmdb.id), [3, 1, 2]);
+});
+
 test('Netflix library unions every discovered region, excludes non-Netflix providers and paginates beyond page 25', async t => {
   const source = mockRequest({
     discover(url) {
@@ -102,6 +121,8 @@ test('Netflix library unions every discovered region, excludes non-Netflix provi
   assert.deepEqual(catalog.browse(query({ category: 'motion-comic' })).items.map(item => [item.id, item.seriesKey, item.seasonLabel]), [['tmdb:tv:4', undefined, undefined], ['tmdb:tv:5', '万妖图录传', '第三季']]);
   assert.deepEqual(catalog.browse(query({ category: 'variety' })).items.map(item => item.id), ['tmdb:tv:3']);
   assert.deepEqual(catalog.browse(query({ genre: '动画', year: '2026', country: '日本' })).items.map(item => [item.id, item.type, item.category, item.typeName]), [['tmdb:movie:760', 'movie', 'movie', '电影']]);
+  assert.equal(catalog.matchesTitle({ title: '日本限定', year: '2026', type: 'movie' }), true);
+  assert.equal(catalog.matchesTitle({ title: '日本限定', year: '2026', type: 'series' }), false);
   assert.equal(catalog.poster('tmdb:movie:760'), 'https://image.tmdb.org/t/p/w342/title.jpg');
   assert.equal(source.calls.filter(url => url.pathname.endsWith('/regions')).length, 1);
 });

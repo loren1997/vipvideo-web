@@ -125,6 +125,21 @@ export function catalogLanguage(value) {
   return languageAliases.get(label) || (/^[a-z]{2,3}$/.test(label) && !unknownLanguages.has(label) ? label : '');
 }
 
+// Normalize provider ranks to the same scale as catalog ratings.
+export const catalogPopularity = rank => 10 / Math.sqrt(1 + rank / 10);
+
+const premiere = ({ releaseDate, year = '' }) => releaseDate && (!year || releaseDate.slice(0, 4) <= year) ? releaseDate : year;
+const combinedRating = item => (item.catalogPopularity ?? 0) + (item.douban?.score ?? item.tmdb?.score ?? 0);
+
+export function quarkItemOrder(item, sort, scoreProvider = 'douban') {
+  return [sort === 'score' ? item[scoreProvider]?.score ?? -1 : sort === 'release-score' ? combinedRating(item) : 0, premiere(item)];
+}
+
+export function compareQuarkItems(a, b, sort, scoreProvider = 'douban') {
+  const [aRank, aDate] = quarkItemOrder(a, sort, scoreProvider), [bRank, bDate] = quarkItemOrder(b, sort, scoreProvider);
+  return bRank - aRank || bDate.localeCompare(aDate);
+}
+
 export function hasNetflixLabel(...fields) {
   return fields.some(field => (Array.isArray(field) ? field : [field]).slice(0, 64).some(item => {
     const label = typeof item === 'string' ? item : item?.provider_name || item?.name;

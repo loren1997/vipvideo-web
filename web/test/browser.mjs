@@ -263,20 +263,18 @@ try {
         quarkRequests.push({ path: parsed.pathname, method, body, query: Object.fromEntries(parsed.searchParams) });
         if (parsed.pathname === '/api/quark/library') {
           const category = parsed.searchParams.get('category') || 'movie', page = Number(parsed.searchParams.get('page'));
-          const newer = { ...cloudMovie, id: '7654322', title: '夸克新片样例', year: '2026', douban: { ...cloudMovie.douban, id: '7654322', score: 9.1 } };
+          const newer = { ...cloudMovie, id: '7654322', title: '夸克新片样例', year: '2026', netflix: true, subtitleStatus: 'zh', douban: { ...cloudMovie.douban, id: '7654322', score: 9.1 } };
           const peer = { ...cloudMovie, id: '7654324', title: '夸克同年样例', year: '2026', douban: { ...cloudMovie.douban, id: '7654324', score: 6.5 } };
-          const english = { ...cloudMovie, id: '7654325', title: '英语电影样例', year: '2026' };
-          let rows = category === 'movie' ? page === 1 ? [cloudMovie, peer, newer, english] : [{ ...cloudMovie, id: '7654323', title: '夸克下一页样例' }] : [{ ...cloudFilm, category }];
+          const foreign = { ...cloudMovie, id: '7654325', title: '外语字幕样例', year: '2026', subtitleStatus: 'foreign' };
+          let rows = category === 'movie' ? page === 1 ? [cloudMovie, peer, newer, ...(facetScenario ? [foreign] : [])] : [{ ...cloudMovie, id: '7654323', title: '夸克下一页样例' }] : [{ ...cloudFilm, category }];
           if (parsed.searchParams.get('sort') === 'score') rows = rows.sort((a, b) => b.douban.score - a.douban.score);
           if (parsed.searchParams.get('sort') === 'release') rows = rows.sort((a, b) => Number(b.year) - Number(a.year));
           if (parsed.searchParams.get('sort') === 'release-score') rows = rows.sort((a, b) => Number(b.year) - Number(a.year) || b.douban.score - a.douban.score);
           if (parsed.searchParams.get('year')) rows = rows.filter(row => row.year === parsed.searchParams.get('year'));
           if (parsed.searchParams.get('country')) rows = rows.filter(row => (row === newer ? ['美国', '日本'] : ['日本']).includes(parsed.searchParams.get('country')));
-          const netflix = parsed.searchParams.get('platform') === 'netflix';
-          const language = parsed.searchParams.get('language');
-          if (netflix) rows = rows.filter(row => row === newer || row === english);
-          if (language && language !== 'all') rows = rows.filter(row => language === (row === english ? 'en' : 'zh'));
-          return route.fulfill({ json: { items: rows, hasMore: category === 'movie' && page === 1, facets: { genres: ['剧情', '喜剧'], years: netflix || page === 1 ? ['2026', '2025'] : ['2025'], countries: netflix || page === 1 ? ['美国', '日本'] : ['日本'], languages: ['zh', 'en', 'fr'] }, sortLabel: parsed.searchParams.get('sort') === 'score' ? '已上映片目，豆瓣高分优先' : parsed.searchParams.get('sort') === 'release' ? '热门已上映片目，上映年份优先' : '热门已上映片目，年份优先、同年高分优先', errors: [] } });
+          const subtitles = parsed.searchParams.get('subtitles');
+          if (subtitles && subtitles !== 'all') rows = rows.filter(row => row.subtitleStatus === subtitles);
+          return route.fulfill({ json: { items: rows, hasMore: category === 'movie' && page === 1, facets: { genres: ['剧情', '喜剧'], years: page === 1 ? ['2026', '2025'] : ['2025'], countries: page === 1 ? ['美国', '日本'] : ['日本'] }, sortLabel: parsed.searchParams.get('sort') === 'score' ? '豆瓣高分优先，未收录豆瓣评分的影片排在后面' : parsed.searchParams.get('sort') === 'release' ? '按上映时间从新到旧' : '综合近期热度和评分', errors: [] } });
         }
         if (parsed.pathname === '/api/quark/library/detail') return route.fulfill({ json: parsed.searchParams.get('id') === cloudMovie.id ? cloudMovie : cloudFilm });
         if (parsed.pathname === '/api/quark/library/poster') {
@@ -1288,7 +1286,8 @@ try {
       assert.deepEqual(await p.locator('#quark-library-results .card-title').allTextContents(), ['夸克新片样例', '夸克同年样例', '夸克电影样例', '夸克下一页样例'], '默认年份优先且同年高分在前');
       await until(() => p.locator('#quark-library-results .poster-link img').evaluateAll(images => images.length === 4 && images.every(image => image.complete && image.naturalWidth > 0)), '同源目录海报实际完成解码');
       assert.ok((await p.locator('#quark-library-results .poster-link img').evaluateAll(images => images.map(image => image.src))).every(src => new URL(src).origin === base && new URL(src).pathname === '/api/quark/library/poster'));
-      await p.locator('.filter-note').getByText(/热门已上映片目.*年份优先、同年高分优先.*当前已加载/).waitFor();
+      await p.locator('.filter-note').getByText(/综合近期热度和评分.*当前已加载/).waitFor();
+      assert.ok(await p.getByRole('button', { name: '查看 夸克新片样例', exact: true }).locator('.netflix-badge').isVisible(), '混合目录标注奈飞影片');
       assert.match(await p.locator('#quark-library-results').textContent(), /豆瓣 7.2/);
       await p.getByLabel('夸克影片排序', { exact: true }).selectOption('release'); await until(() => p.locator('#quark-library-results .card-title').first().textContent().then(text => text === '夸克同年样例'), '热门候选按上映年份排列');
       assert.deepEqual(await p.locator('#quark-library-results .card-title').allTextContents(), ['夸克同年样例', '夸克新片样例', '夸克电影样例', '夸克下一页样例'], '无精确日期时同年保留热门候选原顺序');
@@ -1318,6 +1317,65 @@ try {
     });
   }
 
+  async function verifyQuarkReturnState() {
+    await withCloudFixture(async open => {
+      const { page: p } = await open({ hash: '#quark', viewport: { width: 1280, height: 720 } });
+      const films = Array.from({ length: 220 }, (_, index) => {
+        const id = String(9300000 + index);
+        return { ...cloudMovie, id, key: `quark-library:${id}`, title: `影院回返样例 ${index + 1}` };
+      });
+      const requests = [];
+      const facets = { genres: ['剧情'], years: ['2025', '2024'], countries: ['日本'] };
+      await p.route('**/api/quark/library?*', route => {
+        const query = new URL(route.request().url()).searchParams;
+        if (query.get('subtitles') !== 'foreign') return route.fallback();
+        requests.push(Object.fromEntries(query));
+        const page = Number(query.get('page'));
+        return route.fulfill({ json: { items: films.slice((page - 1) * 50, page * 50), hasMore: page < 5, facets, errors: [] } });
+      });
+      const target = films[145];
+      await p.route('**/api/quark/library/detail?*', route => new URL(route.request().url()).searchParams.get('id') === target.id
+        ? route.fulfill({ json: target }) : route.fallback());
+      const filters = new URLSearchParams({ category: 'movie', genre: '剧情', year: '2025', subtitles: 'foreign', country: '日本', sort: 'score' });
+      const hash = `#quark?${filters}`;
+      await p.evaluate(hash => { location.hash = hash; }, hash);
+      await p.getByRole('button', { name: `查看 ${films[99].title}`, exact: true }).waitFor();
+      const pager = p.getByRole('navigation', { name: '夸克影院分页', exact: true });
+      const more = pager.getByRole('button', { name: '下一页', exact: true }), previous = pager.getByRole('button', { name: '上一页', exact: true });
+      assert.ok(await previous.isDisabled());
+      await more.click();
+      await p.getByRole('button', { name: `查看 ${films[199].title}`, exact: true }).waitFor();
+      const selected = p.getByRole('button', { name: `查看 ${target.title}`, exact: true });
+      const cards = p.locator('#quark-library-results .media-card');
+      await p.evaluate(() => document.addEventListener('click', event => {
+        if (event.target.closest('#quark-library-results .poster-link')) window.quarkOpeningScroll = window.scrollY;
+      }, true));
+      for (const browserBack of [false, true]) {
+        await selected.click();
+        await p.getByRole('heading', { name: target.title, exact: true }).waitFor();
+        assert.ok(await p.evaluate(() => window.quarkOpeningScroll > 200), '从滚动后的第二批影片打开详情');
+        if (browserBack) await p.goBack();
+        else await p.getByRole('button', { name: '返回夸克影院', exact: true }).click();
+        await p.waitForURL(`**/${hash}`);
+        await until(() => selected.evaluate(el => el === document.activeElement && Math.abs(window.scrollY - window.quarkOpeningScroll) <= 2), '恢复海报焦点及打开详情前的滚动位置');
+        assert.equal(await cards.count(), 100, '返回保留第二页的100部影片');
+        assert.equal(await pager.getByRole('status').textContent(), '第 2 页');
+        assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4'], '返回不重新请求已经加载的目录页');
+      }
+      await more.click();
+      await p.getByRole('button', { name: `查看 ${films.at(-1).title}`, exact: true }).waitFor();
+      assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4', '5'], '返回后从原分页继续');
+      assert.equal(await cards.count(), 20);
+      assert.ok(await more.isDisabled());
+      await previous.click(); await selected.waitFor();
+      assert.equal(await pager.getByRole('status').textContent(), '第 2 页');
+      assert.equal(requests.length, 5, '上一页直接显示已读取影片');
+      await p.getByLabel('夸克上映年份', { exact: true }).selectOption('2024');
+      await until(() => requests.at(-2)?.year === '2024' && requests.at(-2)?.page === '1' && pager.getByRole('status').textContent().then(text => text === '第 1 页'), '更改筛选后开启新目录');
+    });
+    console.log('PASS 夸克影院返回按钮与浏览器后退保持筛选、已加载影片、滚动和焦点，继续原分页且筛选后重新请求');
+  }
+
   async function verifyQuarkMotionComics() {
     await withCloudFixture(async open => {
       const { page: p } = await open({ hash: '#quark' });
@@ -1341,26 +1399,23 @@ try {
         return route.fulfill({ json: { items, hasMore: page === 1, updatedAt: Date.UTC(2026, 10, 27), coverageRegions: ['JP'],
           facets: { genres: ['动画'], countries: ['中国大陆'], years: ['2025'], languages: ['zh'] }, errors: [] } });
       });
-      const filters = new URLSearchParams({ category: 'anime', platform: 'netflix', language: 'all', country: '中国大陆', sort: 'score' });
+      const filters = new URLSearchParams({ category: 'anime', subtitles: 'zh', country: '中国大陆', sort: 'score' });
       await p.evaluate(hash => { location.hash = hash; }, `#quark?${filters}`);
       const cards = p.locator('#quark-library-results .card-title');
-      await until(() => cards.count().then(count => count === 30), '动漫去重后继续查到首批30部');
-      assert.deepEqual(await cards.allTextContents(), [...firstPage, edition].map(row => row.title));
+      await until(() => cards.count().then(count => count === 32), '动漫跨来源页聚合且保留同名不同年份及类型');
+      assert.deepEqual(await cards.allTextContents(), [...firstPage, edition, older, movie].map(row => row.title));
       const firstCard = p.locator('#quark-library-results article').first();
       const picker = firstCard.locator('.card-seasons');
       assert.equal(await firstCard.getAttribute('data-focus-scope'), `film:${first.key}`, '按季合并后保留在先的播放标识');
       await picker.locator('summary').click();
       assert.deepEqual(await picker.getByRole('button').allTextContents(), ['第一季 · 2025', '第二季 · 2026'], '同季重复片目去重并保留不同季');
-      await p.getByRole('button', { name: '加载更多影片', exact: true }).click();
-      await until(() => cards.count().then(count => count === 32), '同名不同年份及不同类型保留');
-      assert.deepEqual(await cards.allTextContents(), [...firstPage, edition, older, movie].map(row => row.title));
-      assert.equal(await picker.evaluate(el => el.open), true, '追加下一批影片后选择列表仍展开');
+      assert.ok(await p.getByRole('button', { name: '下一页', exact: true }).isDisabled(), '源已结束时分页禁用下一页');
       const tab = p.locator('.category-tabs').getByRole('button', { name: '动态漫 / AI 漫剧', exact: true });
       await tab.click();
       await p.getByRole('button', { name: `查看 ${comic.title}`, exact: true }).waitFor();
       const selected = requests.filter(row => row.category === 'motion-comic');
-      assert.deepEqual(selected.map(row => [row.page, row.platform, row.language, row.country, row.sort]),
-        [['1', 'netflix', 'all', '中国大陆', 'score'], ['2', 'netflix', 'all', '中国大陆', 'score']]);
+      assert.deepEqual(selected.map(row => [row.page, row.platform, row.subtitles, row.country, row.sort]),
+        [['1', 'all', 'zh', '中国大陆', 'score'], ['2', 'all', 'zh', '中国大陆', 'score']]);
       assert.deepEqual(await cards.allTextContents(), [comic.title]);
       assert.equal(await tab.getAttribute('aria-pressed'), 'true');
       await p.setViewportSize({ width: 390, height: 844 });
@@ -1376,9 +1431,14 @@ try {
       await eighth.waitFor();
       await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowDown');
       assert.ok(await eighth.evaluate(el => el === document.activeElement), '电视遥控可打开合并卡片的季数选项并移到第八季');
+      const beforeReturn = requests.length, scroll = await p.evaluate(() => window.scrollY);
       await p.keyboard.press('Enter');
       await p.waitForURL(`**/#quark-detail?id=${comicSeason.id}`);
       await p.getByRole('heading', { name: comicSeason.title, exact: true }).waitFor();
+      await p.keyboard.press('Escape');
+      await until(() => eighth.evaluate(el => el === document.activeElement && el.closest('details').open), '电视返回恢复展开的选季列表与原季数焦点');
+      assert.ok(Math.abs(await p.evaluate(() => window.scrollY) - scroll) <= 2, '电视返回恢复滚动位置');
+      assert.equal(requests.length, beforeReturn, '电视返回无需重新读取列表');
     });
     console.log('PASS 夸克影院动态漫/AI漫剧分类和动漫跨页按季合并、30部批次、独立版与播放标识、筛选、手机布局和电视选季');
   }
@@ -2712,6 +2772,8 @@ try {
         const cinemaSort = p.getByLabel('夸克影片排序', { exact: true }); await cinemaSort.waitFor();
         const previousSort = await cinemaSort.elementHandle(); await cinemaSort.focus(); await p.keyboard.press('ArrowUp');
         await until(() => previousSort.evaluate(el => !el.isConnected), 'TV影院排序筛选完成重绘'); await previousSort.dispose();
+        await until(() => cinemaSort.inputValue().then(value => value === 'release'), 'TV影院切换到上映时间');
+        await cinemaSort.focus(); await p.keyboard.press('ArrowUp');
         await until(() => cinemaSort.inputValue().then(value => value === 'score'), 'TV影院保留豆瓣高分筛选');
         const cinemaHash = await p.evaluate(() => location.hash);
         const cloudPoster = p.getByRole('button', { name: `查看 ${cloudMovie.title}`, exact: true }); await cloudPoster.waitFor();
@@ -2772,139 +2834,12 @@ try {
     assert.deepEqual(resumeRequests[0], ['1', '1']);
     assert.ok(resumeRequests.slice(1).every(([page, resume]) => page === '1' && resume === null), '只有首个请求提交续查，其后轮询同一页');
 
-    const cloud = p.locator('#quark-library-results'), more = p.getByRole('button', { name: '加载更多影片', exact: true });
-    const pages = [], batchPages = [], extendedPages = [];
-    const coverage = { coverageRegions: ['JP', 'GB', 'US'], updatedAt: Date.UTC(2026, 10, 24), sortLabel: '按 TMDB 评分排序' };
-    const batchFilms = Array.from({ length: 64 }, (_, index) => {
-      const id = 7800000 + index, libraryId = `tmdb:movie:${id}`;
-      return { ...cloudMovie, id: libraryId, key: `quark-library:${libraryId}`, title: `奈飞分页样例 ${index + 1}`, netflix: true,
-        tmdb: { id, score: 8.2, url: `https://www.themoviedb.org/movie/${id}` } };
-    });
-    let syncState = 'unconfigured';
-    await p.route('**/api/quark/library?*', route => {
-      const params = new URL(route.request().url()).searchParams;
-      if (params.get('platform') !== 'netflix') return route.fallback();
-      assert.equal(params.get('language'), 'zh', '奈飞筛选和后续分页始终发送选定语言');
-      const page = Number(params.get('page')), country = params.get('country') || '';
-      if (params.get('sort') === 'score') {
-        const state = syncState === 'unconfigured' ? { unconfigured: true }
-          : syncState === 'syncing' ? { syncing: true, syncProgress: { completed: 0, total: 3 } }
-            : syncState === 'partial' ? { ...coverage, coverageRegions: ['JP'], provisional: true, syncing: true, syncProgress: { completed: 1, total: 3 },
-              items: batchFilms.slice((page - 1) * 30, page * 30), hasMore: page < 3 }
-              : syncState === 'backoff' ? { ...coverage, coverageRegions: ['GB', 'JP'], provisional: true, syncProgress: { completed: 2, total: 3 },
-                items: batchFilms.slice(0, 30), errors: ['同步暂缓，稍后可继续'] }
-                : syncState === 'unavailable' ? { unavailable: true, errors: ['检查同步进度失败'] }
-                  : { ...coverage, items: batchFilms.slice(0, 5), syncing: true, stale: true, errors: ['后台更新暂时失败'] };
-        return route.fulfill({ json: { items: [], hasMore: false, facets: fixtureFacets, ...state } });
-      }
-      if (params.get('sort') === 'release') {
-        extendedPages.push(page);
-        if (extendedPages.includes(27)) return route.fulfill({ json: { ...coverage, updatedAt: coverage.updatedAt + 1,
-          items: page === 1 ? [batchFilms[0], batchFilms.at(-1)] : [], hasMore: false, facets: fixtureFacets } });
-        return route.fulfill({ json: { ...coverage, items: page === 26 ? batchFilms.slice(0, 30) : [], hasMore: page < 27, facets: fixtureFacets } });
-      }
-      if (params.get('genre') === '喜剧') {
-        batchPages.push(page);
-        if (page === 3 && batchPages.filter(value => value === 3).length === 1) {
-          return route.fulfill({ json: { items: [], hasMore: false, unavailable: true, facets: fixtureFacets, errors: ['模拟目录暂时不可用'] } });
-        }
-        const filmPages = [batchFilms.slice(0, 20), batchFilms.slice(19, 40), batchFilms.slice(40, 60), batchFilms.slice(60)];
-        return route.fulfill({ json: { ...coverage, items: filmPages[page - 1], hasMore: page < filmPages.length, facets: fixtureFacets, errors: [] } });
-      }
-      pages.push([country, page]);
-      const matchPage = country === '日本' ? 0 : country === '美国' ? 2 : 3;
-      const hasMore = page < matchPage;
-      const unverified = country === '日本' && pages.filter(([name]) => name === '日本').length === 1;
-      return route.fulfill({ json: { items: page === matchPage ? [{ ...cloudMovie, netflix: true }] : [],
-        hasMore, facets: fixtureFacets, errors: unverified ? ['部分片目暂未核实国家或平台信息'] : [] } });
-    });
-    await p.locator('nav a[href="#quark"]').click();
-    await p.getByLabel('夸克影片平台').selectOption('netflix');
-    await cloud.getByRole('button', { name: '查看 夸克电影样例', exact: true }).waitFor();
-    assert.deepEqual(pages, [['', 1], ['', 2], ['', 3]], '自动跳过空页并保留奈飞筛选');
-    assert.ok(await more.isHidden(), '不足30部且目录已结束时隐藏加载更多');
-    await p.getByLabel('夸克制片国家/地区').selectOption('美国');
-    await until(() => pages.at(-1)[0] === '美国' && pages.at(-1)[1] === 2, '新组合筛选自动查到第2页');
-    await cloud.getByRole('button', { name: '查看 夸克电影样例', exact: true }).waitFor();
-    assert.deepEqual(pages.slice(3), [['美国', 1], ['美国', 2]], '第2页已有匹配后直接渲染');
-    await p.getByLabel('夸克制片国家/地区').selectOption('日本');
-    await cloud.getByRole('heading', { name: '暂未找到可确认的影片' }).waitFor();
-    await cloud.getByRole('button', { name: '重新加载' }).click();
-    await cloud.getByRole('heading', { name: /没有符合条件的影片/ }).waitFor();
-    assert.ok(await more.isHidden(), '确认无更多候选时结束分页');
-    assert.deepEqual(pages.slice(5), [['日本', 1], ['日本', 1]], '元信息未核实时重试同一页');
-    await p.getByLabel('夸克影片类型').selectOption('喜剧');
-    await more.waitFor();
-    const titles = cloud.locator('.card-title');
-    assert.deepEqual(await titles.allTextContents(), batchFilms.slice(0, 30).map(row => row.title), '首批恰好显示30部，跨页去重并保留溢出片目');
-    const firstPoster = cloud.getByRole('button', { name: '查看 奈飞分页样例 1', exact: true });
-    assert.equal(new URL(await firstPoster.locator('img').getAttribute('src')).searchParams.get('id'), batchFilms[0].id, 'TMDB 影片海报使用同源接口并保留目录 ID');
-    assert.equal(await firstPoster.locator('.rating-badge').textContent(), 'TMDB 8.2');
-    assert.match(await p.getByRole('status').filter({ hasText: 'TMDB / JustWatch' }).textContent(), /覆盖 3 个国家和地区/);
-    assert.deepEqual(batchPages, [1, 2]);
-    await more.click();
-    const retryMore = p.getByRole('button', { name: '重试加载更多', exact: true });
-    await retryMore.waitFor();
-    assert.equal(await titles.count(), 40, '请求失败时保留已读取的影片');
-    await retryMore.click();
-    await more.waitFor();
-    assert.deepEqual(await titles.allTextContents(), batchFilms.slice(0, 60).map(row => row.title), '重试同一页后补齐第二批30部');
-    assert.deepEqual(batchPages, [1, 2, 3, 3]);
-    await more.click();
-    await cloud.getByRole('button', { name: '查看 奈飞分页样例 64', exact: true }).waitFor();
-    assert.equal(await titles.count(), 64);
-    assert.ok(await more.isHidden(), '最后不足30部时显示剩余影片并隐藏加载更多');
-
-    const cloudSort = p.getByLabel('夸克影片排序');
-    await cloudSort.selectOption('release');
-    await until(() => extendedPages.length === 26, '检查奈飞片库第26页');
-    await firstPoster.waitFor();
-    assert.deepEqual(extendedPages, Array.from({ length: 26 }, (_, index) => index + 1), '奈飞跨地区片库可继续至第26页');
-    await more.click();
-    await until(() => extendedPages.length === 28, '同步完成后重新读取新片单第一页');
-    await cloud.getByRole('button', { name: '查看 奈飞分页样例 64', exact: true }).waitFor();
-    assert.deepEqual(extendedPages.slice(-2), [27, 1]);
-    assert.deepEqual(await titles.allTextContents(), [batchFilms[0].title, batchFilms.at(-1).title], '重新同步完成后不拼接两个版本的片单');
-    await cloudSort.selectOption('score');
-    await cloud.getByRole('heading', { name: '奈飞片库尚未配置' }).waitFor();
-    syncState = 'syncing';
-    await cloudSort.selectOption('release');
-    await firstPoster.waitFor();
-    await cloudSort.selectOption('score');
-    await cloud.getByRole('heading', { name: '正在同步奈飞片库' }).waitFor();
-    assert.ok(await p.getByText(/同步进度 0\/3 个地区/).isVisible());
-    const checkProgress = p.getByRole('button', { name: '检查同步进度', exact: true });
-    syncState = 'partial';
-    await checkProgress.click();
-    await more.waitFor();
-    assert.equal(await titles.count(), 30, '首次同步汇总部分地区后即可浏览');
-    assert.ok(await p.getByText(/首次同步尚未完成.*已覆盖 1 个国家和地区.*同步进度 1\/3 个地区/).isVisible());
-    await more.click();
-    await until(() => titles.count().then(count => count === 60), '首次同步未完成也能按30部继续浏览');
-    syncState = 'backoff';
-    await checkProgress.click();
-    await p.getByText('同步暂缓，稍后可继续', { exact: true }).waitFor();
-    assert.ok(await p.getByText(/首次同步尚未完成.*已覆盖 2 个国家和地区.*同步进度 2\/3 个地区/).isVisible());
-    assert.equal(await titles.count(), 30, '上游暂缓时保留已汇总的影片');
-    assert.ok(await checkProgress.isEnabled());
-    syncState = 'unavailable';
-    await checkProgress.click();
-    await p.locator('.filter-note[role="status"]').filter({ hasText: '检查同步进度失败' }).waitFor();
-    assert.equal(await titles.count(), 30, '检查同步状态失败时保留已展示的影片');
-    syncState = 'stale';
-    await checkProgress.click();
-    await p.getByText(/显示上次成功同步的片单/).waitFor();
-    assert.equal(await titles.count(), 5);
-    assert.equal(await p.getByText(/首次同步尚未完成/).count(), 0);
-    await p.route('**/api/quark/library/detail?*', route => new URL(route.request().url()).searchParams.get('id') === batchFilms[0].id ? route.fulfill({ json: batchFilms[0] }) : route.fallback());
-    await p.route('**/api/ratings?*', route => new URL(route.request().url()).searchParams.get('id') === batchFilms[0].id ? route.fulfill({ json: { tmdb: batchFilms[0].tmdb } }) : route.fallback());
-    await firstPoster.click();
-    await p.getByRole('heading', { name: batchFilms[0].title, exact: true }).waitFor();
-    await p.getByRole('link', { name: 'TMDB 8.2', exact: true }).waitFor();
-
-    const doubanFilms = Array.from({ length: 64 }, (_, index) => ({ ...cloudMovie, id: String(7900000 + index), title: `豆瓣分页样例 ${index + 1}` }));
-    const doubanPages = [doubanFilms.slice(0, 15), [], doubanFilms.slice(15, 31), doubanFilms.slice(31, 49), doubanFilms.slice(49)];
-    const requestedPages = [];
+    const cloud = p.locator('#quark-library-results'), pager = p.getByRole('navigation', { name: '夸克影院分页', exact: true });
+    const next = pager.getByRole('button', { name: '下一页', exact: true }), previous = pager.getByRole('button', { name: '上一页', exact: true });
+    const indicator = pager.getByRole('status'), titles = cloud.locator('.card-title');
+    const films = Array.from({ length: 210 }, (_, index) => ({ ...cloudMovie, id: String(7900000 + index), title: `混合目录分页样例 ${index + 1}` }));
+    const slices = [films.slice(0, 46), [], films.slice(44, 94), films.slice(94, 143), films.slice(143, 193), films.slice(193)];
+    const requests = [], netflixCursors = [];
     await p.evaluate(() => {
       const now = performance.now.bind(performance);
       window.catalogScanTime = 0;
@@ -2912,31 +2847,42 @@ try {
     });
     await p.route('**/api/quark/library?*', async route => {
       const params = new URL(route.request().url()).searchParams;
-      if (params.get('platform')) return route.fallback();
-      assert.equal(params.get('language'), 'zh');
+      assert.equal(params.get('platform'), 'all');
+      assert.equal(params.get('subtitles'), 'all');
       const page = Number(params.get('page'));
-      requestedPages.push(page);
-      if (page === 1) await p.evaluate(() => { window.catalogScanTime = 11000; });
-      return route.fulfill({ json: { items: doubanPages[page - 1], hasMore: page < doubanPages.length, facets: fixtureFacets,
-        errors: page <= 2 ? ['部分片目暂未核实原声语言，已暂时隐藏'] : [] } });
+      requests.push(page);
+      netflixCursors.push([params.get('netflixPage'), params.get('netflixRevision')]);
+      if (page <= 2) await p.evaluate(() => { window.catalogScanTime += 11000; });
+      if (page === 4 && requests.filter(value => value === 4).length === 1) {
+        return route.fulfill({ json: { items: [], unavailable: true, errors: ['模拟目录暂时不可用'], facets: fixtureFacets } });
+      }
+      return route.fulfill({ json: { items: slices[page - 1], hasMore: page < slices.length, facets: fixtureFacets,
+        netflixPage: page < 3 ? 1 : page - 1, netflixRevision: page < 3 ? '' : 'fixture-1',
+        incomplete: page === 1, errors: page === 1 ? ['部分字幕已验证影片的元数据暂不可读取'] : [] } });
     });
-    await p.evaluate(() => { location.hash = '#quark'; });
-    await more.waitFor();
-    assert.deepEqual(requestedPages, [1], '豆瓣核验耗时较长时直接显示已确认的影片');
-    assert.equal(await titles.count(), 15);
-    assert.equal(await retryMore.count(), 0);
-    await cloud.getByText('部分片目暂未核实原声语言，已暂时隐藏', { exact: true }).waitFor();
-    await more.click();
-    await more.waitFor();
-    assert.deepEqual(requestedPages, [1, 2, 3]);
-    assert.deepEqual(await titles.allTextContents(), doubanFilms.slice(0, 30).map(row => row.title), '自动跳过无已核实影片的源页并补齐首批30部');
-    await more.click();
-    await more.waitFor();
-    assert.deepEqual(await titles.allTextContents(), doubanFilms.slice(0, 60).map(row => row.title), '下一批继续加载30部且保留已有影片');
-    await more.click();
-    await until(() => titles.count().then(count => count === 64), '继续显示最后4部影片');
-    assert.ok(await more.isHidden());
-    assert.deepEqual(requestedPages, [1, 2, 3, 4, 5]);
+    const expectPage = async (number, first, end) => {
+      await until(async () => await indicator.textContent() === `第 ${number} 页` && await titles.count() === end - first, `第${number}页显示${end - first}部影片`);
+      assert.deepEqual(await titles.allTextContents(), films.slice(first, end).map(row => row.title));
+    };
+    await p.locator('nav a[href="#quark"]').click();
+    await expectPage(1, 0, 46);
+    assert.deepEqual(requests, [1], '预算结束先展示本页已取得的影片');
+    assert.ok(await cloud.getByRole('button', { name: '重新加载', exact: true }).isVisible(), '目录返回部分影片时提供重试入口');
+    await next.click();
+    await until(() => requests.length === 2 && next.isEnabled(), '空来源页扫描结束');
+    await expectPage(1, 0, 46);
+    await next.click();
+    await expectPage(2, 46, 94);
+    assert.deepEqual(requests, [1, 2, 3, 4], '跨源页去重且暂时故障时保留已取得的影片');
+    await previous.click(); await expectPage(1, 0, 46);
+    await next.click(); await expectPage(2, 46, 94);
+    assert.deepEqual(requests, [1, 2, 3, 4], '前后移动已读页无需重新请求');
+    await next.click(); await expectPage(3, 94, 194);
+    assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '下一页从失败源页继续，最多100部');
+    assert.deepEqual(netflixCursors.slice(0, 5), [['1', ''], ['1', ''], ['1', ''], ['2', 'fixture-1'], ['2', 'fixture-1']], '奈飞独立游标随成功返回推进，失败源页重试保持游标');
+    await next.click(); await expectPage(4, 194, 210);
+    assert.ok(await next.isDisabled(), '最后一页可直接显示前面留下的影片');
+    assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '跨过100部的溢出影片不会丢失或重新请求');
   }
 
   async function verifyCatalogFilters() {
@@ -2965,64 +2911,57 @@ try {
         await until(() => catalogRequests.at(-1)?.source === 'second' && catalogRequests.at(-1)?.country === '美国' && catalogRequests.at(-1)?.platform === 'netflix' && catalogRequests.at(-1)?.page === 1, '换源保留组合筛选并重置分页');
         await p.reload(); await p.getByRole('button', { name: '播放 喜剧春日样例', exact: true }).waitFor();
         assert.equal(await p.getByLabel('影片平台').inputValue(), 'netflix'); assert.equal(await country.inputValue(), '美国');
-        assert.equal(await p.getByLabel('影片语言', { exact: true }).count(), 0, '首页不显示夸克专用的语言筛选');
+        assert.equal(await p.getByLabel('字幕语言', { exact: true }).count(), 0, '首页不显示夸克专用的字幕筛选');
 
         await p.locator('nav a[href="#quark"]').click();
         const cloudYear = p.getByLabel('夸克上映年份'), cloudCountry = p.getByLabel('夸克制片国家/地区');
-        const language = p.getByLabel('夸克影片语言', { exact: true });
-        const english = p.getByRole('button', { name: '查看 英语电影样例', exact: true });
+        const subtitles = p.getByLabel('夸克字幕语言', { exact: true });
+        const foreign = p.getByRole('button', { name: '查看 外语字幕样例', exact: true });
         await p.getByRole('button', { name: '查看 夸克下一页样例', exact: true }).waitFor();
-        assert.equal(await language.inputValue(), 'zh');
-        assert.equal(await english.count(), 0, '默认仅显示中文片目');
-        assert.equal(await language.locator('option[value="fr"]').textContent(), '法语', '语言选项以中文展示目录发现的原声语言');
+        assert.equal(await subtitles.inputValue(), 'all');
+        assert.ok(await foreign.isVisible(), '默认全部字幕状态均可浏览');
+        assert.equal(await p.getByLabel('夸克影片平台').count(), 0, '夸克影院不再单独筛选平台');
+        assert.deepEqual(await subtitles.locator('option').allTextContents(), ['全部', '中文', '外语']);
+        assert.deepEqual(await p.getByLabel('夸克影片排序').locator('option').allTextContents(), ['豆瓣高分', '上映时间', '热门+评分']);
         const languageStart = quarkRequests.length;
-        await language.selectOption('all');
-        await english.waitFor();
+        await subtitles.selectOption('zh');
+        await until(() => p.locator('#quark-library-results .card-title').allTextContents().then(titles => titles.join() === '夸克新片样例'), '仅显示字幕已核实为中文的片目');
         const quarkPages = () => quarkRequests.slice(languageStart).filter(r => r.path === '/api/quark/library');
-        await until(() => quarkPages().some(r => r.query.language === 'all' && r.query.page === '2'), '全部语言的后续分页');
-        assert.deepEqual([quarkPages()[0].query.language, quarkPages()[0].query.page], ['all', '1'], '切换语言从第一页重新读取');
-        await p.reload(); await english.waitFor();
-        assert.equal(await language.inputValue(), 'all', '重新加载显式全部语言地址时保留语言选择');
-        await language.selectOption('en');
-        await until(() => p.locator('#quark-library-results .card-title').allTextContents().then(titles => titles.join() === '英语电影样例'), '只显示英语影片');
-        await p.getByLabel('夸克影片平台').selectOption('netflix');
-        await until(() => quarkPages().some(r => r.query.platform === 'netflix' && r.query.language === 'en' && r.query.page === '1'), '切换奈飞保留英语');
+        assert.deepEqual([quarkPages()[0].query.subtitles, quarkPages()[0].query.platform, quarkPages()[0].query.page], ['zh', 'all', '1'], '切换字幕语言从第一个混合目录源页开始');
+        await subtitles.selectOption('foreign'); await foreign.waitFor();
+        await p.reload(); await foreign.waitFor();
+        assert.equal(await subtitles.inputValue(), 'foreign', '重新加载后保留字幕选择');
         await p.getByRole('button', { name: '电视剧', exact: true }).click();
-        await until(() => quarkPages().some(r => r.query.category === 'tv' && r.query.language === 'en' && r.query.page === '1'), '切换电视剧保留英语');
-        assert.equal(await language.inputValue(), 'en');
+        await until(() => quarkPages().some(r => r.query.category === 'tv' && r.query.subtitles === 'foreign' && r.query.page === '1'), '切换电视剧保留字幕筛选');
+        await p.getByRole('heading', { name: '暂无符合条件且字幕已核实的影片' }).waitFor();
+        assert.equal(await subtitles.inputValue(), 'foreign');
         await p.locator('nav a[href="#quark"]').click();
         await p.getByRole('button', { name: '查看 夸克下一页样例', exact: true }).waitFor();
         assert.deepEqual(await cloudYear.locator('option').evaluateAll(options => options.map(option => option.value)), ['', '2026', '2025']);
-        await cloudCountry.selectOption('日本'); await p.getByLabel('夸克影片平台').selectOption('netflix');
-        await until(() => p.locator('#quark-library-results .card-title').allTextContents().then(titles => titles.join() === '夸克新片样例'), '夸克影院进入奈飞片库');
-        assert.equal(await cloudCountry.inputValue(), '', '切换奈飞时重置制片地区筛选');
+        await cloudCountry.selectOption('日本');
+        await p.getByRole('button', { name: '查看 夸克下一页样例', exact: true }).waitFor();
         const previousRequests = quarkRequests.length;
         await cloudYear.selectOption('2026');
         const yearRequest = () => quarkRequests.slice(previousRequests).find(r => r.path === '/api/quark/library' && r.query.year === '2026');
         await until(yearRequest, '夸克组合筛选重置页码');
         const { query } = yearRequest();
-        assert.deepEqual([query.country, query.platform, query.page], ['', 'netflix', '1']);
+        assert.deepEqual([query.country, query.platform, query.page], ['日本', 'all', '1']);
         await p.setViewportSize({ width: 390, height: 844 });
         assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, '手机组合筛选不溢出');
         const { page: tv } = await open({ hash: '#quark', tv: true, viewport: { width: 1280, height: 720 } });
         await tv.getByRole('button', { name: '查看 夸克新片样例', exact: true }).waitFor();
-        const tvPlatform = tv.getByLabel('夸克影片平台');
+        const tvSubtitles = tv.getByLabel('夸克字幕语言', { exact: true });
         await tv.getByLabel('夸克制片国家/地区').focus(); await tv.keyboard.press('ArrowRight');
-        assert.ok(await tvPlatform.evaluate(el => el === document.activeElement), '遥控右键从国家到平台');
+        assert.ok(await tvSubtitles.evaluate(el => el.value === 'all' && el === document.activeElement), '遥控右键从国家进入默认全部的字幕筛选');
         await tv.keyboard.press('ArrowDown');
-        await until(() => tvPlatform.evaluate(el => el.value === 'netflix' && el === document.activeElement), '遥控切换Netflix后焦点留在平台');
-        await tv.keyboard.press('ArrowRight');
-        const tvLanguage = tv.getByLabel('夸克影片语言', { exact: true });
-        assert.ok(await tvLanguage.evaluate(el => el.value === 'zh' && el === document.activeElement), '遥控右键从平台进入默认中文的语言列表');
-        await tv.keyboard.press('ArrowUp');
-        await until(() => tvLanguage.evaluate(el => el.value === 'all' && el === document.activeElement), '遥控切换全部语言后保留语言焦点');
+        await until(() => tvSubtitles.evaluate(el => el.value === 'zh' && el === document.activeElement), '遥控切换中文字幕后保留字幕焦点');
         await verifyCatalogFilterStates(p);
       });
     } finally { facetScenario = wasEnabled; }
-    console.log('PASS 首页和夸克影院真实年份、国家/地区和Netflix组合筛选、换源分页与刷新');
+    console.log('PASS 首页平台筛选与夸克混合目录字幕、年份、地区、排序及每页100部分页');
   }
   if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
-  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkMotionComics(); }
+  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
   else if (process.argv.includes('--quark-web-fallback-only')) await verifyQuarkAutomaticWebFallback();
@@ -4009,6 +3948,7 @@ try {
   await verifyQuarkProgressReadiness();
   await verifyQuarkPictureReadiness();
   await verifyQuarkPublicSearch();
+  await verifyQuarkReturnState();
   await verifyQuarkMotionComics();
   await verifyCatalogFilters();
   await verifyQuarkSearchRetry();

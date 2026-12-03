@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { catalogLanguage, catalogSeason, knownMotionComicSeries, motionComicTitle, normalizeCountries } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, knownMotionComicSeries, motionComicTitle, normalizeCountries } from './catalog-filters.mjs';
 import { request as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
@@ -48,10 +48,11 @@ function summarize(raw, kind) {
   const releaseDate = date(raw.release_date || raw.first_air_date);
   const votes = Number.isSafeInteger(raw.vote_count) && raw.vote_count > 0 ? raw.vote_count : 0;
   const score = votes && Number.isFinite(raw.vote_average) && raw.vote_average > 0 && raw.vote_average <= 10 ? raw.vote_average : null;
+  const popularity = Number.isFinite(raw.popularity) && raw.popularity >= 0 ? raw.popularity : undefined;
   const posterPath = typeof raw.poster_path === 'string' && POSTER.test(raw.poster_path) ? raw.poster_path : '';
   const countryCodes = regionCodes([...(Array.isArray(raw.origin_country) ? raw.origin_country : []), ...(Array.isArray(raw.production_countries) ? raw.production_countries.map(country => country?.iso_3166_1) : [])]);
   return { kind, id: raw.id, title, original_title: originalTitle, original_language: catalogLanguage(raw.original_language),
-    genre_ids: genreIds, release_date: releaseDate, vote_count: votes, vote_average: score, poster_path: posterPath, origin_country: countryCodes };
+    genre_ids: genreIds, release_date: releaseDate, vote_count: votes, vote_average: score, popularity, poster_path: posterPath, origin_country: countryCodes };
 }
 
 function itemOf(summary, regions) {
@@ -66,7 +67,7 @@ function itemOf(summary, regions) {
     type, typeName, category, ...(type === 'series' ? catalogSeason(title) : undefined), language: summary.original_language, year: releaseDate.slice(0, 4), releaseDate, releaseStatus: 'released', countries: normalizeCountries(summary.origin_country),
     genres: [...new Set(genreIds.map(genre => GENRE[genre]))], netflix: true, availabilityRegions: regions,
     poster: summary.poster_path ? `https://image.tmdb.org/t/p/w342${summary.poster_path}` : '',
-    tmdb: { id: externalId, score: summary.vote_average, votes: summary.vote_count, url: `https://www.themoviedb.org/${kind}/${externalId}`, attribution: 'TMDB' },
+    tmdb: { id: externalId, score: summary.vote_average, votes: summary.vote_count, popularity: summary.popularity, url: `https://www.themoviedb.org/${kind}/${externalId}`, attribution: 'TMDB' },
   };
 }
 
@@ -138,6 +139,9 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
   if (snapshot && checkpoint?.at <= snapshot.at) checkpoint = undefined;
   let job, nextAttempt = 0, warning = '', throttledUntil = 0, progress;
   const visible = () => snapshot || checkpoint?.view;
+  const titleKey = item => /^\d{4}$/.test(item.year) && item.title && item.type
+    ? JSON.stringify([item.title.normalize('NFKC').toLowerCase().replace(/\s+/gu, ''), item.year, item.type]) : '';
+  let badgeView, badgeTitles;
 
   async function fetchJson(path, params, signal = shutdown.signal) {
     const url = new URL(path, API);
@@ -291,6 +295,7 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
             if (old) {
               old.regions.add(region);
               old.original_language ||= row.original_language;
+              old.popularity ??= row.popularity;
             } else rows.set(key, { ...row, regions: new Set([region]) });
           }
           completed.add(region);
@@ -348,12 +353,14 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         if (inYear) for (const country of item.countries) countries.add(country);
         if (inCountry && inYear) matching.push(item);
       }
-      const score = (a, b) => (b.tmdb.score ?? -1) - (a.tmdb.score ?? -1);
-      matching.sort((a, b) => (values.sort === 'score' ? score(a, b)
-        : b.year.localeCompare(a.year) || (values.sort === 'release-score' ? score(a, b) : 0) || b.releaseDate.localeCompare(a.releaseDate))
-        || a.id.localeCompare(b.id));
+      if (values.sort === 'release-score') {
+        matching.sort((a, b) => (b.tmdb.popularity ?? -1) - (a.tmdb.popularity ?? -1) || b.tmdb.votes - a.tmdb.votes
+          || compareQuarkItems(a, b, 'release') || a.id.localeCompare(b.id));
+        for (let rank = 0; rank < matching.length; rank++) matching[rank] = { ...matching[rank], catalogPopularity: catalogPopularity(rank) };
+      }
+      matching.sort((a, b) => compareQuarkItems(a, b, values.sort, 'tmdb') || a.id.localeCompare(b.id));
       const start = (values.page - 1) * PAGE_SIZE;
-      const sortLabel = values.sort === 'score' ? 'TMDB 评分优先' : values.sort === 'release-score' ? '上映年份优先、同年 TMDB 评分优先' : '上映日期优先';
+      const sortLabel = values.sort === 'score' ? 'TMDB 高分优先' : values.sort === 'release-score' ? 'TMDB 热度与评分综合排序' : '上映时间优先';
       return { ...values, items: structuredClone(matching.slice(start, start + PAGE_SIZE)), total: matching.length, hasMore: start + PAGE_SIZE < matching.length,
         facets: { genres: [...genres].sort((a, b) => a.localeCompare(b, 'zh-CN')), years: [...years].sort().reverse(),
           countries: [...countries].sort((a, b) => a.localeCompare(b, 'zh-CN')), languages: [...languages].sort() },
@@ -364,6 +371,24 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
     },
     poster(id) {
       return details.get(id)?.item.poster || visible()?.items.get(id)?.poster || undefined;
+    },
+    item(id) { return details.get(id)?.item || visible()?.items.get(id); },
+    matchesTitle(item) {
+      const current = visible(), key = titleKey(item);
+      if (!current || !key) return false;
+      if (current !== badgeView) {
+        badgeView = current;
+        badgeTitles = new Map();
+        for (const candidate of current.items.values()) {
+          const candidateKey = titleKey(candidate);
+          if (candidateKey) badgeTitles.set(candidateKey, [...(badgeTitles.get(candidateKey) || []), candidate]);
+        }
+      }
+      const original = (item.originalTitle || '').normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+      return (badgeTitles.get(key) || []).some(candidate => {
+        const candidateOriginal = candidate.originalTitle.normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+        return !original || !candidateOriginal || original === candidateOriginal;
+      });
     },
     async detail(id) {
       shutdown.signal.throwIfAborted();

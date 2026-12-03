@@ -49,6 +49,66 @@ test('saved inventory recognizes legacy renamed film records but does not guess 
   assert.deepEqual((await restored.savedFiles({ ...detail, title: '影' })).files, []);
 });
 
+test('subtitle coverage uses explicit evidence on active ready editions without requests or writes', async t => {
+  const { service, options, state, metadata, connect, save } = await fixture(t); await connect();
+  const film = { ...detail, source: 'quark-library', id: '12345', type: 'movie' };
+  state.source.push(sourceSubtitle('chinese', '影片.2026.zh-Hans.forced.srt'), sourceSubtitle('english', '影片.2026.eng.srt'));
+  const saved = await save(film);
+  assert.equal(saved.status, 'ready');
+  assert.deepEqual(service.subtitleCoverage(), new Map([['12345', 'zh']]));
+  const registry = JSON.parse(metadata.get('quark-registry-v1'));
+  const original = registry.assets[0];
+  assert.equal(original.catalogId, film.id);
+  assert.equal(original.subtitles.length, 2);
+  const chinese = original.subtitles.find(row => row.sourceName.includes('zh-Hans'));
+  const english = original.subtitles.find(row => row.sourceName.includes('.eng.'));
+  const version = (catalogId, sourceName, extra = {}) => ({ ...original, id: String(registry.assets.length).padStart(32, '0'), fid: 'copy-' + registry.assets.length, catalogId, sourceName, subtitles: [], ...extra });
+  const add = (...args) => registry.assets.push(version(...args));
+  add('12345', '影片.No.Chinese.Subs.mp4');
+  add('12346', '影片.No.Chinese.Subs.mp4', { subtitles: [english] });
+  add('12347', '影片.2026.国语.zh.mp4', { subtitles: [english] });
+  add('12348', '影片.无中文字幕.mp4');
+  add('12348', '影片.2026.4K.mp4');
+  add('12349', '剧集.无中文字幕.mp4', { series: true });
+  add('12350', '影片.无中文字幕.mp4', { subtitles: [{ ...chinese, status: 'saving' }] });
+  add('12351', '影片.简繁中字.mp4', { status: 'saving' });
+  add('12352', '影片.简繁中字.mp4', { account: 'b'.repeat(64) });
+  add('12353', '影片.简繁中字.mp4');
+  add('12354', '影片.无中文字幕.中文字幕.mp4');
+  add('12355', '影片.简繁中字.mp4', { parent: 'retired-folder' });
+  add('tmdb:movie:12356', '影片.仅英文字幕.mp4');
+  add('12357', '影片.无中文字幕.mp4', { subtitles: [{ ...english, sourceName: '影片.2026.srt' }] });
+  await service.stop();
+  metadata.set('quark-registry-v1', JSON.stringify(registry));
+  const restored = createQuark(options); t.after(() => restored.stop());
+  const start = state.calls.length, before = new Map(metadata);
+  assert.deepEqual(restored.subtitleCoverage(), new Map([['12345', 'zh'], ['12346', 'foreign'], ['12353', 'zh'], ['tmdb:movie:12356', 'foreign']]));
+  assert.equal(state.calls.length, start);
+  assert.deepEqual(metadata, before);
+  await restored.configure({ enabled: true, cookie: COOKIE_B });
+  assert.deepEqual(restored.subtitleCoverage(), new Map());
+});
+
+test('subtitle coverage can link a legacy asset only through matching Quark library history', async t => {
+  const { service, options, state, metadata, connect, save } = await fixture(t); await connect();
+  const film = { ...detail, source: 'quark-library', id: '12345', type: 'movie', key: 'quark-library:12345' };
+  state.source = [sourceVideo('film', '影片.2026.中字.mp4')];
+  const saved = await save(film);
+  assert.equal(saved.status, 'ready');
+  const registry = JSON.parse(metadata.get('quark-registry-v1'));
+  delete registry.assets[0].catalogId;
+  await service.stop();
+  metadata.set('quark-registry-v1', JSON.stringify(registry));
+  const history = { ...film, quarkAsset: saved.assetId };
+  const wrongTitle = { ...history, id: '12346', key: 'quark-library:12346' };
+  let rows = [wrongTitle];
+  options.store.list = kind => kind === 'history' ? rows : [history];
+  const restored = createQuark(options); t.after(() => restored.stop());
+  assert.deepEqual(restored.subtitleCoverage(), new Map());
+  rows = [history, wrongTitle];
+  assert.deepEqual(restored.subtitleCoverage(), new Map([['12345', 'zh']]));
+});
+
 test('saved inventory rechecks asset visibility after awaiting the directory', async t => {
   const { service, state, connect, save } = await fixture(t); await connect(); await save({ ...detail, category: 'adult', type: 'movie' });
   let visible = true;

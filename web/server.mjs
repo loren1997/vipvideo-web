@@ -206,7 +206,10 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         }
         if (path === '/api/quark/settings' && method === 'GET') return json(res, 200, quarkStatus(await quarkService.settings()));
         if (path === '/api/quark/library' && method === 'GET') {
-          const result = await cloudCatalog.browse(Object.fromEntries(['category', 'genre', 'year', 'country', 'platform', 'sort', 'page', 'language'].filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)])));
+          const options = Object.fromEntries(['category', 'genre', 'year', 'country', 'platform', 'sort', 'page', 'language', 'subtitles', 'netflixPage', 'netflixRevision'].filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)]));
+          if (options.subtitles !== undefined && options.platform && options.platform !== 'all') throw badRequest('字幕筛选适用于统一夸克片库');
+          const result = (options.platform === 'all' || options.subtitles !== undefined) && typeof cloudCatalog.browseCombined === 'function'
+            ? await cloudCatalog.browseCombined(options, quarkService.subtitleCoverage?.()) : await cloudCatalog.browse(options);
           requireSession(hashToken(token));
           return json(res, 200, result);
         }
@@ -611,7 +614,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const port = Number(process.env.PORT ?? 3000);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 必须是 1–65535 的整数');
     const app = createApp();
-    app.server.listen(port, '0.0.0.0', () => { app.maintenance.start(); app.live.start?.(); app.discovery.start(); app.quark.start?.(); app.quarkSearch.start?.(); console.log(`VipVideo Web 正在监听端口 ${port}`); });
+    app.server.listen(port, '0.0.0.0', () => { app.maintenance.start(); app.live.start?.(); app.discovery.start(); app.quark.start?.(); app.quarkSearch.start?.(); app.quarkCatalog.start?.(); console.log(`VipVideo Web 正在监听端口 ${port}`); });
     app.server.on('error', (error) => { console.error(error); process.exitCode = 1; app.store.close(); });
     let stopping = false;
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => {

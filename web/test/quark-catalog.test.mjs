@@ -72,6 +72,34 @@ test('official public catalog supplies posters, scores and metadata without sour
   assert.equal(store.values.has('config'), false);
 });
 
+test('the production catalog warmer shares requests, refreshes its first pages and stops its timer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let at = Date.UTC(2026, 11, 4);
+  const { catalog, calls } = fixture(url => {
+    const start = Number(url.searchParams.get('start'));
+    const items = url.pathname.endsWith('/movie/recommend') ? Array.from({ length: 20 }, (_, index) => film({ id: String(100 + start + index) })) : [];
+    return response({ items, total: items.length ? 60 : 0 }, 200, url.href);
+  }, { now: () => at });
+  t.after(() => catalog.stop());
+  const options = { category: 'movie', sort: 'release-score', subtitles: 'all' };
+  const warming = catalog.start();
+  assert.equal(catalog.start(), warming);
+  assert.equal((await catalog.browseCombined(options)).items.length, 20);
+  await warming;
+  const movies = () => calls.filter(({ url }) => url.pathname.endsWith('/movie/recommend')).map(({ url }) => url.searchParams.get('start'));
+  assert.deepEqual(movies(), ['0', '20', '40']);
+  assert.deepEqual(new Set(calls.filter(({ url }) => url.searchParams.get('count') === '20').map(({ url }) => url.searchParams.get('tags'))), new Set(['', '电视剧', '动画', '漫剧', '综艺']));
+  assert.equal((await catalog.browseCombined({ ...options, page: 2 })).items.length, 20);
+  assert.deepEqual(movies(), ['0', '20', '40']);
+  at += HOUR / 2;
+  t.mock.timers.tick(HOUR / 2);
+  await catalog.start();
+  assert.deepEqual(movies(), ['0', '20', '40', '0', '20', '40']);
+  await catalog.stop();
+  t.mock.timers.tick(HOUR / 2);
+  assert.equal(movies().length, 6);
+});
+
 test('year and genre are sent to Douban and checked again when upstream ignores one filter', async t => {
   const { catalog, calls } = fixture(url => response({ total: 65, items: [film(), film({ id: '999998', year: '2024' }), film({ id: '999999', card_subtitle: '2025 / 美国 / 恐怖 / 导演' })] }, 200, url.href));
   t.after(() => catalog.stop());
@@ -154,6 +182,53 @@ test('audio language uses verified detail rather than translated titles, country
   assert.equal(restored.calls.length, 0);
 });
 
+test('combined catalogue includes Netflix and filters only on confirmed subtitle evidence', async t => {
+  const recent = film({ id: '1', title: '海外片', languages: ['英语'], rating: { count: 200, value: 8.5 } });
+  const unknown = film({ id: '2', title: '字幕未核实', languages: ['国语'] });
+  const older = film({ id: '3', title: '已核实的旧影片', year: '2002', languages: ['日语'] });
+  const netflixId = 'tmdb:movie:700';
+  const netflixItem = { id: netflixId, title: '奈飞影片', category: 'movie', type: 'movie', countries: ['美国'], genres: ['剧情'], year: '2025',
+    releaseDate: '2025-07-01', releaseStatus: 'released', language: 'en', netflix: true, tmdb: { id: 700, score: 9.9 } };
+  const netflixCalls = [];
+  const { catalog, calls } = fixture(url => url.pathname.endsWith('/recommend')
+    ? response({ items: [recent, unknown], total: 2 }, 200, url.href) : response(older, 200, url.href), {
+    netflix: { item: id => id === netflixId ? netflixItem : undefined, browse(values) { netflixCalls.push(values); return { items: [netflixItem], hasMore: false }; } },
+  });
+  t.after(() => catalog.stop());
+  const evidence = new Map([['1', 'zh'], ['3', 'zh'], [netflixId, 'foreign']]);
+  const combined = await catalog.browseCombined({ sort: 'score' }, evidence);
+  assert.deepEqual(combined.items.map(item => [item.id, item.subtitleStatus, !!item.netflix]), [['1', 'zh', false], ['2', 'unknown', false], [netflixId, 'foreign', true]]);
+  assert.equal(netflixCalls[0].sort, 'release');
+  assert.ok(!calls[0].url.searchParams.get('tags').includes('华语'));
+  assert.deepEqual((await catalog.browseCombined({ subtitles: 'zh' }, evidence)).items.map(item => item.id).sort(), ['1', '3']);
+  assert.deepEqual((await catalog.browseCombined({ subtitles: 'foreign' }, evidence)).items.map(item => item.id), [netflixId]);
+  assert.equal(netflixCalls.length, 1, 'matching subtitle groups use known title IDs directly');
+  assert.equal((await catalog.browseCombined({ subtitles: 'zh' })).items.length, 0);
+  await assert.rejects(catalog.browseCombined({ subtitles: 'en' }, evidence), { status: 400 });
+});
+
+test('combined catalogue keeps a Netflix cursor through first sync and replays from a new snapshot', async t => {
+  let updatedAt;
+  const pages = [];
+  const { catalog } = fixture(url => response({ items: [], total: 100 }, 200, url.href), {
+    netflix: { browse({ page }) {
+      pages.push(page);
+      return updatedAt ? { items: [{ id: `tmdb:movie:${page}`, netflix: true }], updatedAt, hasMore: true } : { items: [], syncing: true };
+    } },
+  });
+  t.after(() => catalog.stop());
+  const initial = await catalog.browseCombined({ page: 1, netflixPage: '1', netflixRevision: '' });
+  assert.equal(initial.netflixPage, 1);
+  updatedAt = 100;
+  const synced = await catalog.browseCombined({ page: 2, netflixPage: initial.netflixPage, netflixRevision: initial.netflixRevision });
+  assert.equal(synced.items[0].id, 'tmdb:movie:1');
+  assert.equal(synced.netflixPage, 2);
+  updatedAt = 101;
+  const refreshed = await catalog.browseCombined({ page: 3, netflixPage: synced.netflixPage, netflixRevision: synced.netflixRevision });
+  assert.equal(refreshed.items[0].id, 'tmdb:movie:1');
+  assert.deepEqual(pages, [1, 1, 2, 1]);
+});
+
 test('unfinished language checks keep confirmed cards and pagination on new and cached pages', async t => {
   let at = Date.now(), working = false;
   const rows = [film({ id: '1', languages: ['国语'] }), film({ id: '2' })];
@@ -199,7 +274,7 @@ test('an upgrade keeps regular catalog pages and ignores old tag-only Netflix pa
   const saved = JSON.parse(store.values.get(CACHE_KEY));
   const [oldKey, entry] = saved.pages[0];
   saved.pages.push([JSON.stringify({ ...JSON.parse(oldKey), platform: 'netflix' }), entry]);
-  for (const version of [5, 6, 7]) {
+  for (const version of [5, 6, 7, 12]) {
     store.setMeta(CACHE_KEY, JSON.stringify({ ...saved, version }));
     const restored = fixture(undefined, { store });
     t.after(() => restored.catalog.stop());
@@ -211,15 +286,23 @@ test('an upgrade keeps regular catalog pages and ignores old tag-only Netflix pa
   }
 });
 
-test('popular released candidates sort by year or real score without pretending popularity is premiere order', async t => {
-  const entries = [film({ id: '1', year: '2026', rating: { value: 0, count: 0 } }), film({ id: '2', year: '2025', rating: { value: 9.3, count: 23 } }), film({ id: '3', year: '2026', rating: { value: 8.6, count: 100 } })];
-  const { catalog } = fixture(url => response({ items: entries, total: 3 }, 200, url.href));
+test('Quark orders ratings, actual premieres and recent popularity with ratings independently', async t => {
+  const entries = [film({ id: '1', year: '2026', pubdate: ['2026-02-01'], rating: { value: 8.7, count: 100 } }),
+    film({ id: '4', year: '2026', pubdate: ['2027-01-01(重映)'], rating: { value: 0, count: 0 } }),
+    film({ id: '3', year: '2026', pubdate: ['2026-06-01'], rating: { value: 8.2, count: 200 } }),
+    film({ id: '2', year: '2025', pubdate: ['2025-12-01'], rating: { value: 9.3, count: 23 } })];
+  const { catalog, calls, store } = fixture(url => response({ items: entries, total: entries.length }, 200, url.href));
   t.after(() => catalog.stop());
-  assert.deepEqual((await catalog.browse({ sort: 'release' })).items.map(item => item.id), ['3', '1', '2']);
-  assert.deepEqual((await catalog.browse({ sort: 'score' })).items.map(item => item.id), ['2', '3', '1']);
-  assert.deepEqual((await catalog.browse({ sort: 'release-score' })).items.map(item => item.id), ['3', '1', '2']);
-  assert.equal((await catalog.browse()).items.find(item => item.id === '1').douban.score, null);
-  assert.match((await catalog.browse()).sortLabel, /热门已上映片目/);
+  assert.deepEqual((await catalog.browse({ sort: 'release' })).items.map(item => item.id), ['3', '1', '4', '2']);
+  assert.deepEqual((await catalog.browse({ sort: 'score' })).items.map(item => item.id), ['2', '1', '3', '4']);
+  const popular = await catalog.browse({ sort: 'release-score' });
+  assert.deepEqual(popular.items.map(item => item.id), ['1', '2', '3', '4']);
+  assert.equal(popular.items[3].douban.score, null);
+  assert.match(popular.sortLabel, /近期热度与评分/);
+  assert.deepEqual(calls.map(({ url }) => url.searchParams.get('sort')), ['U', 'S', 'U']);
+  const restarted = fixture(() => assert.fail('persisted heat should be reused'), { store });
+  t.after(() => restarted.catalog.stop());
+  assert.deepEqual((await restarted.catalog.browse({ sort: 'release-score' })).items, popular.items);
 });
 
 test('default catalog excludes announced future titles but keeps genuinely released unrated films', async t => {
@@ -238,7 +321,7 @@ test('default catalog excludes announced future titles but keeps genuinely relea
   assert.equal(calls.length, 1);
 });
 
-test('real recommendation fields prioritize popular Chinese rated titles and never treat a user comment as a synopsis', async t => {
+test('real recommendation fields preserve rated titles and never treat a user comment as a synopsis', async t => {
   const { catalog, calls } = fixture(url => response({ items: [film({ is_released: undefined, intro: undefined, comment: { comment: '这是用户短评，不是剧情简介。' } })], total: 1 }, 200, url.href));
   t.after(() => catalog.stop());
   const item = (await catalog.browse()).items[0];
@@ -313,17 +396,17 @@ test('Chinese canonical aliases and descriptions take precedence while foreign s
   assert.equal((await japanese.catalog.detail('123456')).descriptionLanguage, 'unavailable');
 });
 
-test('old cached premiere-order pages are invalidated without touching account or viewing data', async t => {
+test('old popularity-sort caches are refreshed without touching account or viewing data', async t => {
   const store = memoryStore(), old = fixture(undefined, { store });
   t.after(() => old.catalog.stop());
-  await old.catalog.browse();
-  const saved = JSON.parse(store.values.get(CACHE_KEY)); saved.version = 2;
+  await old.catalog.browse({ sort: 'release-score' });
+  const saved = JSON.parse(store.values.get(CACHE_KEY)); saved.version = 12;
   store.values.set(CACHE_KEY, JSON.stringify(saved));
   store.values.set('quark-settings-v1', 'private-account-marker');
   store.values.set('history-marker', 'viewing-data-marker');
   const fresh = fixture(url => response({ items: [film({ id: '2', title: '新目录影片' })], total: 1 }, 200, url.href), { store });
   t.after(() => fresh.catalog.stop());
-  assert.deepEqual((await fresh.catalog.browse()).items.map(item => item.title), ['新目录影片']);
+  assert.deepEqual((await fresh.catalog.browse({ sort: 'release-score' })).items.map(item => item.title), ['新目录影片']);
   assert.equal(fresh.calls.length, 1);
   assert.equal(store.values.get('quark-settings-v1'), 'private-account-marker');
   assert.equal(store.values.get('history-marker'), 'viewing-data-marker');
@@ -342,17 +425,26 @@ test('poster lookup stays synchronous and permits only trusted registered image 
   assert.equal(catalog.poster('1'), undefined);
 });
 
-test('a valid normal-size poster survives an invalid large URL and cached page posters survive bounded subject eviction', async t => {
-  const { catalog, calls } = fixture(url => {
+test('a retained directory page supplies a trusted poster and detail when the upstream detail is rate limited', async t => {
+  const id = '36915988', title = '饥饿游戏：收获日出';
+  const { catalog, calls, store } = fixture(url => {
+    if (url.pathname.endsWith(`/movie/${id}`)) return response({ msg: 'subject_ip_rate_limit', code: 1309 }, 400, url.href);
     const start = Number(url.searchParams.get('start'));
-    return response({ items: Array.from({ length: 20 }, (_, index) => film({ id: String(start + index + 1), pic: { large: 'https://attacker.test/wrong.jpg', normal: 'https://img3.doubanio.com/view/photo/public/p1.jpg' } })), total: 400 }, 200, url.href);
+    return response({ items: Array.from({ length: 20 }, (_, index) => film({ id: String(start + index + 1),
+      ...(start === 0 && index === 0 ? { id, title } : {}),
+      pic: { large: 'https://attacker.test/wrong.jpg', normal: 'https://img3.doubanio.com/view/photo/public/p1.jpg' } })), total: 400 }, 200, url.href);
   });
   t.after(() => catalog.stop());
   for (let page = 1; page <= 16; page++) await catalog.browse({ page });
-  assert.equal(catalog.poster('1'), 'https://img3.doubanio.com/view/photo/public/p1.jpg');
+  assert.ok(!JSON.parse(store.meta(CACHE_KEY)).subjects.some(([known]) => known === id));
+  assert.equal(catalog.poster(id), 'https://img3.doubanio.com/view/photo/public/p1.jpg');
   const first = await catalog.browse({ page: 1 });
-  assert.equal(first.items[0].poster, catalog.poster(first.items[0].id));
   assert.equal(calls.length, 16);
+  const card = first.items.find(item => item.id === id);
+  const fallback = { ...card, stale: true, errors: ['豆瓣详情暂不可读取，已显示缓存的片目信息。'] };
+  assert.deepEqual(await catalog.detail(id), fallback);
+  assert.deepEqual(await catalog.detail(id), fallback);
+  assert.equal(calls.at(-1).url.href, `${ORIGIN}/rexxar/api/v2/movie/${id}`);
 });
 
 test('cached cards respect a newly verified unreleased detail immediately', async t => {
@@ -674,7 +766,7 @@ test('old cached aliases refresh from the same official subject while poster IDs
   assert.equal(refreshed.id, item.id);
   assert.deepEqual(refreshed.aliases.slice(0, 2), ['Resident Evil', '生化危机9']);
   assert.equal(fresh.catalog.poster('37068446'), item.poster);
-  assert.equal(JSON.parse(old.store.values.get(CACHE_KEY)).version, 12);
+  assert.equal(JSON.parse(old.store.values.get(CACHE_KEY)).version, 13);
   for (const key of ['quark-settings-v1', 'history-marker', 'favorites-marker']) assert.equal(old.store.values.get(key), key + '-preserved');
 });
 

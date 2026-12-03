@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { request as networkRequest, readText, readBuffer, validateUrl } from './network.mjs';
 import { classifyQuarkCandidate } from './quark-google-search.mjs';
 import { createQuarkShareValidator } from './quark-share-validation.mjs';
+import { validQuarkTitleId } from './quark-catalog.mjs';
 
 const API = 'https://drive.quark.cn/1/clouddrive', SAVE_API = 'https://drive-h.quark.cn/1/clouddrive', REFERER = 'https://pan.quark.cn/';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -33,16 +34,40 @@ function streamColor(info) {
 const fileColorRisk = value => /(?:^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]*vision)(?:[^a-z0-9]|$)|杜比视界/i.test(value) ? 'dolby-vision'
   : /(?:^|[^a-z0-9])hlg(?:[^a-z0-9]|$)/i.test(value) ? 'hlg' : /(?:^|[^a-z0-9])hdr(?:10\+?)?(?:[^a-z0-9]|$)/i.test(value) ? 'hdr' : undefined;
 const subtitleFolder = value => /^(?:subs?|subtitles?|字幕|字幕文件|外挂字幕)$/i.test(String(value).normalize('NFKC').trim());
-const languageName = value => /^(?:chs|cht|chi|zho|zh(?:[-_.]?(?:cn|tw|hans|hant))?|en(?:g|glish)?|ja(?:p|pn)?|ko(?:r)?|es|spa|fr|fra|fre|de|deu|ger|ru|rus|it|ita|pt|por|简(?:体|中|体中文)|繁(?:体|中|体中文)|中文|英文|英语|双语|中英|中英双语|中字|字幕|sub(?:title)?s?|forced|sdh|cc)$/i.test(value);
+const chineseSubtitleLabel = value => /^(?:chs|cht|chi|zho|zh(?:[-_.]?(?:cn|tw|hk|sg|hans|hant))?|简(?:体|中|体中文)|繁(?:体|中|体中文)|中文|中文字幕|中字|中英(?:双语|双字)?)$/iu.test(value);
+const foreignSubtitleLabel = value => /^(?:en(?:g|glish)?|ja(?:p|pn)?|ko(?:r)?|es|spa|fr|fra|fre|de|deu|ger|ru|rus|it|ita|pt|por|英文|英语)$/i.test(value);
+const languageName = value => chineseSubtitleLabel(value) || foreignSubtitleLabel(value) || /^(?:双语|字幕|sub(?:title)?s?|forced|sdh|cc)$/i.test(value);
+const subtitleSuffix = /^(.*?)(?:[ ._-]+|\[|【|\()(zh[-_.]?(?:cn|tw|hk|sg|hans|hant)|[^ ._\-\]】)]+)[\]】)]?$/i;
 const subtitleStem = value => {
   let stem = String(value).normalize('NFKC').replace(/\.[^.]+$/, '').trim();
   for (let count = 0; count < 5; count++) {
-    const match = /^(.*?)(?:[ ._-]+|\[|【|\()(zh[-_.]?(?:cn|tw|hans|hant)|[^ ._\-\]】)]+)[\]】)]?$/i.exec(stem);
+    const match = subtitleSuffix.exec(stem);
     if (!match || !languageName(match[2].trim())) break;
     stem = match[1].trim();
   }
   return stem;
 };
+function subtitleLanguage(value) {
+  if (typeof value !== 'string' || !subtitleType(value)) return undefined;
+  let stem = value.normalize('NFKC').replace(/\.[^.]+$/, '').trim();
+  let foreign = false;
+  for (let count = 0; count < 5; count++) {
+    const match = subtitleSuffix.exec(stem);
+    const label = match?.[2].trim() || '';
+    if (chineseSubtitleLabel(stem) || chineseSubtitleLabel(label)) return 'zh';
+    if (foreignSubtitleLabel(stem) || foreignSubtitleLabel(label)) foreign = true;
+    if (!match || !languageName(label)) break;
+    stem = match[1].trim();
+  }
+  return foreign ? 'foreign' : undefined;
+}
+function editionSubtitleDeclaration(value) {
+  const stem = name(value).normalize('NFKC').replace(/\.[^.]+$/, '');
+  const withoutForeign = stem.replace(/(?:^|[ ._\-\[\]()【】])(?:无中[文英]字幕|无中字|不含中文字幕|仅英文字幕|no[ ._-]+chinese[ ._-]+sub(?:s|titles?)?|english[ ._-]+sub(?:s|titles?)?[ ._-]+only)(?=$|[ ._\-\[\]()【】])/giu, ' ');
+  const foreign = withoutForeign !== stem;
+  const chinese = /(?:^|[ ._\-\[\]()【】])(?:中[文英]字幕|中字|简中字幕|繁中字幕|简繁中字|中英双字|简体中文字幕|繁体中文字幕|chinese[ ._-]+sub(?:s|titles?)?)(?=$|[ ._\-\[\]()【】])/iu.test(withoutForeign);
+  return chinese === foreign ? undefined : chinese ? 'zh' : 'foreign';
+}
 function matchingSubtitle(info, selected, candidate, uniqueMovie, episodeScope) {
   const stem = subtitleStem(candidate.name), target = selected.name.replace(/\.[^.]+$/, '');
   if (normalized(stem) === normalized(target)) return true;
@@ -141,7 +166,8 @@ function detailInfo(detail, options = {}) {
   const line = options.line ?? 0, index = options.episode ?? 0;
   const selected = Number.isInteger(line) && line >= 0 && Number.isInteger(index) && index >= 0 ? detail.lines?.[line]?.episodes?.[index] : undefined;
   const selectedYear = [selected?.seasonYear, year].find(value => /^(?:19|20)\d{2}$/.test(value)) || '';
-  return { title, searchTitle: searchTitle.length >= 2 ? searchTitle : title, aliases, series, titleSeason: seasonNumber(rawTitle), year: selectedYear, key, selected, line, index, season: selected?.season ?? detail.season };
+  const catalogId = detail.source === 'quark-library' && validQuarkTitleId(String(detail.id ?? '')) ? String(detail.id) : undefined;
+  return { title, searchTitle: searchTitle.length >= 2 ? searchTitle : title, aliases, series, titleSeason: seasonNumber(rawTitle), year: selectedYear, key, selected, line, index, season: selected?.season ?? detail.season, catalogId };
 }
 
 function videoRename(info, file) {
@@ -736,7 +762,12 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
     record.fid = fids[0]; await ownedFile(context, asset, record); current(context); record.status = 'ready'; persist(); await renameOwned(context, asset, record);
   }
   async function prepareSubtitles(context, info, selected, resource, asset, reused = false) {
-    if (asset.status === 'ready' && asset.detailKey !== info.key) { asset.detailKey = info.key; persist(); }
+    if (asset.status === 'ready' && (asset.detailKey !== info.key || asset.catalogId !== info.catalogId)) {
+      asset.detailKey = info.key;
+      if (info.catalogId) asset.catalogId = info.catalogId;
+      else delete asset.catalogId;
+      persist();
+    }
     if (asset.status !== 'ready') return publicAsset(asset, reused);
     asset.subtitleTitle = info.searchTitle; asset.series = info.series;
     if (Number.isInteger(info.season ?? info.titleSeason)) asset.subtitleSeason = info.season ?? info.titleSeason;
@@ -916,7 +947,7 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
         if (reconnected) { if (detail.category === 'adult' || !reconnected.category) { reconnected.category = name(detail.category).slice(0, 32); persist(); } if (reconnected.status === 'ready') await ownedFile(context, reconnected); else await resume(context, reconnected); return await prepareSubtitles(context, info, file, resource, reconnected, true); }
         const reconnectedToday = registry.assets.filter(asset => asset.account === context.account && asset.day === day && asset.status !== 'queued');
         if (reconnectedToday.length >= config.maxDailyTransfers || dailyBytes(context.account, day) + file.size > config.maxDailyBytes || registry.assets.length >= 1000) throw failure('已达到本应用每日转存数量或容量上限', 429);
-        const asset = { id: id(), account: context.account, managed: true, source, parent: folder.fid, name: file.name, sourceName: file.name, ...(videoRename(info, file) ? { renameBase: videoRename(info, file), renameTo: videoRename(info, file) } : {}), size: file.size, category: name(detail.category).slice(0, 32), day, createdAt: now(), lastActivity: now(), status: 'queued' };
+        const asset = { id: id(), account: context.account, managed: true, source, parent: folder.fid, name: file.name, sourceName: file.name, ...(info.catalogId ? { catalogId: info.catalogId } : {}), ...(videoRename(info, file) ? { renameBase: videoRename(info, file), renameTo: videoRename(info, file) } : {}), size: file.size, category: name(detail.category).slice(0, 32), day, createdAt: now(), lastActivity: now(), status: 'queued' };
         reserveRegistration(asset);
         queuedAsset = asset;
         registry.assets.push(asset); persist();
@@ -950,6 +981,35 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       ...(!available(asset) && asset.status === 'ready' ? { reason: '文件已移动、删除或信息发生变化，暂不能播放' } : {}),
       subtitles: (asset.subtitles || []).filter(row => row.status !== 'deleted').map(row => ({ name: name(row.name), type: row.type, size: row.size, available: available(asset, row), status: row.status === 'ready' ? 'ready' : 'pending' }))
     })) };
+  }
+  function subtitleCoverage() {
+    const coverage = new Map(), account = config.account?.id, parent = registry.folders[account]?.fid;
+    if (stopped || !config.enabled || !account || !parent) return coverage;
+    const assets = registry.assets.filter(asset => asset.account === account && asset.parent === parent && asset.managed === true
+      && asset.status === 'ready' && validFid(asset.fid) && asset.category !== 'adult');
+    const legacyAssets = new Map(assets.filter(asset => !validQuarkTitleId(asset.catalogId) && asset.detailKey).map(asset => [asset.id, asset]));
+    const legacy = new Map();
+    if (legacyAssets.size && typeof store.list === 'function') {
+      for (const row of store.list('history')) {
+        const asset = legacyAssets.get(row?.quarkAsset);
+        if (!asset || row.source !== 'quark-library' || !validQuarkTitleId(row.id) || row.key !== `quark-library:${row.id}` || !name(row.title)) continue;
+        if (detailInfo(row).key === asset.detailKey) legacy.set(asset.id, row);
+      }
+    }
+    for (const asset of assets) {
+      const old = legacy.get(asset.id), titleId = validQuarkTitleId(asset.catalogId) ? asset.catalogId : old?.id;
+      if (!titleId || coverage.get(titleId) === 'zh') continue;
+      const subtitles = (asset.subtitleRegistryInvalid ? [] : asset.subtitles || []).filter(row => ['queued', 'saving', 'ready'].includes(row.status));
+      const languages = subtitles.map(row => row.status === 'ready' ? subtitleLanguage(row.sourceName || row.name) : undefined);
+      const edition = editionSubtitleDeclaration(asset.sourceName || asset.name);
+      if (edition === 'zh' || languages.includes('zh')) coverage.set(titleId, 'zh');
+      else if (!asset.subtitleRegistryInvalid && edition === 'foreign' && (asset.series === false || asset.series === undefined && old?.type === 'movie')
+        && languages.every(value => value === 'foreign') && (!coverage.has(titleId) || coverage.get(titleId) === 'foreign')) {
+        coverage.set(titleId, 'foreign');
+      } else coverage.set(titleId, undefined);
+    }
+    for (const [titleId, evidence] of coverage) if (!evidence) coverage.delete(titleId);
+    return coverage;
   }
   async function playback(assetId, options = {}) {
     const context = await snapshot(); context.valid = typeof options.valid === 'function' ? options.valid : undefined; current(context);
@@ -1110,5 +1170,5 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
     stopPromise = (async () => { await shareValidator.stop(); await Promise.allSettled([...jobs]); await tail; })();
     return stopPromise;
   };
-  return { settings: track(settings), configure: track(configure), clearAccount: track(clearAccount), resources: track(resources), files: track(files), savedFiles: track(savedFiles), prepare: track(prepare), playback: track(playback), subtitles: track(subtitles), subtitle: track(subtitle), progress: track(progress), repairFolder: track(repairFolder), cleanup: track(cleanup), start, stop };
+  return { settings: track(settings), configure: track(configure), clearAccount: track(clearAccount), resources: track(resources), files: track(files), savedFiles: track(savedFiles), prepare: track(prepare), playback: track(playback), subtitles: track(subtitles), subtitle: track(subtitle), subtitleCoverage, progress: track(progress), repairFolder: track(repairFolder), cleanup: track(cleanup), start, stop };
 }

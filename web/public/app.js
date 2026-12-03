@@ -5,6 +5,7 @@ let library = { favorites: [], history: [] };
 let lastSearch = { q: '', groups: [] };
 let browseGroups = [];
 let quarkLibraryHash = '#quark';
+let quarkLibraryPage;
 let openingItem = null;
 let detail = null;
 let detailTarget = null;
@@ -289,9 +290,16 @@ function acceptImport(next) {
   applyConfig(accepted);
 }
 
-function openItem(item, resume = false) {
+function openItem(item, resume = false, opener = document.activeElement) {
   if (!visibleItem(item)) { leaveAdultScreen(); return; }
-  if (item.source === 'quark-library') goto('quark-detail', { id: item.id });
+  if (item.source === 'quark-library') {
+    if (quarkLibraryPage?.hash === location.hash && content.contains(quarkLibraryPage.page) && quarkLibraryPage.page.contains(opener)) {
+      quarkLibraryPage.returnFrom = String(item.id);
+      quarkLibraryPage.focus = opener;
+      quarkLibraryPage.scroll = [window.scrollX, window.scrollY];
+    }
+    goto('quark-detail', { id: item.id });
+  }
   else if (item.key?.startsWith('link:')) goto('link', { url: item.url || item.key.slice(5), resume: resume ? '1' : '0' });
   else {
     const candidates = item.items ? sourceCandidates(item, item.items) : [item];
@@ -306,7 +314,7 @@ function openItem(item, resume = false) {
 function card(item, options = {}) {
   const element = node('article', undefined, 'media-card');
   element.dataset.focusScope = `film:${item.key || JSON.stringify([item.source, item.id, item.title, item.year])}`;
-  const cover = button('', () => openItem(item, options.resume), 'poster-link');
+  const cover = button('', event => openItem(item, options.resume, event.currentTarget), 'poster-link');
   cover.setAttribute('aria-label', `${options.resume ? '继续观看' : item.source === 'quark-library' ? '查看' : '播放'} ${item.title}`);
   const poster = posterFor(item);
   if (poster) {
@@ -316,10 +324,12 @@ function card(item, options = {}) {
     cover.append(image);
   }
   cover.append(node('span', item.title, 'poster-fallback'));
-  const rating = item.tmdb || item.douban;
+  if (item.source === 'quark-library' && item.netflix === true) cover.append(node('span', '奈飞', 'netflix-badge'));
+  const hasDoubanRating = Number.isFinite(item.douban?.score);
+  const rating = hasDoubanRating ? item.douban : item.tmdb || item.douban;
   if (rating?.id && Number.isFinite(rating.score) && rating.score >= 0 && rating.score <= 10) {
-    const badge = node('span', `${item.tmdb ? 'TMDB' : '豆瓣'} ${rating.score.toFixed(1)}`, 'rating-badge');
-    badge.title = item.tmdb ? 'TMDB 评分' : '豆瓣评分由影视源提供，可能存在更新延迟。'; cover.append(badge);
+    const badge = node('span', `${hasDoubanRating ? '豆瓣' : 'TMDB'} ${rating.score.toFixed(1)}`, 'rating-badge');
+    badge.title = hasDoubanRating ? '豆瓣评分由影视源提供，可能存在更新延迟。' : 'TMDB 评分'; cover.append(badge);
   }
   cover.append(node('span', options.resume ? `继续 · ${formatTime(item.position || 0)}` : item.remarks || `${item.year || '年份未知'} · ${item.typeName || typeLabel(item.type)}`, 'poster-tag'));
   if (item.duration > 0 && options.resume) {
@@ -337,7 +347,7 @@ function card(item, options = {}) {
     seasons.append(summary);
     for (const season of item.seasonChoices) {
       const title = [season.seasonLabel, season.year].filter(Boolean).join(' · ');
-      const choice = button(title, () => openItem(season), 'button subtle small');
+      const choice = button(title, event => openItem(season, false, event.currentTarget), 'button subtle small');
       seasons.append(choice);
     }
     element.append(seasons);
@@ -418,8 +428,9 @@ function failuresList(sources, label = '影视源') {
 function emptyCatalogPage(filters, hasMore, hasErrors, retry) {
   if (hasMore) return empty('本页暂无匹配影片', '可加载下一页继续查找。');
   if (hasErrors) return empty('暂未找到可确认的影片', '部分片目信息尚未取得，可以稍后重试。', retry);
-  const filtered = filters.genre || filters.year || filters.country || filters.platform || filters.language && filters.language !== 'all';
-  return filtered ? empty('没有符合条件的影片', filters.language ? '可调整原声语言、年份、制片国家或平台。' : '可调整年份、国家或平台。')
+  if (filters.subtitles && filters.subtitles !== 'all') return empty('暂无符合条件且字幕已核实的影片', '字幕未核实的影片可在「全部」中查看。');
+  const filtered = filters.genre || filters.year || filters.country || filters.platform;
+  return filtered ? empty('没有符合条件的影片', filters.subtitles ? '可调整类型、年份或制片国家。' : '可调整年份、国家或平台。')
     : empty('这个分类暂时没有影片', '试试其他分类或稍后重新加载。', retry);
 }
 
@@ -434,19 +445,24 @@ function catalogFilterRow(filters, quark, onChange) {
   function field(key, label, aria) {
     const wrapper = node('label', undefined, 'browse-filter'), select = node('select');
     select.setAttribute('aria-label', (quark ? '夸克' : '') + aria);
-    select.addEventListener('change', () => onChange({ ...filters, [key]: select.value,
-      ...(quark && key === 'platform' && select.value === 'netflix' ? { country: '' } : {}) }));
+    select.addEventListener('change', () => onChange({ ...filters, [key]: select.value }));
     wrapper.append(node('span', label), select); row.append(wrapper);
     return select;
   }
   const genre = field('genre', '类型', '影片类型'), year = field('year', '上映年份', '上映年份');
-  const country = field('country', quark ? '制片国家/地区' : '国家/地区', '制片国家/地区'), platform = field('platform', '平台', '影片平台');
-  const language = quark ? field('language', '原声语言', '影片语言') : null, sort = field('sort', '排列', '影片排序');
-  const languageNames = language && new Intl.DisplayNames('zh-CN', { type: 'language' });
-  for (const [value, label] of [['', '全部平台'], ['netflix', quark ? '奈飞（跨地区片库）' : '奈飞（Netflix）']]) platform.add(new Option(label, value));
-  platform.value = filters.platform;
-  const netflix = quark && filters.platform === 'netflix';
-  const sorts = quark ? [['release', '热门片目 · 年份优先'], ['score', netflix ? 'TMDB 高分' : '豆瓣高分'], ['release-score', '热门片目 · 年份+评分']] : [['updated', '默认顺序'], ['release', '上映时间（已加载）'], ['year', '年份（已加载）']];
+  const country = field('country', quark ? '制片国家/地区' : '国家/地区', '制片国家/地区');
+  if (quark) {
+    const subtitles = field('subtitles', '字幕语言', '字幕语言');
+    for (const [value, label] of [['all', '全部'], ['zh', '中文'], ['foreign', '外语']]) subtitles.add(new Option(label, value));
+    subtitles.value = filters.subtitles;
+  } else {
+    const platform = field('platform', '平台', '影片平台');
+    platform.add(new Option('全部平台', ''));
+    platform.add(new Option('奈飞（Netflix）', 'netflix'));
+    platform.value = filters.platform;
+  }
+  const sort = field('sort', '排列', '影片排序');
+  const sorts = quark ? [['score', '豆瓣高分'], ['release', '上映时间'], ['release-score', '热门+评分']] : [['updated', '默认顺序'], ['release', '上映时间（已加载）'], ['year', '年份（已加载）']];
   for (const [value, label] of sorts) sort.add(new Option(label, value));
   sort.value = filters.sort;
   const pages = new Map();
@@ -467,17 +483,7 @@ function catalogFilterRow(filters, quark, onChange) {
     const values = key => [...new Set([...pages.values()].flatMap(set => set[key] || []).map(String).filter(Boolean))];
     choices(genre, facets.genres ? values('genres') : quark ? [] : browseGenres, '全部类型', filters.genre);
     choices(year, values('years').sort((a, b) => Number(b) - Number(a)), '全部年份', filters.year);
-    const countries = values('countries');
-    if (netflix) country.parentElement.hidden = !countries.length && !filters.country;
-    choices(country, countries.sort((a, b) => a.localeCompare(b, 'zh')), '全部国家/地区', filters.country);
-    if (language) {
-      const observed = values('languages').filter(code => /^[a-z]{2,3}$/.test(code));
-      const codes = [...new Set(['all', 'zh', ...(observed.length ? observed : ['en', 'ja', 'ko']), filters.language])];
-      if (language.options.length !== codes.length || codes.some((code, index) => language.options[index].value !== code)) {
-        language.replaceChildren(...codes.map(code => new Option(code === 'all' ? '全部语言' : code === 'zh' ? '中文（国语、粤语）' : languageNames.of(code), code)));
-      }
-      language.value = filters.language;
-    }
+    choices(country, values('countries').sort((a, b) => a.localeCompare(b, 'zh')), '全部国家/地区', filters.country);
   }
   update();
   return { row, update };
@@ -605,6 +611,30 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
   if (config.sources.some(source => source.enabled !== false)) await loadPage();
 }
 
+function mergeQuarkCatalog(rows, incoming) {
+  const entries = new Map(), crossSource = new Map();
+  const normalize = value => String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+  for (const item of [...rows, ...incoming]) {
+    if (entries.has(item.id)) { entries.set(item.id, { ...entries.get(item.id), ...item, netflix: entries.get(item.id).netflix || item.netflix }); continue; }
+    const identity = /^\d{4}$/.test(item.year) && item.type && normalize(item.title) ? JSON.stringify([normalize(item.title), item.year, item.type, item.category]) : '';
+    const candidates = identity ? crossSource.get(identity) || [] : [];
+    const previousId = candidates.find(id => {
+      const prior = entries.get(id), a = normalize(prior.originalTitle), b = normalize(item.originalTitle);
+      return id.startsWith('tmdb:') !== item.id.startsWith('tmdb:') && (!a || !b || a === b);
+    });
+    if (previousId) {
+      const previous = entries.get(previousId);
+      const douban = Number.isFinite(item.douban?.score) && !Number.isFinite(previous.douban?.score) ? item.douban : previous.douban;
+      entries.set(previousId, { ...previous, douban, netflix: previous.netflix || item.netflix, catalogOrder: douban === item.douban && douban ? item.catalogOrder : previous.catalogOrder });
+      continue;
+    }
+    entries.set(item.id, item);
+    if (identity) crossSource.set(identity, [...candidates, item.id]);
+  }
+  return [...entries.values()].sort((a, b) => (b.catalogOrder?.[0] ?? 0) - (a.catalogOrder?.[0] ?? 0)
+    || String(b.catalogOrder?.[1] || '').localeCompare(String(a.catalogOrder?.[1] || '')));
+}
+
 function groupQuarkTitles(rows) {
   const cards = [], series = new Map(), seen = new Set();
   const normalize = value => String(value || '').normalize('NFKC').toLowerCase().replace(/\s+/g, '');
@@ -614,24 +644,23 @@ function groupQuarkTitles(rows) {
     const key = title && /^\d{4}$/.test(item.year) && item.type ? JSON.stringify([title, String(item.year), item.type, origin]) : '';
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
-    if (item.type !== 'series' || !item.seriesKey || !item.seasonLabel) { cards.push(item); continue; }
+    if (item.type !== 'series' || !item.seriesKey || !item.seasonLabel) { cards.push(key ? { ...item, browseKey: `title:${key}` } : item); continue; }
     const existing = series.get(item.seriesKey);
     if (existing) { existing.seasonChoices.push(item); continue; }
-    const card = { ...item, seasonChoices: [item] };
+    const card = { ...item, browseKey: `series:${item.seriesKey}`, seasonChoices: [item] };
     series.set(item.seriesKey, card); cards.push(card);
   }
   return cards;
 }
 
 async function renderQuarkLibrary(params, stamp) {
-  quarkLibraryHash = location.hash;
+  const hash = location.hash;
+  quarkLibraryHash = hash;
   const categories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺', 'motion-comic': '动态漫 / AI 漫剧' };
   const category = Object.hasOwn(categories, params.get('category')) ? params.get('category') : 'movie';
   const dedupeTitles = category === 'anime' || category === 'motion-comic';
-  const requestedLanguage = params.get('language') || '';
-  const language = /^(?:all|[a-z]{2,3})$/.test(requestedLanguage) ? requestedLanguage : 'zh';
-  const filters = { genre: params.get('genre') || '', year: params.get('year') || '', country: params.get('country') || '', platform: params.get('platform') === 'netflix' ? 'netflix' : '', sort: ['release', 'score', 'release-score'].includes(params.get('sort')) ? params.get('sort') : 'release-score', language };
-  const netflix = filters.platform === 'netflix';
+  const subtitles = ['zh', 'foreign'].includes(params.get('subtitles')) ? params.get('subtitles') : 'all';
+  const filters = { genre: params.get('genre') || '', year: params.get('year') || '', country: params.get('country') || '', sort: ['release', 'score', 'release-score'].includes(params.get('sort')) ? params.get('sort') : 'release-score', subtitles };
   const page = section('夸克影院', '发现影片，自动准备当前影片或剧集，选择版本后播放');
   const tabs = node('div', undefined, 'category-tabs');
   for (const [id, title] of Object.entries(categories)) { const tab = button(title, () => goto('quark', { category: id, ...filters, genre: '' }), `button${category === id ? ' selected' : ''}`); tab.setAttribute('aria-pressed', String(category === id)); tabs.append(tab); }
@@ -639,94 +668,92 @@ async function renderQuarkLibrary(params, stamp) {
   const filterBar = catalogFilterRow(filters, true, next => goto('quark', { category, ...next }));
   page.append(filterBar.row);
   const sortNote = node('p', undefined, 'filter-note muted'); page.append(sortNote);
-  const coverage = node('span'), syncWarning = node('p', undefined, 'filter-note muted');
-  const checkSync = button('检查同步进度', () => void load(true), 'button subtle small');
-  checkSync.hidden = syncWarning.hidden = true;
-  if (netflix) {
-    coverage.setAttribute('role', 'status'); syncWarning.setAttribute('role', 'status');
-    const coverageRow = node('p', undefined, 'filter-note muted');
-    coverageRow.append(coverage, ' ', checkSync); page.append(coverageRow, syncWarning);
-  }
   const listing = node('div'); listing.id = 'quark-library-results'; page.append(listing);
-  const more = button('加载更多影片', () => void load(), 'button subtle load-more'); more.hidden = true; page.append(more); content.replaceChildren(page);
-  const batchSize = 30;
-  let rows = [], items = [], nextPage = 1, displayLimit = batchSize, hasNextPage = true, loadError = '', loading = false;
-  let snapshot, status;
-  const pageWarnings = new Map();
-  const valid = () => stamp === routeVersion && content.contains(page);
-  async function load(restart = false) {
-    if (loading || !valid()) return; loading = true; more.disabled = checkSync.disabled = true;
+  const pager = node('div', undefined, 'quark-pagination'); pager.setAttribute('role', 'navigation'); pager.setAttribute('aria-label', '夸克影院分页');
+  const previous = button('上一页', () => void load(currentPage - 1), 'button subtle');
+  const indicator = node('span', '第 1 页'); indicator.setAttribute('role', 'status');
+  const next = button('下一页', () => void load(pages[currentPage] ? currentPage + 1 : currentPage), 'button subtle');
+  pager.append(previous, indicator, next); page.append(pager); content.replaceChildren(page);
+  const pageSize = 100, pages = [], assigned = new Set(), pageWarnings = new Map();
+  let rows = [], items = new Map(), nextSourcePage = 1, currentPage = 0, sourceHasMore = true, loadError = '', loading = false;
+  let netflixPage = 1, netflixRevision = '', incomplete = false;
+  const cardKey = item => item.browseKey || `id:${item.id}`;
+  const pending = () => [...items].filter(([key]) => !assigned.has(key));
+  const canAdvance = () => currentPage + 1 < pages.length || sourceHasMore || pending().length > 0;
+  const valid = () => stamp === routeVersion && hash === location.hash && content.contains(page);
+  function updatePager(target = currentPage) {
+    previous.disabled = loading || currentPage === 0;
+    next.disabled = loading || !canAdvance();
+    indicator.textContent = loading ? `正在读取第 ${target + 1} 页…` : `第 ${currentPage + 1} 页`;
+  }
+  quarkLibraryPage = { hash, page, resourceVersion, restore(nextStamp) {
+    stamp = nextStamp;
+    loading = false; updatePager();
+    content.replaceChildren(page);
+  } };
+  function display(index) {
+    const changed = index !== currentPage;
+    currentPage = index;
+    const displayed = (pages[index] || []).map(saved => {
+      const item = items.get(cardKey(saved));
+      if (item?.id === saved.id) return item;
+      return item?.seasonChoices ? { ...saved, seasonChoices: item.seasonChoices } : saved;
+    });
+    const warnings = [...new Set([...pageWarnings.values()].flat())];
+    const reload = () => button('重新加载', () => void renderRoute());
+    const openSeasons = new Set([...listing.querySelectorAll('.card-seasons[open]')].map(seasons => seasons.dataset.seriesKey));
+    const content = displayed.length ? grid(displayed, { priorityCount: 6, openSeasons })
+      : loadError ? empty('夸克影院暂时不可用', loadError, button('重新加载', () => void load(index)))
+        : emptyCatalogPage(filters, canAdvance(), warnings.length, reload());
+    listing.replaceChildren(content);
+    if (warnings.length) listing.append(node('p', warnings.join('；'), 'muted'));
+    if (displayed.length && incomplete) listing.append(reload());
+    if (changed) {
+      page.scrollIntoView({ block: 'start' });
+      $('.poster-link', listing)?.focus({ preventScroll: true });
+    }
+    updatePager();
+  }
+  async function load(index = 0) {
+    if (loading || !valid() || index < 0) return;
+    if (pages[index]) { display(index); return; }
+    loading = true; updatePager(index);
+    const requestStamp = stamp;
+    const current = () => stamp === requestStamp && valid();
     const scanUntil = performance.now() + 10000;
-    const progress = node('p', '正在加载夸克影院…', 'loading'); progress.setAttribute('role', 'status');
-    if (!items.length) listing.replaceChildren(progress);
-    more.textContent = '正在加载影片…';
+    if (!pages.length) listing.replaceChildren(node('p', '正在加载夸克影院…', 'loading'));
+    loadError = '';
     try {
-      while (restart || hasNextPage && (items.length < displayLimit || loadError)) {
-        const pageNumber = restart ? 1 : nextPage;
-        const data = await api(`/api/quark/library?${new URLSearchParams({ category, ...filters, page: pageNumber })}`);
-        if (!valid()) return;
+      while (sourceHasMore && pending().length < pageSize) {
+        const data = await api(`/api/quark/library?${new URLSearchParams({ category, ...filters, platform: 'all', page: nextSourcePage, netflixPage, netflixRevision })}`);
+        if (!current()) return;
         const errors = (data.errors || []).map(error => typeof error === 'string' ? error : error.error || error.message || '目录暂时不可用');
         if (data.unavailable) throw new Error(errors.join('；') || '目录暂时不可用');
-        const version = data.updatedAt ? `${data.updatedAt}:${Boolean(data.provisional)}` : '';
-        if (netflix && pageNumber > 1 && snapshot && version && version !== snapshot) {
-          rows = items = []; nextPage = 1; pageWarnings.clear();
-          if (!status?.provisional && !data.provisional) displayLimit = batchSize;
-          continue;
-        }
-        if (restart) { rows = items = []; displayLimit = batchSize; pageWarnings.clear(); restart = false; }
-        status = data;
-        if (version) snapshot = version;
-        filterBar.update(data.facets, netflix ? 1 : pageNumber);
-        sortNote.textContent = netflix ? (data.sortLabel || '') : `${data.sortLabel || (filters.sort === 'score' ? '已上映片目，豆瓣高分优先' : filters.sort === 'release' ? '热门已上映片目，上映年份优先' : '热门已上映片目，年份优先、同年高分优先')}；排序针对当前已加载片目。`;
-        rows = [...new Map([...rows, ...(Array.isArray(data.items) ? data.items : [])].map(item => [String(item.id), { ...item, id: String(item.id), source: 'quark-library', category: item.category || category }])).values()];
-        items = dedupeTitles ? groupQuarkTitles(rows) : rows;
-        pageWarnings.set(pageNumber, errors);
-        loadError = '';
-        hasNextPage = data.hasMore && (netflix || pageNumber < 25);
-        nextPage = pageNumber + 1;
-        if (!netflix && (language !== 'all' || dedupeTitles) && performance.now() >= scanUntil) break;
-        if (hasNextPage && items.length < displayLimit) {
-          const found = Math.max(0, items.length - (displayLimit - batchSize));
-          progress.textContent = more.textContent = `正在查找影片… 已找到 ${found}/${batchSize} 部`;
-        }
+        filterBar.update(data.facets, nextSourcePage);
+        sortNote.textContent = data.sortLabel ? `${data.sortLabel}，排序针对当前已加载片目。` : '';
+        rows = mergeQuarkCatalog(rows, (Array.isArray(data.items) ? data.items : []).map(item => ({ ...item, id: String(item.id), source: 'quark-library', category: item.category || category })));
+        items = new Map((dedupeTitles ? groupQuarkTitles(rows) : rows).map(item => [cardKey(item), item]));
+        pageWarnings.set(nextSourcePage++, errors);
+        if (Number.isSafeInteger(data.netflixPage) && data.netflixPage > 0) netflixPage = data.netflixPage;
+        if (typeof data.netflixRevision === 'string') netflixRevision = data.netflixRevision;
+        incomplete ||= data.incomplete === true;
+        sourceHasMore = !!data.hasMore;
+        if (performance.now() >= scanUntil) break;
       }
-    } catch (error) { if (!valid()) return; loadError = error.message || '目录暂时不可用'; }
-    finally { loading = false; if (valid()) more.disabled = checkSync.disabled = false; }
-    if (!valid()) return;
-    const displayed = items.slice(0, displayLimit);
-    const hasMore = hasNextPage || items.length > displayed.length;
-    const warnings = [...new Set([...pageWarnings.values()].flat())];
-    if (netflix) {
-      const regions = status?.coverageRegions?.length;
-      const progress = status?.syncProgress;
-      coverage.textContent = ['数据来源 TMDB / JustWatch', status?.provisional && '首次同步尚未完成，显示已汇总的片目',
-        regions && `${status.provisional ? '已覆盖' : '覆盖'} ${regions} 个国家和地区`,
-        status?.updatedAt && `${status.provisional ? '进度更新于' : '同步于'} ${new Date(status.updatedAt).toLocaleString('zh-CN')}`,
-        (status?.syncing || status?.provisional) && (progress?.total ? `同步进度 ${progress.completed}/${progress.total} 个地区` : status.updatedAt && '正在更新片单'),
-        status?.stale && !status.provisional && '显示上次成功同步的片单'].filter(Boolean).join(' · ');
-      checkSync.hidden = !(status?.syncing || status?.provisional || status?.stale);
-      syncWarning.textContent = [...new Set([...warnings, displayed.length && loadError].filter(Boolean))].join('；');
-      syncWarning.hidden = !syncWarning.textContent;
-      if (!displayed.length && !loadError && (status?.unconfigured || status?.provisional || status?.syncing && !status.updatedAt)) {
-        listing.replaceChildren(status.unconfigured ? empty('奈飞片库尚未配置', '请在 NAS 上配置 TMDB API 读访问令牌，重启服务后重新打开片库。')
-          : status.provisional ? empty('已汇总的片库暂无匹配影片', '可在同步进度更新后继续查找。')
-            : empty('正在同步奈飞片库', '同步完成部分地区后即可浏览相应影片。'));
-        more.hidden = true;
-        return;
-      }
+    } catch (error) { if (!current()) return; loadError = error.message || '目录暂时不可用'; }
+    if (!current()) return;
+    loading = false;
+    const found = pending().slice(0, pageSize);
+    if (found.length) {
+      pages[index] = found.map(([, item]) => item);
+      for (const [key] of found) assigned.add(key);
+      display(index);
+    } else if (!pages.length) display(currentPage);
+    else {
+      updatePager();
+      if (!loadError && sourceHasMore) notify('本轮未找到新的影片，可继续查找下一页。');
     }
-    if (loadError && !displayed.length) {
-      listing.replaceChildren(empty(netflix ? '奈飞片库暂时不可用' : '夸克影院暂时不可用', loadError, button('重新加载', () => void load())));
-      more.hidden = true;
-      return;
-    }
-    const openSeasons = new Set([...listing.querySelectorAll('.card-seasons[open]')].map(seasons => seasons.dataset.seriesKey));
-    listing.replaceChildren(displayed.length ? grid(displayed, { priorityCount: 6, openSeasons }) : emptyCatalogPage(filters, hasMore, warnings.length,
-      warnings.length && button('重新加载', () => void load(true))));
-    if (!netflix && warnings.length) listing.append(node('p', warnings.join('；'), 'muted'));
-    if (loadError) notify(loadError, true);
-    else if (displayed.length === displayLimit) displayLimit += batchSize;
-    more.hidden = !hasMore; more.textContent = loadError ? '重试加载更多' : '加载更多影片';
+    if (loadError && pages.length) notify(loadError, true);
   }
   await load();
 }
@@ -3130,14 +3157,17 @@ function updateSourceStatus() {
 
 async function renderRoute() {
   if ($('#app-view').hidden) return;
-  if (tvMode && (!tvFocusHistory.has(location.hash) || document.activeElement?.closest('.browse-filters,.browse-controls'))) {
+  const [view, rawQuery = ''] = location.hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
+  const cachedQuark = quarkLibraryPage;
+  const returningToQuark = view === 'quark' && cachedQuark?.returnFrom && cachedQuark.hash === location.hash && cachedQuark.resourceVersion === resourceVersion;
+  if (!returningToQuark && (view !== 'quark-detail' || cachedQuark?.returnFrom !== params.get('id'))) quarkLibraryPage = undefined;
+  if (tvMode && !returningToQuark && (!tvFocusHistory.has(location.hash) || document.activeElement?.closest('.browse-filters,.browse-controls'))) {
     const active = document.activeElement;
     if (content.contains(active) && active.matches('select,input,textarea')) tvFocusHistory.set(location.hash, { key: tvFocusKey(active), index: tvControls(content).indexOf(active) });
     else window.scrollTo(0, 0);
   }
   tvRoutePending = tvMode;
   const stamp = ++routeVersion; void stopPlayer(); detail = null; detailTarget = null;
-  const [view, rawQuery = ''] = location.hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
   const titles = { home: '首页', search: '搜索影片', favorites: '我的收藏', quark: '夸克影院', 'quark-detail': '夸克影片', history: '观看记录', settings: '资源设置', detail: '影片详情', link: '链接播放', live: '电视直播' };
   const selectedView = titles[view] ? view : 'home'; $('#page-title').textContent = titles[selectedView]; document.title = `${titles[selectedView]} · 映家`;
   document.querySelectorAll('nav a').forEach(link => { const active = link.dataset.view === (selectedView === 'live' ? 'home' : selectedView === 'quark-detail' ? 'quark' : selectedView); link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); });
@@ -3153,7 +3183,15 @@ async function renderRoute() {
     if (selectedView !== 'home') { const latestState = await statePromise; if (stamp !== routeVersion) return; if (latestState) library = latestState; }
     if (selectedView === 'home' && params.get('category') === 'adult' && !config.showAdult) { leaveAdultScreen(); return; }
     if (selectedView === 'home') await renderHome(params.get('category') || 'movie', params.get('source') || '', stamp, statePromise, { genre: params.get('genre'), year: params.get('year'), country: params.get('country'), platform: params.get('platform'), sort: params.get('sort') });
-    else if (selectedView === 'quark') await renderQuarkLibrary(params, stamp);
+    else if (selectedView === 'quark') {
+      if (returningToQuark && quarkLibraryPage === cachedQuark && cachedQuark.resourceVersion === resourceVersion) {
+        delete cachedQuark.returnFrom;
+        cachedQuark.restore(stamp);
+        cachedQuark.focus.focus({ preventScroll: true });
+        window.scrollTo(...cachedQuark.scroll);
+        tvRoutePending = false;
+      } else await renderQuarkLibrary(params, stamp);
+    }
     else if (selectedView === 'quark-detail') await openQuarkDetail(params.get('id') || '', stamp);
     else if (selectedView === 'favorites' || selectedView === 'history') renderLibrary(selectedView);
     else if (selectedView === 'settings') renderSettings();
@@ -3171,6 +3209,7 @@ async function renderRoute() {
 
 function showLogin() {
   resourceSnapshots.clear();
+  quarkLibraryPage = undefined;
   routeVersion++; void stopPlayer(); $('#app-view').hidden = true; $('#login-view').hidden = false; $('#password').focus({ preventScroll: true });
 }
 
