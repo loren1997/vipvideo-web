@@ -1336,7 +1336,7 @@ try {
 
   async function verifyQuarkReturnState() {
     await withCloudFixture(async open => {
-      const { page: p } = await open({ hash: '#quark', viewport: { width: 1280, height: 720 } });
+      const { page: p } = await open({ hash: '#quark', viewport: { width: 1920, height: 900 } });
       const films = Array.from({ length: 220 }, (_, index) => {
         const id = String(9300000 + index);
         return { ...cloudMovie, id, key: `quark-library:${id}`, title: `影院回返样例 ${index + 1}` };
@@ -1357,13 +1357,23 @@ try {
       const filters = new URLSearchParams({ category: 'movie', genre: '动作', year: '2025', country: '日本', sort: 'score' });
       const hash = `#quark?${filters}`;
       await p.evaluate(hash => { location.hash = hash; }, hash);
-      await p.getByRole('button', { name: `查看 ${films[99].title}`, exact: true }).waitFor();
+      await p.getByRole('button', { name: `查看 ${films[97].title}`, exact: true }).waitFor();
       const pager = p.getByRole('navigation', { name: '夸克影院分页', exact: true });
       const topPager = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true });
       const more = pager.getByRole('button', { name: '下一页', exact: true }), previous = pager.getByRole('button', { name: '上一页', exact: true });
       const topMore = topPager.getByRole('button', { name: '下一页', exact: true });
       const backToTop = p.getByRole('button', { name: '回到顶部', exact: true });
       const cards = p.locator('#quark-library-results .media-card');
+      const titles = cards.locator('.card-title');
+      const expectTitles = async (first, end) => {
+        const expected = films.slice(first, end).map(item => item.title);
+        await until(async () => {
+          const actual = await titles.allTextContents();
+          return actual.length === expected.length && actual[0] === expected[0] && actual.at(-1) === expected.at(-1);
+        }, `完整显示第 ${first + 1} 到 ${end} 部影片`);
+        assert.deepEqual(await titles.allTextContents(), expected);
+      };
+      await expectTitles(0, 98);
       const [lastCategory, top, firstCard, bottom] = await Promise.all([
         p.locator('.category-tabs button').last().boundingBox(), topPager.boundingBox(), cards.first().boundingBox(), pager.boundingBox(),
       ]);
@@ -1380,7 +1390,7 @@ try {
       assert.ok(await previous.isDisabled());
       assert.ok(await topPager.getByRole('button', { name: '上一页', exact: true }).isDisabled());
       await topMore.click();
-      await p.getByRole('button', { name: `查看 ${films[199].title}`, exact: true }).waitFor();
+      await expectTitles(98, 196);
       await assertPage(2);
       const selected = p.getByRole('button', { name: `查看 ${target.title}`, exact: true });
       await p.evaluate(() => document.addEventListener('click', event => {
@@ -1395,11 +1405,12 @@ try {
         else await p.getByRole('button', { name: '返回夸克影院', exact: true }).click();
         await p.waitForURL(`**/${hash}`);
         await until(() => selected.evaluate(el => el === document.activeElement && Math.abs(window.scrollY - window.quarkOpeningScroll) <= 2), '恢复海报焦点及打开详情前的滚动位置');
-        assert.equal(await cards.count(), 100, '返回保留第二页的100部影片');
+        await expectTitles(98, 196);
         await assertPage(2);
         assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4'], '返回不重新请求已经加载的目录页');
       }
       await p.setViewportSize({ width: 390, height: 844 });
+      await expectTitles(99, 198);
       await p.evaluate(() => window.scrollTo(0, 1200));
       await backToTop.waitFor();
       assert.ok(await backToTop.evaluate(button => {
@@ -1412,13 +1423,13 @@ try {
       await until(() => activeCategory.evaluate(button => Math.abs(window.scrollY) <= 2 && document.activeElement === button), '回到顶部并聚焦当前分类');
       await backToTop.waitFor({ state: 'hidden' });
       await assertPage(2);
-      assert.equal(await cards.count(), 100);
+      await expectTitles(99, 198);
       assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4'], '回到顶部保留已加载影片且不重查');
       await more.click();
       await p.getByRole('button', { name: `查看 ${films.at(-1).title}`, exact: true }).waitFor();
       await assertPage(3);
       assert.deepEqual(requests.map(row => row.page), ['1', '2', '3', '4', '5'], '返回后从原分页继续');
-      assert.equal(await cards.count(), 20);
+      await expectTitles(198, 220);
       assert.ok(await more.isDisabled() && await topMore.isDisabled());
       await previous.click(); await selected.waitFor();
       await assertPage(2);
@@ -1431,7 +1442,7 @@ try {
 
   async function verifyQuarkChronology() {
     await withCloudFixture(async open => {
-      const { page: p } = await open({ hash: '#home' });
+      const { page: p } = await open({ hash: '#home', viewport: { width: 1200, height: 900 } });
       const revision = '364f2b4c-f152-42fb-acef-ddabf934713f';
       const films = Array.from({ length: 201 }, (_, i) => {
         const id = String(9400000 + i);
@@ -1461,7 +1472,7 @@ try {
         await top.getByText(`第 ${page} 页`, { exact: true }).waitFor();
         assert.deepEqual(await titles.allTextContents(), films.slice(first, end).map(item => item.title));
       };
-      await results.getByText('正在整理按上映时间排序的片库…', { exact: true }).waitFor();
+      await results.getByText('正在整理片库，完成后会自动显示影片…', { exact: true }).waitFor();
       await expectPage(1, 0, 100);
       assert.equal(await filterTag(genre, '全部类型').getAttribute('aria-pressed'), 'true');
       assert.deepEqual(await genre.getByRole('button').allTextContents(), ['全部类型', ...quarkMovieGenres], '电影类型按指定顺序显示，旧类型从选项与筛选移除');
@@ -1483,12 +1494,82 @@ try {
       await expectPage(1, 0, 100);
       assert.equal(requests[4].revision, null);
       await filterTag(genre, '青春').click();
-      await results.getByText('正在整理按上映时间排序的片库…', { exact: true }).waitFor();
+      await results.getByText('正在整理片库，完成后会自动显示影片…', { exact: true }).waitFor();
       await expectPage(1, 0, 1);
       assert.equal(await filterTag(genre, '青春').getAttribute('aria-pressed'), 'true');
       assert.deepEqual(requests.slice(5), [{ page: 1, revision: null, genre: '青春' }, { page: 1, revision: null, genre: '青春' }]);
     });
     console.log('PASS 夸克影院上映排序快照准备、首次分页前排序、类型规范化及快照过期重载');
+  }
+
+  async function verifyQuarkIndexWait() {
+    await withCloudFixture(async open => {
+      const { page: p } = await open({ hash: '#quark' });
+      await p.getByRole('button', { name: '查看 夸克下一页样例', exact: true }).waitFor();
+      await p.clock.install();
+      const countries = quarkFilter(p, '制片国家/地区'), genres = quarkFilter(p, '影片类型');
+      const results = p.locator('#quark-library-results');
+      const preparing = results.getByText('正在整理片库，完成后会自动显示影片…', { exact: true });
+      const unavailable = results.getByRole('heading', { name: '夸克影院暂时不可用', exact: true });
+      const canada = [], usSciFi = [];
+      let canadaReady = false, usReady = false;
+      const facets = { genres: quarkMovieGenres, years: ['2026'], countries: quarkCountries };
+      await p.route('**/api/quark/library?*', route => {
+        const query = new URL(route.request().url()).searchParams;
+        const country = query.get('country'), genre = query.get('genre') || '';
+        if (country === '加拿大') {
+          canada.push([query.get('page'), query.get('catalogRevision'), query.get('snapshot')]);
+          if (!canadaReady) return route.fulfill({ json: { country, genre, indexing: true, facets } });
+          return route.fulfill({ json: { country, genre, items: [{ ...cloudMovie, title: '加拿大目录样例', countries: [country] }],
+            hasMore: false, catalogRevision: '364f2b4c-f152-42fb-acef-ddabf934713f', facets, errors: [] } });
+        }
+        if (country === '美国' && genre === '科幻') {
+          usSciFi.push([query.get('page'), query.get('sort'), query.get('snapshot'), query.get('year') || '']);
+          if (usReady) return route.fulfill({ json: { country, genre, items: [{ ...cloudMovie, title: '美国科幻预热样例', year: '2026', genres: [genre], countries: [country] }],
+            hasMore: false, catalogRevision: 'd1db0b09-773f-47d7-afce-7af53dd94d58', facets, errors: [] } });
+          return route.fulfill({ json: { country, genre, indexing: true, facets } });
+        }
+        if (country === '德国') return route.fulfill({ json: { unavailable: true, items: [], errors: ['模拟来源暂不可读取'], facets } });
+        return route.fallback();
+      });
+      await filterTag(countries, '加拿大').click();
+      await until(async () => canada.length >= 7 || await unavailable.isVisible(), '加拿大目录超过旧轮询上限后仍在准备', 20000);
+      assert.ok(canada.length >= 7);
+      assert.ok(await preparing.isVisible() && await unavailable.isHidden());
+      const pendingPolls = canada.length;
+      canadaReady = true;
+      await results.getByRole('button', { name: '查看 加拿大目录样例', exact: true }).waitFor();
+      assert.ok(canada.length > pendingPolls);
+      assert.deepEqual(canada, Array.from({ length: canada.length }, () => ['1', null, '1']), '无需重载便自动取得同一页的目录');
+      await preparing.waitFor({ state: 'hidden' });
+      await filterTag(countries, '美国').click();
+      await filterTag(genres, '科幻').click();
+      await preparing.waitFor();
+      await p.locator('nav a[href="#home"]').click();
+      await p.locator('#browse-results').waitFor();
+      const polls = usSciFi.length;
+      assert.ok(polls > 0);
+      assert.deepEqual(usSciFi, Array.from({ length: polls }, () => ['1', 'latest-hot', '1', '']));
+      await p.clock.fastForward(10000);
+      assert.equal(usSciFi.length, polls, '离开夸克影院后不再轮询美国科幻目录');
+      assert.ok(await preparing.isHidden());
+      usReady = true;
+      await p.evaluate(() => { location.hash = '#quark?category=movie&country=美国&genre=科幻'; });
+      await results.getByRole('button', { name: '查看 美国科幻预热样例', exact: true }).waitFor();
+      assert.deepEqual(usSciFi.slice(polls), [['1', 'latest-hot', '1', '']], '返回已预热的国家类型，默认排序只读一次准备好的目录');
+      assert.ok(await preparing.isHidden());
+      await filterTag(quarkFilter(p, '上映年份'), '2026').click();
+      await until(() => usSciFi.length > polls + 1, '更改上映年份后读取预热目录');
+      await filterTag(quarkFilter(p, '影片排序'), '高分好评').click();
+      await until(() => usSciFi.at(-1)?.[1] === 'score', '高分排序也使用预热目录');
+      await results.getByRole('button', { name: '查看 美国科幻预热样例', exact: true }).waitFor();
+      assert.deepEqual(usSciFi.slice(polls + 1), [['1', 'latest-hot', '1', '2026'], ['1', 'score', '1', '2026']]);
+      await p.evaluate(() => { location.hash = '#quark?category=movie&country=德国'; });
+      await unavailable.waitFor();
+      assert.ok(await results.getByText('模拟来源暂不可读取', { exact: true }).isVisible());
+      assert.ok(await preparing.isHidden(), '真实来源故障仍显示错误');
+    });
+    console.log('PASS 夸克影院索引持续准备、自动展示结果、离开停止轮询、预热后重开和来源错误反馈');
   }
 
   async function verifyQuarkMotionComics() {
@@ -2951,6 +3032,7 @@ try {
     assert.deepEqual(resumeRequests[0], ['1', '1']);
     assert.ok(resumeRequests.slice(1).every(([page, resume]) => page === '1' && resume === null), '只有首个请求提交续查，其后轮询同一页');
 
+    await p.setViewportSize({ width: 1200, height: 900 });
     const cloud = p.locator('#quark-library-results'), pager = p.getByRole('navigation', { name: '夸克影院分页', exact: true });
     const next = pager.getByRole('button', { name: '下一页', exact: true }), previous = pager.getByRole('button', { name: '上一页', exact: true });
     const indicator = p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true }).getByRole('status'), titles = cloud.locator('.card-title');
@@ -2983,22 +3065,22 @@ try {
       assert.deepEqual(await titles.allTextContents(), films.slice(first, end).map(row => row.title));
     };
     await p.evaluate(() => { location.hash = '#quark?sort=release-score'; });
-    await expectPage(1, 0, 46);
+    await expectPage(1, 0, 44);
     assert.deepEqual(requests, [1], '预算结束先展示本页已取得的影片');
     assert.ok(await cloud.getByRole('button', { name: '重新加载', exact: true }).isVisible(), '目录返回部分影片时提供重试入口');
     await next.click();
     await until(() => requests.length === 2 && next.isEnabled(), '空来源页扫描结束');
-    await expectPage(1, 0, 46);
+    await expectPage(1, 0, 44);
     await next.click();
-    await expectPage(2, 46, 94);
+    await expectPage(2, 44, 92);
     assert.deepEqual(requests, [1, 2, 3, 4], '跨源页去重且暂时故障时保留已取得的影片');
-    await previous.click(); await expectPage(1, 0, 46);
-    await next.click(); await expectPage(2, 46, 94);
+    await previous.click(); await expectPage(1, 0, 44);
+    await next.click(); await expectPage(2, 44, 92);
     assert.deepEqual(requests, [1, 2, 3, 4], '前后移动已读页无需重新请求');
-    await next.click(); await expectPage(3, 94, 194);
-    assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '下一页从失败源页继续，最多100部');
+    await next.click(); await expectPage(3, 92, 192);
+    assert.deepEqual(requests, [1, 2, 3, 4, 4, 5], '下一页从失败源页继续，满100部后保留未读源页');
     assert.deepEqual(netflixCursors.slice(0, 5), [['1', ''], ['1', ''], ['1', ''], ['2', 'fixture-1'], ['2', 'fixture-1']], '奈飞独立游标随成功返回推进，失败源页重试保持游标');
-    await next.click(); await expectPage(4, 194, 210);
+    await next.click(); await expectPage(4, 192, 210);
     assert.ok(await next.isDisabled(), '最后一页可直接显示前面留下的影片');
     assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '跨过100部的溢出影片不会丢失或重新请求');
   }
@@ -3087,7 +3169,7 @@ try {
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
   if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
-  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkMotionComics(); }
+  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
   else if (process.argv.includes('--quark-web-fallback-only')) await verifyQuarkAutomaticWebFallback();
@@ -4076,6 +4158,7 @@ try {
   await verifyQuarkPublicSearch();
   await verifyQuarkReturnState();
   await verifyQuarkChronology();
+  await verifyQuarkIndexWait();
   await verifyQuarkMotionComics();
   await verifyCatalogFilters();
   await verifyQuarkSearchRetry();

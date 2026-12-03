@@ -298,6 +298,7 @@ function openItem(item, resume = false, opener = document.activeElement) {
       quarkLibraryPage.returnFrom = String(item.id);
       quarkLibraryPage.focus = opener;
       quarkLibraryPage.scroll = [window.scrollX, window.scrollY];
+      quarkLibraryPage.focusOffset = opener.getBoundingClientRect().top;
     }
     goto('quark-detail', { id: item.id });
   }
@@ -746,11 +747,23 @@ async function renderQuarkLibrary(params, stamp) {
   }, 'button quark-back-to-top');
   backToTop.hidden = true;
   page.append(backToTop); content.replaceChildren(page);
-  const pageSize = 100, pages = [], assigned = new Set(), pageWarnings = new Map();
+  const maxPageSize = 100, pages = [], assigned = new Set(), assignedIds = new Set(), pageWarnings = new Map();
+  let columns = gridColumns(), carry = new Map();
   let rows = [], items = new Map(), nextSourcePage = 1, currentPage = 0, sourceHasMore = true, loadError = '', loading = false;
   let netflixPage = 1, netflixRevision = '', catalogRevision = '', incomplete = false, revisionExpired = false;
   const cardKey = item => item.browseKey || `id:${item.id}`;
-  const pending = () => [...items].filter(([key]) => !assigned.has(key));
+  const wholeRows = count => count - count % columns;
+  let pageSize = wholeRows(maxPageSize);
+  function pending() {
+    const remaining = new Map(carry);
+    for (const [key, item] of items) remaining.set(key, item);
+    const ids = new Set(assignedIds);
+    return [...remaining].filter(([key, item]) => {
+      if (assigned.has(key) || ids.has(item.id) || !visibleItem(item)) return false;
+      ids.add(item.id);
+      return true;
+    });
+  }
   const canAdvance = () => currentPage + 1 < pages.length || !revisionExpired && (sourceHasMore || pending().length > 0);
   const valid = () => stamp === routeVersion && hash === location.hash && content.contains(page);
   function updatePager(target = currentPage) {
@@ -766,34 +779,81 @@ async function renderQuarkLibrary(params, stamp) {
   function updateBackToTop() {
     if (page.isConnected) backToTop.hidden = controls.getBoundingClientRect().bottom > 0;
   }
+  function gridColumns() {
+    const existing = $('.poster-grid', listing), layout = existing || grid([]);
+    if (!existing) listing.append(layout);
+    const tracks = getComputedStyle(layout).gridTemplateColumns.trim().split(/\s+/).length;
+    if (!existing) layout.remove();
+    return tracks;
+  }
+  function assign(entries, index) {
+    pages[index] = entries.map(([, item]) => item);
+    for (const [key, item] of entries) { assigned.add(key); assignedIds.add(item.id); carry.delete(key); }
+  }
+  function resize(focus = document.activeElement, restoring = false) {
+    if (!valid() || loading) return;
+    const tracks = gridColumns();
+    if (tracks === columns) return;
+    columns = tracks;
+    pageSize = wholeRows(maxPageSize);
+    if (!pages.length) return;
+    const focused = listing.contains(focus);
+    const oldCards = [...listing.querySelectorAll('.media-card')];
+    const anchor = focused ? focus.closest('.media-card') : oldCards.find(card => card.getBoundingClientRect().bottom > 0);
+    const key = anchor?.dataset.quarkCardKey, offset = anchor?.getBoundingClientRect().top;
+    const saved = pages.flat().map(item => [cardKey(item), item]);
+    const pool = revisionExpired ? saved : [...saved, ...pending()];
+    const count = Math.min(pool.length, Math.ceil(saved.length / pageSize) * pageSize);
+    const shown = sourceHasMore && !revisionExpired ? wholeRows(count) : count;
+    const preserved = saved.length + carry.size;
+    pages.length = 0;
+    assigned.clear();
+    assignedIds.clear();
+    carry = new Map(pool.slice(shown, preserved));
+    for (let i = 0; i < shown; i += pageSize) assign(pool.slice(i, Math.min(i + pageSize, shown)), pages.length);
+    const focusPage = restoring && key ? pages.findIndex(entries => entries.some(item => cardKey(item) === key)) : -1;
+    display(focusPage >= 0 ? focusPage : Math.max(0, Math.min(currentPage, pages.length - 1)), false);
+    const replacement = key && [...listing.querySelectorAll('.media-card')].find(card => card.dataset.quarkCardKey === key);
+    if (focused) {
+      const control = replacement && [...replacement.querySelectorAll('button,summary')].find(element => tvFocusKey(element) === tvFocusKey(focus))
+        || $('.poster-link', replacement || listing);
+      if (control && restoring) quarkLibraryPage.focus = control;
+      control?.focus({ preventScroll: true });
+    }
+    if (replacement && !restoring) window.scrollBy(0, replacement.getBoundingClientRect().top - offset);
+  }
   quarkLibraryPage = {
-    hash, page, resourceVersion, updateBackToTop,
+    hash, page, resourceVersion, updateBackToTop, resize,
     restore(nextStamp) {
       stamp = nextStamp;
-      loading = false; updatePager();
+      loading = false;
       content.replaceChildren(page);
+      resize(this.focus, true);
+      if (this.focus?.isConnected) this.scroll[1] = window.scrollY + this.focus.getBoundingClientRect().top - this.focusOffset;
+      updatePager();
       updateBackToTop();
     }
   };
   updateBackToTop();
-  function display(index) {
+  function display(index, scroll = true) {
     const changed = index !== currentPage;
     currentPage = index;
     const displayed = (pages[index] || []).map(saved => {
       const item = items.get(cardKey(saved));
       if (item?.id === saved.id) return item;
       return item?.seasonChoices ? { ...saved, seasonChoices: item.seasonChoices } : saved;
-    });
+    }).filter(visibleItem);
     const warnings = [...new Set([...pageWarnings.values()].flat())];
     const reload = () => button('重新加载', () => void renderRoute());
     const openSeasons = new Set([...listing.querySelectorAll('.card-seasons[open]')].map(seasons => seasons.dataset.seriesKey));
     const content = displayed.length ? grid(displayed, { priorityCount: 6, openSeasons })
       : loadError ? empty('夸克影院暂时不可用', loadError, revisionExpired ? reload() : button('重新加载', () => void load(index)))
         : emptyCatalogPage(filters, canAdvance(), warnings.length, reload());
+    if (displayed.length) displayed.forEach((item, i) => { content.children[i].dataset.quarkCardKey = cardKey(item); });
     listing.replaceChildren(content);
     if (warnings.length) listing.append(node('p', warnings.join('；'), 'muted'));
     if (displayed.length && incomplete) listing.append(reload());
-    if (changed) {
+    if (changed && scroll) {
       page.scrollIntoView({ block: 'start' });
       $('.poster-link', listing)?.focus({ preventScroll: true });
     }
@@ -805,14 +865,14 @@ async function renderQuarkLibrary(params, stamp) {
     loading = true; updatePager(index);
     const requestStamp = stamp;
     const current = () => stamp === requestStamp && valid();
-    const scanUntil = performance.now() + 10000;
-    let indexingRetries = 0;
+    let scanUntil = performance.now() + 10000;
+    let indexing = false;
     if (!pages.length) listing.replaceChildren(node('p', '正在加载夸克影院…', 'loading'));
     loadError = '';
     try {
       while (sourceHasMore && pending().length < pageSize) {
         const data = await api(`/api/quark/library?${new URLSearchParams({
-          category, ...filters, sort, platform: 'all', page: nextSourcePage, netflixPage, netflixRevision, ...(catalogRevision ? { catalogRevision } : {}),
+          category, ...filters, sort, platform: 'all', snapshot: '1', page: nextSourcePage, netflixPage, netflixRevision, ...(catalogRevision ? { catalogRevision } : {}),
         })}`);
         if (!current()) return;
         const errors = (data.errors || []).map(error => typeof error === 'string' ? error : error.error || error.message || '目录暂时不可用');
@@ -820,15 +880,21 @@ async function renderQuarkLibrary(params, stamp) {
         if (typeof data.country === 'string') filters.country = data.country;
         filterBar.update(data.facets, nextSourcePage);
         if (data.indexing === true) {
-          if (indexingRetries === 0 && !pages.length) {
-            const pendingIndex = node('p', '正在整理按上映时间排序的片库…', 'loading');
+          if (!indexing && !pages.length) {
+            const pendingIndex = node('p', '正在整理片库，完成后会自动显示影片…', 'loading');
             pendingIndex.setAttribute('role', 'status');
             listing.replaceChildren(pendingIndex);
           }
-          if (indexingRetries++ >= 5) throw new Error('按上映时间排序的片库仍在整理，请稍后重新加载。');
-          await new Promise(resolve => setTimeout(resolve, 1000));
+          const delay = indexing ? 2000 : 1000;
+          indexing = true;
+          await new Promise(resolve => setTimeout(resolve, delay));
           if (!current()) return;
           continue;
+        }
+        if (indexing) {
+          // Index preparation is separate from the time budget for filling a page.
+          scanUntil = performance.now() + 10000;
+          indexing = false;
         }
         if (data.unavailable) throw new Error(errors.join('；') || '目录暂时不可用');
         if (typeof data.catalogRevision === 'string') catalogRevision = data.catalogRevision;
@@ -852,16 +918,19 @@ async function renderQuarkLibrary(params, stamp) {
     }
     if (!current()) return;
     loading = false;
-    const found = revisionExpired ? [] : pending().slice(0, pageSize);
+    const available = revisionExpired ? [] : pending();
+    const count = Math.min(available.length, pageSize);
+    const found = available.slice(0, sourceHasMore ? wholeRows(count) : count);
+    carry = new Map(available.slice(found.length));
     if (found.length) {
-      pages[index] = found.map(([, item]) => item);
-      for (const [key] of found) assigned.add(key);
+      assign(found, index);
       display(index);
     } else if (revisionExpired || !pages.length) display(currentPage);
     else {
       updatePager();
       if (!loadError && sourceHasMore) notify('本轮未找到新的影片，可继续查找下一页。');
     }
+    resize();
     if (loadError && pages.length) notify(loadError, true);
   }
   await load();
@@ -3339,7 +3408,11 @@ $('#logout').addEventListener('click', async () => {
   catch (error) { notify(error.message, true); }
 });
 window.addEventListener('hashchange', () => void renderRoute());
-for (const event of ['scroll', 'resize']) window.addEventListener(event, () => quarkLibraryPage?.updateBackToTop(), { passive: true });
+window.addEventListener('scroll', () => quarkLibraryPage?.updateBackToTop(), { passive: true });
+window.addEventListener('resize', () => {
+  quarkLibraryPage?.resize();
+  quarkLibraryPage?.updateBackToTop();
+}, { passive: true });
 window.addEventListener('keydown', event => {
   const current = player, target = event.target;
   if ((current?.fullFilmControls || document.fullscreenElement?.classList.contains('player-frame')) && target instanceof Element && (event.key === 'Tab' || /^Media/.test(event.key) || tvMode && target === document.body && /^Arrow/.test(event.key) || $('#player-host')?.contains(target))) current.showFilmControls?.(true);

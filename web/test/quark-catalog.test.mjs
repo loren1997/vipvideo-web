@@ -88,9 +88,16 @@ test('the production catalog warmer shares requests, refreshes its first pages a
   assert.equal(catalog.start(), warming);
   assert.equal((await catalog.browseCombined(options)).items.length, 20);
   await warming;
-  const movies = () => calls.filter(({ url }) => url.pathname.endsWith('/movie/recommend')).map(({ url }) => url.searchParams.get('start'));
+  const movieReads = () => calls.filter(({ url }) => url.pathname.endsWith('/movie/recommend')).map(({ url }) => url.searchParams);
+  const movies = () => movieReads().filter(query => query.get('sort') === 'U' && !query.get('tags')).map(query => query.get('start'));
   assert.deepEqual(movies(), ['0', '20', '40']);
-  assert.deepEqual(new Set(calls.filter(({ url }) => url.searchParams.get('count') === '20').map(({ url }) => url.searchParams.get('tags'))), new Set(['', '电视剧', '动画', '漫剧', '综艺']));
+  const tags = new Set(calls.filter(({ url }) => url.searchParams.get('count') === '20').map(({ url }) => url.searchParams.get('tags')));
+  for (const tag of ['', '电视剧', '动画', '漫剧', '综艺']) assert.ok(tags.has(tag));
+  assert.deepEqual(movieReads().filter(query => query.get('sort') === 'S').map(query => query.get('start')), ['0', '20']);
+  assert.deepEqual(movieReads().filter(query => query.get('tags') === '青春').map(query => query.get('start')), ['0', '20']);
+  const countries = movieReads().filter(query => query.get('sort') === 'U' && query.get('tags') && query.get('tags') !== '青春');
+  assert.equal(new Set(countries.map(query => query.get('tags'))).size, 2);
+  assert.deepEqual(countries.map(query => query.get('start')), ['0', '0']);
   assert.equal((await catalog.browseCombined({ ...options, page: 2 })).items.length, 20);
   assert.deepEqual(movies(), ['0', '20', '40']);
   at += HOUR / 2;
@@ -98,8 +105,9 @@ test('the production catalog warmer shares requests, refreshes its first pages a
   await catalog.start();
   assert.deepEqual(movies(), ['0', '20', '40', '0', '20', '40']);
   await catalog.stop();
+  const stopped = calls.length;
   t.mock.timers.tick(HOUR / 2);
-  assert.equal(movies().length, 6);
+  assert.equal(calls.length, stopped);
 });
 
 test('year and genre are sent to Douban and checked again when upstream ignores one filter', async t => {
