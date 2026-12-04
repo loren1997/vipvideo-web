@@ -1942,45 +1942,83 @@ function mountSubtitles(current, host, assetId = current.quarkAsset) {
   select.style.maxWidth = '100%'; select.style.minWidth = '0';
   const input = node('input'); input.type = 'file'; input.accept = '.srt,.vtt,.ass'; input.setAttribute('aria-label', '添加字幕文件');
   input.style.maxWidth = '100%';
-  const refresh = button('刷新夸克目录字幕', () => void loadAssociatedSubtitles(), 'button small'); refresh.hidden = !assetId;
+  let autoRequest, choiceVersion = 0;
+  const refresh = button('刷新夸克目录字幕', () => {
+    autoRequest?.abort(); autoRequest = null; state.autoStatus = '';
+    drawAutomatic(); void loadAssociatedSubtitles();
+  }, 'button small'); refresh.hidden = !assetId;
+  const automatic = button('重试自动匹配', () => {
+    if (autoRequest) { state.autoStatus = '已停止自动匹配字幕。'; overrideAutomatic(); status.textContent = state.autoStatus; return; }
+    state.manualChoice = false; state.autoStatus = '';
+    if (state.loaded) void matchAutomatically(); else void loadAssociatedSubtitles();
+  }, 'button small');
   input.title = '添加这台设备上的字幕文件；夸克目录字幕请使用左侧列表或刷新按钮。';
   const status = node('p', undefined, 'muted'); current.subtitleStatus = status;
   status.setAttribute('aria-live', 'polite');
-  controls.append(select, refresh, input); panel.append(controls, node('small', '夸克目录字幕在列表中选择；找不到时可刷新，或添加本机 SRT / VTT / ASS。ASS 以文字显示。', 'muted'), status); host.append(panel);
+  controls.append(select, refresh, automatic, input); panel.append(controls, node('small', assetId ? '播放时自动匹配字幕，也可从列表选择，或添加本机 SRT / VTT / ASS 文件。' : '可添加本机 SRT / VTT / ASS 字幕文件。', 'muted'), status); host.append(panel);
+  const active = () => player === current && current.subtitleState === state;
+  function drawAutomatic() {
+    automatic.textContent = autoRequest ? '停止自动匹配' : '重试自动匹配';
+    automatic.hidden = !assetId || !(autoRequest || (!state.selected && state.autoStatus));
+  }
+  function overrideAutomatic() {
+    state.manualChoice = true;
+    autoRequest?.abort(); autoRequest = null;
+    drawAutomatic();
+  }
   const draw = () => {
     select.replaceChildren(); const off = node('option', '关闭外挂字幕'); off.value = ''; select.append(off);
-    for (const item of [...state.items, ...(state.documents.has('manual') ? [{ id: 'manual', name: state.documents.get('manual').name }] : [])]) { const option = node('option', item.name); option.value = item.id; select.append(option); }
+    for (const item of state.items) select.append(new Option(item.name, item.id));
+    for (const id of ['online', 'manual']) {
+      const entry = state.documents.get(id);
+      if (entry) select.append(new Option(id === 'online' ? `${entry.name}（在线字幕）` : entry.name, id));
+    }
     select.value = state.selected;
+    drawAutomatic();
   };
-  const request = async (url, json = false) => {
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
-    if (!json) { current.subtitleRead?.abort(); current.subtitleRead = controller; }
+  const request = async (url, { json = false, body, signal } = {}) => {
+    const controller = new AbortController(), abort = () => controller.abort();
+    const timer = setTimeout(abort, body ? 25000 : 15000);
+    if (!json && !signal) { current.subtitleRead?.abort(); current.subtitleRead = controller; }
+    signal?.addEventListener('abort', abort, { once: true });
+    if (signal?.aborted) abort();
     (current.subtitleRequests ||= new Set()).add(controller);
     try {
-      const response = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
+      const response = await fetch(url, {
+        credentials: 'same-origin', signal: controller.signal,
+        ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+      });
       if (!response.ok) throw new Error(`字幕读取失败（${response.status}）。`);
-      if (Number(response.headers.get('content-length')) > 2 * 1024 * 1024) throw new Error('字幕文件不能超过 2 MiB。');
-      const text = await response.text(); if (new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw new Error('字幕文件不能超过 2 MiB。');
+      const limit = (body ? 4 : 2) * 1024 * 1024;
+      if (Number(response.headers.get('content-length')) > limit) throw new Error('字幕文件不能超过 2 MiB。');
+      const text = await response.text(); if (new TextEncoder().encode(text).length > limit) throw new Error('字幕文件不能超过 2 MiB。');
       return json ? JSON.parse(text) : text;
-    } finally { clearTimeout(timer); current.subtitleRequests.delete(controller); if (current.subtitleRead === controller) delete current.subtitleRead; }
+    } finally {
+      clearTimeout(timer); signal?.removeEventListener('abort', abort);
+      current.subtitleRequests.delete(controller); if (current.subtitleRead === controller) delete current.subtitleRead;
+    }
   };
   const selectSubtitle = async () => {
-    state.selected = select.value; current.subtitleRead?.abort(); clearSubtitleTrack(current); status.textContent = '';
+    const version = ++choiceVersion;
+    current.subtitleRead?.abort(); clearSubtitleTrack(current); status.textContent = '';
     const selected = state.selected;
+    const stillSelected = () => active() && state.selected === selected && version === choiceVersion;
     try {
       if (selected && !state.documents.has(selected)) {
         const item = state.items.find(value => value.id === selected); status.textContent = '正在读取字幕…';
         const cues = subtitleCues(await request(item.url), item.type);
-        if (player !== current || current.subtitleState !== state || state.selected !== selected) return;
+        if (!stillSelected()) return;
         state.documents.set(selected, { name: item.name, cues });
       }
-      if (player === current && current.subtitleState === state && state.selected === selected) { status.textContent = selected ? '字幕已加载。' : ''; applySubtitleTrack(current); }
-    } catch (error) { if (player === current && current.subtitleState === state && state.selected === selected) status.textContent = `${error.name === 'AbortError' ? '字幕读取超时或已取消。' : error.message} 视频可继续播放。`; }
+      if (stillSelected()) { status.textContent = selected ? '字幕已加载。' : ''; applySubtitleTrack(current); }
+    } catch (error) { if (stillSelected()) status.textContent = `${error.name === 'AbortError' ? '字幕读取超时或已取消。' : error.message} 视频可继续播放。`; }
   };
-  select.addEventListener('change', () => void selectSubtitle());
+  select.addEventListener('change', () => {
+    state.selected = select.value; overrideAutomatic(); void selectSubtitle();
+  });
   input.addEventListener('change', async () => {
     const file = input.files[0]; if (!file) return;
-    current.subtitleRead?.abort();
+    const version = choiceVersion;
     try {
       const type = /\.(srt|vtt|ass)$/i.exec(file.name)?.[1]?.toLowerCase(); if (!type) throw new Error('请选择 SRT、VTT 或 ASS 字幕。');
       if (file.size > 2 * 1024 * 1024) throw new Error('字幕文件不能超过 2 MiB。');
@@ -1990,29 +2028,75 @@ function mountSubtitles(current, host, assetId = current.quarkAsset) {
         if (bom) text = new TextDecoder(bom, { fatal: true }).decode(bytes);
         else { try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { text = new TextDecoder('gb18030', { fatal: true }).decode(bytes); } }
       } catch { throw new Error('无法识别字幕编码，请另存为 UTF-8 后重试。'); }
-      const cues = subtitleCues(text, type); if (player !== current || current.subtitleState !== state) return;
+      const cues = subtitleCues(text, type); if (!active() || version !== choiceVersion) return;
+      ++choiceVersion; current.subtitleRead?.abort(); overrideAutomatic();
       state.documents.set('manual', { name: file.name, cues }); state.selected = 'manual'; draw(); status.textContent = '本机字幕已添加。'; applySubtitleTrack(current);
-    } catch (error) { if (player === current) status.textContent = error.message; }
+    } catch (error) { if (active() && version === choiceVersion) status.textContent = error.message; }
     finally { input.value = ''; }
   });
+  async function matchAutomatically() {
+    if (!assetId || !current.video || !active() || state.selected || state.manualChoice || state.autoStatus || autoRequest) return;
+    const attempt = autoRequest = new AbortController(), { signal } = attempt;
+    const stillMatching = () => active() && autoRequest === attempt && !state.manualChoice && !state.selected;
+    drawAutomatic(); status.textContent = '正在自动匹配字幕…';
+    const apply = (id, name, cues) => {
+      if (!stillMatching()) return false;
+      state.documents.set(id, { name, cues }); state.selected = id;
+      draw(); applySubtitleTrack(current);
+      status.textContent = id === 'online' ? '已自动加载在线字幕。' : '已自动加载夸克目录字幕。';
+      return true;
+    };
+    const loadDirectory = async item => {
+      if (!item || !stillMatching()) return false;
+      try { return apply(item.id, item.name, subtitleCues(await request(item.url, { signal }), item.type)); }
+      catch { return false; }
+    };
+    try {
+      const regular = state.items.filter(item => !/(?:^|[.\s_\[\]()-])forced(?=$|[.\s_\[\]()-])|强制字幕|仅译/i.test(item.name));
+      const chinese = regular.filter(item => item.language === 'zh');
+      const simplified = chinese.filter(item => /简体|简中|简英|(?:^|[.\s_\[\]()-])(?:chs|sc|zh-cn|zh-hans)(?=$|[.\s_\[\]()-])/i.test(item.name));
+      if (await loadDirectory(chinese.length === 1 ? chinese[0] : simplified.length === 1 ? simplified[0] : null) || !stillMatching()) return;
+      let result;
+      try {
+        result = await request('/api/quark/subtitles/auto', { json: true, body: { assetId }, signal });
+        if (!stillMatching()) return;
+        const item = result?.subtitle;
+        if (result?.status === 'found' && typeof item?.name === 'string' && item.name.trim() && ['srt', 'vtt', 'ass'].includes(item.type) && typeof item.content === 'string' && new TextEncoder().encode(item.content).length <= 2 * 1024 * 1024) {
+          if (apply('online', item.name, subtitleCues(item.content, item.type))) return;
+        }
+      } catch { /* 在线匹配失败时仍可使用目录字幕。 */ }
+      if (await loadDirectory(regular.length === 1 && !regular[0].language ? regular[0] : null) || !stillMatching()) return;
+      switch (result?.status) {
+        case 'unconfigured': state.autoStatus = '未匹配到夸克目录中文字幕，可在资源设置配置 SubDL 在线字幕。'; break;
+        case 'missing': state.autoStatus = '未找到匹配字幕，可从目录列表选择，或添加本机字幕。'; break;
+        case 'ambiguous': state.autoStatus = '有多个在线字幕结果，请从目录列表选择，或添加本机字幕。'; break;
+        default: state.autoStatus = '在线字幕暂时无法读取，可重试自动匹配，或添加本机字幕。';
+      }
+      status.textContent = state.autoStatus;
+    } finally {
+      if (autoRequest === attempt) { autoRequest = null; if (active()) drawAutomatic(); }
+    }
+  }
   async function loadAssociatedSubtitles() {
     if (!assetId || refresh.disabled || player !== current || current.subtitleState !== state) return;
     refresh.disabled = true; status.textContent = '正在检查夸克视频目录中的字幕…';
     try {
-      const data = await request(`/api/quark/subtitles?${new URLSearchParams({ assetId })}`, true);
-      if (player !== current || current.subtitleState !== state) return;
+      const data = await request(`/api/quark/subtitles?${new URLSearchParams({ assetId })}`, { json: true });
+      if (!active()) return;
       state.items = (Array.isArray(data.subtitles) ? data.subtitles : []).slice(0, 60).filter(item => {
-        try { const url = new URL(item.url, location.origin); return typeof item.id === 'string' && item.id !== 'manual' && item.id && typeof item.name === 'string' && ['srt', 'vtt', 'ass'].includes(item.type) && url.origin === location.origin && !url.username && !url.password && url.pathname === '/api/quark/subtitle' && url.searchParams.get('assetId') === assetId && url.searchParams.get('subtitleId') === item.id; } catch { return false; }
+        try { const url = new URL(item.url, location.origin); return typeof item.id === 'string' && !['manual', 'online'].includes(item.id) && item.id && typeof item.name === 'string' && ['srt', 'vtt', 'ass'].includes(item.type) && url.origin === location.origin && !url.username && !url.password && url.pathname === '/api/quark/subtitle' && url.searchParams.get('assetId') === assetId && url.searchParams.get('subtitleId') === item.id; } catch { return false; }
       });
-      if (state.selected && state.selected !== 'manual' && !state.items.some(item => item.id === state.selected)) { state.selected = ''; clearSubtitleTrack(current); }
+      if (state.selected && !['manual', 'online'].includes(state.selected) && !state.items.some(item => item.id === state.selected)) { state.selected = ''; clearSubtitleTrack(current); }
       state.loaded = true; draw();
       status.textContent = state.items.length ? `找到 ${state.items.length} 个夸克目录字幕，请从列表选择。` : '当前视频目录未找到匹配字幕，可添加本机字幕文件。';
       if (typeof data.reason === 'string' && data.reason) status.textContent += ` ${data.reason}`;
     } catch (error) { if (player === current && current.subtitleState === state) status.textContent = `${error.name === 'AbortError' ? '夸克目录字幕读取超时。' : '夸克目录字幕暂时无法读取。'} 可点击刷新重试，或添加本机字幕。`; }
-    finally { if (player === current && current.subtitleState === state) refresh.disabled = false; }
+    finally { if (active()) { refresh.disabled = false; void matchAutomatically(); } }
   }
   draw(); applySubtitleTrack(current);
-  if (assetId && !state.loaded) void loadAssociatedSubtitles();
+  if (state.selected && !state.documents.has(state.selected)) void selectSubtitle();
+  if (state.autoStatus && !state.manualChoice) status.textContent = state.autoStatus;
+  if (assetId && !state.loaded) void loadAssociatedSubtitles(); else void matchAutomatically();
 }
 
 function returnFromQuark(current) {
@@ -3286,16 +3370,27 @@ function quarkSettingsPanel(stamp) {
   const dailyLabel = node('label', '每日最多转存次数'), dailyTransfers = node('input'); dailyTransfers.type = 'number'; dailyTransfers.min = '1'; dailyTransfers.max = '100'; dailyTransfers.step = '1'; dailyTransfers.required = true; dailyTransfers.value = '100'; dailyTransfers.setAttribute('aria-label', '每日最多转存次数'); dailyLabel.append(dailyTransfers); fields.append(dailyLabel);
   const searchLabel = node('label', '资源搜索接口（可选）'), search = node('input'); search.type = 'url'; search.placeholder = 'https://…'; search.setAttribute('aria-label', '夸克资源搜索接口'); searchLabel.append(search); fields.append(searchLabel);
   const cookieLabel = node('label', '官方网页登录 Cookie'), cookie = node('input'); cookie.type = 'password'; cookie.autocomplete = 'off'; cookie.placeholder = '留空保留已连接账号'; cookie.setAttribute('aria-label', '夸克账号 Cookie'); cookieLabel.append(cookie); fields.append(cookieLabel);
+  const subtitleLabel = node('label', 'SubDL API Key'), subtitleKey = node('input');
+  subtitleKey.type = 'password'; subtitleKey.autocomplete = 'off'; subtitleLabel.append(subtitleKey);
+  const clearSubtitleLabel = node('label', '清除 SubDL API Key', 'player-option'), clearSubtitleKey = node('input'); clearSubtitleKey.type = 'checkbox'; clearSubtitleLabel.hidden = true; clearSubtitleLabel.prepend(clearSubtitleKey);
+  clearSubtitleKey.addEventListener('change', () => { subtitleKey.disabled = clearSubtitleKey.checked; if (clearSubtitleKey.checked) subtitleKey.value = ''; });
+  fields.append(subtitleLabel, clearSubtitleLabel);
+  const subtitleHelp = node('p', '在线匹配字幕使用 SubDL，可选配置。', 'muted'), subtitleLink = node('a', '申请 SubDL API Key');
+  subtitleLink.href = 'https://subdl.com/panel/api'; subtitleLink.target = '_blank'; subtitleLink.rel = 'noopener noreferrer'; subtitleHelp.append(' ', subtitleLink);
   panel.append(fields, node('p', '首次连接时，复制夸克官方网页文件列表请求 Request Headers 的 Cookie 完整值，支持 Cookie: 前缀。保存后清空此输入，账号凭证不会回填或包含在配置导出中。', 'muted'));
+  panel.append(subtitleHelp);
   const actions = node('div', undefined, 'settings-actions'); panel.append(actions);
   const cleanupStatus = node('p', undefined, 'muted'); cleanupStatus.setAttribute('aria-live', 'polite'); panel.append(cleanupStatus);
-  for (const input of [...Object.values(inputs), retention, dailyTransfers, search, cookie]) input.disabled = true;
+  const settingsInputs = [...Object.values(inputs), retention, dailyTransfers, search, cookie, subtitleKey, clearSubtitleKey];
+  for (const input of settingsInputs) input.disabled = true;
   let data = null, version = 0;
   const valid = request => stamp === routeVersion && panel.isConnected && request === version;
   function draw(next) {
     data = next; for (const [key, input] of Object.entries(inputs)) input.checked = next[key] === true;
-    for (const input of [...Object.values(inputs), retention, dailyTransfers, search, cookie]) input.disabled = false; save.disabled = false;
+    for (const input of settingsInputs) input.disabled = false; save.disabled = false;
     retention.value = String(next.retentionDays ?? 7); dailyTransfers.value = String(next.maxDailyTransfers ?? 100); search.value = next.searchApi || '';
+    subtitleKey.placeholder = next.subtitleProviderConfigured ? '已配置，留空保留' : '选填，用于在线字幕匹配';
+    clearSubtitleLabel.hidden = !next.subtitleProviderConfigured; clearSubtitleKey.checked = false;
     const count = Number.isFinite(next.managedFiles) ? next.managedFiles : Array.isArray(next.managedFiles) ? next.managedFiles.length : Number.isFinite(next.managedFiles?.total) ? next.managedFiles.total : null;
     status.textContent = `${next.account?.connected ? `已连接 · ${next.account.label || '夸克账号'}` : '尚未连接夸克账号'}${count !== null ? ` · 管理 ${count} 个文件` : ''} · 最近清理：${formatDate(next.lastCleanup)}${next.lastError ? ` · ${next.lastError}` : ''}`;
     searchStatus.hidden = !next.searchPool; searchStatus.textContent = next.searchPool ? `自动备用搜索接口：可用 ${next.searchPool.healthy} 个 / 待验证 ${next.searchPool.pending} 个 / 暂不可用 ${next.searchPool.suspended} 个` : '';
@@ -3312,8 +3407,9 @@ function quarkSettingsPanel(stamp) {
     if (!retention.reportValidity() || !dailyTransfers.reportValidity() || !search.reportValidity() || retention.value === '') return;
     const request = ++version; save.disabled = true;
     try {
-      const next = await api('/api/quark/settings', { method: 'PUT', body: { ...Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.checked])), retentionDays: Number(retention.value), maxDailyTransfers: Number(dailyTransfers.value), searchApi: search.value.trim(), ...(cookie.value.trim() ? { cookie: cookie.value.trim() } : {}) }, timeoutMs: 35000 });
-      if (!valid(request)) return; cookie.value = ''; draw(next); notify('夸克设置已保存');
+      const subtitleApiKey = clearSubtitleKey.checked ? '' : subtitleKey.value.trim() || undefined;
+      const next = await api('/api/quark/settings', { method: 'PUT', body: { ...Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.checked])), retentionDays: Number(retention.value), maxDailyTransfers: Number(dailyTransfers.value), searchApi: search.value.trim(), ...(cookie.value.trim() ? { cookie: cookie.value.trim() } : {}), subtitleApiKey }, timeoutMs: 35000 });
+      if (!valid(request)) return; cookie.value = ''; subtitleKey.value = ''; draw(next); notify('夸克设置已保存');
     } catch (error) { if (valid(request)) status.textContent = `夸克设置未保存：${error.message}`; }
     finally { if (valid(request)) save.disabled = false; }
   }, 'button primary small');

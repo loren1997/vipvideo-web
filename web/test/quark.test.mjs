@@ -261,9 +261,82 @@ test('selected movie transfers multilingual sidecars from their actual parents a
   const saved = await service.prepare(detail, selected); assert.equal(saved.status, 'ready'); assert.equal(state.saved, 4);
   assert.deepEqual(state.calls.filter(row => row.path === '/share/sharepage/save').map(row => [row.body.fid_list[0], row.body.pdir_fid]), [['share-video', '0'], ['zh', '0'], ['en', 'subs'], ['generic', 'subs']]);
   const list = await service.subtitles(saved.assetId); assert.deepEqual(list.map(row => row.type), ['srt', 'vtt', 'ass']);
-  assert.ok(list.every(row => /^[a-f0-9]{32}$/.test(row.id) && Object.keys(row).sort().join(',') === 'id,name,type'));
+  assert.deepEqual(list.map(row => row.language), ['zh', 'foreign', 'zh']);
+  assert.ok(list.every(row => /^[a-f0-9]{32}$/.test(row.id) && Object.keys(row).sort().join(',') === 'id,language,name,type'));
   const asset = JSON.parse(metadata.get('quark-registry-v1')).assets[0]; assert.equal(asset.size, 9 * 1024 * 1024); assert.equal(asset.subtitles.length, 3);
   await service.prepare(detail, selected); assert.equal(state.saved, 4);
+});
+
+test('online subtitle settings store a separately encrypted key and only send verified film metadata', async t => {
+  const calls = [], apiKey = 'synthetic.subdl-credential';
+  const { service, options, state, metadata, connect, save } = await fixture(t, {
+    onlineSubtitleLookup: async (info, access) => {
+      calls.push({ info, access });
+      return { status: 'found', subtitle: { name: '在线中文字幕.srt', type: 'srt', content: SRT, url: 'https://private.example/subtitle' } };
+    },
+  });
+  await connect();
+  const film = { ...detail, source: 'quark-library', id: 'tmdb:movie:410', imdbId: 'tt10000001', aliases: ['Film Title', 'https://pan.quark.cn/s/private'] };
+  const saved = await save(film);
+  assert.equal(saved.status, 'ready');
+  assert.deepEqual(await service.onlineSubtitle(saved.assetId), { status: 'unconfigured' });
+  await assert.rejects(service.configure({ subtitleApiKey: 'bad\nkey' }), { status: 400 });
+  assert.equal((await service.configure({ subtitleApiKey: ` ${apiKey} ` })).subtitleProviderConfigured, true);
+  const persisted = metadata.get('quark-settings-v1');
+  assert.doesNotMatch(persisted, /synthetic\.subdl-credential/);
+  assert.doesNotMatch(JSON.stringify(await service.settings()), /ciphertext|synthetic\.subdl-credential/);
+  await assert.rejects(service.onlineSubtitle('unknown'), { status: 404 });
+  await assert.rejects(service.onlineSubtitle(saved.assetId, { visible: () => { throw Object.assign(new Error('hidden'), { status: 403 }); } }), { status: 403 });
+  const record = JSON.parse(metadata.get('quark-registry-v1')).assets[0];
+  const file = state.files.find(row => row.fid === record.fid);
+  file.size++;
+  await assert.rejects(service.onlineSubtitle(saved.assetId), { status: 409 });
+  file.size--;
+  assert.equal(calls.length, 0);
+  await service.stop();
+  const restored = createQuark(options); t.after(() => restored.stop());
+  const signal = new AbortController().signal;
+  assert.deepEqual(await restored.onlineSubtitle(saved.assetId, { signal }), { status: 'found', subtitle: { name: '在线中文字幕.srt', type: 'srt', content: SRT } });
+  assert.deepEqual(calls, [{ info: { title: '影片', aliases: ['Film Title'], year: '2026', series: false, tmdbId: 410, imdbId: 'tt10000001', releaseName: '影片.2026.mp4' }, access: { apiKey, signal } }]);
+  const swapped = JSON.parse(persisted);
+  swapped.subtitleProvider = swapped.account;
+  metadata.set('quark-settings-v1', JSON.stringify(swapped));
+  const tampered = createQuark(options); t.after(() => tampered.stop());
+  assert.deepEqual(await tampered.onlineSubtitle(saved.assetId), { status: 'unavailable' });
+  assert.equal(calls.length, 1);
+  assert.equal((await restored.configure({ subtitleApiKey: '' })).subtitleProviderConfigured, false);
+  assert.equal(Object.hasOwn(JSON.parse(metadata.get('quark-settings-v1')), 'subtitleProvider'), false);
+  assert.deepEqual(await restored.onlineSubtitle(saved.assetId), { status: 'unconfigured' });
+});
+
+test('online subtitles infer legacy season and episode and reject a result after the viewing session expires', async t => {
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  let freshYear, hold = false;
+  const { service, options, metadata, state, connect, save } = await fixture(t, {
+    onlineSubtitleLookup: async info => {
+      if (hold) { entered.resolve(info); await finish.promise; }
+      else freshYear = info.year;
+      return { status: 'missing' };
+    },
+  });
+  t.after(() => finish.resolve());
+  await connect({ subtitleApiKey: 'synthetic-key' });
+  state.source = [sourceVideo('episode', '剧集.2026.S02E01.mkv')];
+  const film = { ...detail, title: '剧集', year: '2025', type: 'series', category: 'tv', season: 2, lines: [{ episodes: [{ name: '第1集', seasonYear: '2026' }] }] };
+  const saved = await save(film);
+  assert.equal(saved.status, 'ready');
+  assert.deepEqual(await service.onlineSubtitle(saved.assetId), { status: 'missing' });
+  assert.equal(freshYear, '2025', 'provider title matching uses the series year, not the selected season air year');
+  await service.stop();
+  const registry = JSON.parse(metadata.get('quark-registry-v1'));
+  delete registry.assets[0].subtitleContext;
+  metadata.set('quark-registry-v1', JSON.stringify(registry));
+  const restored = createQuark(options); t.after(() => restored.stop());
+  let valid = true; hold = true;
+  const result = restored.onlineSubtitle(saved.assetId, { valid: () => valid });
+  assert.deepEqual(await entered.promise, { title: '剧集', aliases: [], series: true, season: 2, episode: 1, releaseName: '剧集.2026.S02E01.mkv' });
+  valid = false; finish.resolve();
+  await assert.rejects(result, { status: 409 });
 });
 
 test('a standard selected-directory share reaches the tenth nested title and saves only the chosen video with its ASS sidecar', async t => {

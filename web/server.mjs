@@ -20,6 +20,7 @@ import { repairImport } from './lib/import-repair.mjs';
 import { createTranscoder, supportsDolbyMapping } from './lib/transcode.mjs';
 import { createAdMarkers } from './lib/ad-markers.mjs';
 import { createQuark } from './lib/quark.mjs';
+import { createOnlineSubtitleLookup } from './lib/quark-online-subtitles.mjs';
 import { createQuarkCatalog, validQuarkTitleId } from './lib/quark-catalog.mjs';
 import { createNetflixCatalog, normalizeExpandedTmdbMovie } from './lib/netflix-catalog.mjs';
 import { createQuarkExpandedStore } from './lib/quark-expanded-store.mjs';
@@ -95,7 +96,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const searchPool = quarkSearchPool ?? createQuarkSearchPool({ store, getSearchApi: async () => (await quarkService.settings()).searchApi, telegramSearch: createQuarkTelegramSearch({ resolveChannels: createQuarkChannelCatalog({ store }).resolve }), qasTelegramSearch, ...(process.env.QUARK_BROWSER_URL === 'http://quark-browser:3020' ? { renderSearch: createQuarkBrowserSearch() } : {}) });
   const qasTelegramConfigured = typeof qasTelegramSearch === 'function';
   const quarkStatus = result => ({ ...result, searchPool: searchPool.status(), ...(qasTelegramConfigured ? { qasTelegramConfigured: true } : {}) });
-  const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '' });
+  const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '', onlineSubtitleLookup: createOnlineSubtitleLookup() });
   let expanded;
   if (!quarkCatalog && (tmdbToken || existsSync(resolve(dataDir, 'quark-expanded.sqlite')))) {
     const index = createQuarkExpandedStore(dataDir);
@@ -310,7 +311,8 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           if (path.endsWith('/subtitles')) {
             const subtitles = await quarkService.subtitles(assetId, { valid, visible: ensureVisible });
             valid();
-            return json(res, 200, { subtitles: subtitles.map(({ id, name, type }) => ({ id, name, type,
+            return json(res, 200, { subtitles: subtitles.map(({ id, name, type, language }) => ({ id, name, type,
+              ...(['zh', 'foreign'].includes(language) ? { language } : {}),
               url: '/api/quark/subtitle?' + new URLSearchParams({ assetId, subtitleId: id }) })) });
           }
           const content = await quarkService.subtitle(assetId, text(url.searchParams.get('subtitleId'), '字幕标识', 200), { valid, visible: ensureVisible });
@@ -321,6 +323,28 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           res.setHeader('Cache-Control', 'private, no-store');
           res.setHeader('Content-Length', body.length);
           res.end(body);
+          return;
+        }
+        if (path === '/api/quark/subtitles/auto' && method === 'POST') {
+          const input = await readBody(req);
+          if (url.search || !input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 1 || !Object.hasOwn(input, 'assetId')) throw badRequest('字幕查询参数无效');
+          const assetId = text(input.assetId, '夸克影片标识', 200), owner = hashToken(token);
+          const valid = () => { requireSession(owner); return true; };
+          valid();
+          const controller = new AbortController(), cancel = () => controller.abort();
+          res.once('close', cancel);
+          try {
+            const result = await quarkService.onlineSubtitle(assetId, { valid, visible: ensureVisible, signal: controller.signal });
+            if (res.destroyed) return;
+            valid();
+            if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return json(res, 200, { status: result.status });
+            const { name, type, content } = result?.subtitle || {};
+            if (result?.status !== 'found' || typeof name !== 'string' || !['srt', 'vtt', 'ass'].includes(type) || typeof content !== 'string'
+              || !content.length || Buffer.byteLength(content) > 2 * 1024 * 1024) return json(res, 200, { status: 'unavailable' });
+            return json(res, 200, { status: 'found', subtitle: { name, type, content } });
+          } catch (error) {
+            if (!res.destroyed) throw error;
+          } finally { res.removeListener('close', cancel); }
           return;
         }
         if (path === '/api/quark/progress' && method === 'POST') {

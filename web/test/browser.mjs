@@ -108,6 +108,7 @@ let quarkResourceReply = null;
 let quarkAssetPosition = 0;
 let quarkChoicesFixture = false, quarkFilesFixture = 'matched';
 let quarkSubtitleFixture = false, releaseQuarkSubtitle = null;
+let automaticSubtitleFixture = '', releaseAutomaticSubtitle = null;
 let quarkCleanupReply = null, automaticDanmakuFixture = false;
 let quarkQualityFixture = '', quarkSavedFixture = false;
 const subtitleFixtures = {
@@ -118,7 +119,7 @@ const subtitleFixtures = {
 let holdQuarkPrepare = false, releaseQuarkPrepare, holdQuarkPlayback = false, releaseQuarkPlayback, quarkPendingChecks = 0;
 let quarkFolderRepairFails = false, holdQuarkFolderRepair = false, releaseQuarkFolderRepair;
 const heldQuarkFileReads = new Map();
-const quarkSettings = { configured: false, enabled: false, autoSave: true, cleanupEnabled: true, qasTelegramConfigured: false, retentionDays: 7, maxDailyTransfers: 10, maxDailyBytes: 3_000_000_000_000, searchApi: '', account: { connected: false, label: '' }, managedFiles: 0, lastCleanup: 0, lastError: '', searchPool: { enabled: true, discovering: false, lastDiscovery: 0, lastHealth: 0, healthy: 2, pending: 1, suspended: 1, candidates: [] } };
+const quarkSettings = { configured: false, enabled: false, autoSave: true, cleanupEnabled: true, qasTelegramConfigured: false, subtitleProviderConfigured: false, retentionDays: 7, maxDailyTransfers: 10, maxDailyBytes: 3_000_000_000_000, searchApi: '', account: { connected: false, label: '' }, managedFiles: 0, lastCleanup: 0, lastError: '', searchPool: { enabled: true, discovering: false, lastDiscovery: 0, lastHealth: 0, healthy: 2, pending: 1, suspended: 1, candidates: [] } };
 const episodeKey = (film, episode) => JSON.stringify([film, episode]);
 function fixtureEpisode(value) {
   if (typeof value === 'string' && /^-?\d+(?:\.\d+)?$/.test(value.trim())) value = Number(value.trim());
@@ -301,6 +302,7 @@ try {
             assert.equal(typeof body.autoSave, 'boolean', '影院可保存自动转存开关');
             Object.assign(quarkSettings, { enabled: body.enabled, autoSave: body.autoSave, cleanupEnabled: body.cleanupEnabled, retentionDays: body.retentionDays, maxDailyTransfers: body.maxDailyTransfers, searchApi: body.searchApi });
             if (body.cookie) { quarkCookie = body.cookie; quarkSettings.configured = true; quarkSettings.account = { connected: true, label: '测试账号' }; }
+            if (typeof body.subtitleApiKey === 'string') quarkSettings.subtitleProviderConfigured = Boolean(body.subtitleApiKey);
           }
           return route.fulfill({ json: quarkSettings });
         }
@@ -353,9 +355,23 @@ try {
         }
         if (parsed.pathname === '/api/quark/subtitles') {
           const assetId = parsed.searchParams.get('assetId'); assert.ok(quarkAssets.has(assetId));
-          const subtitles = quarkSubtitleFixture ? ['srt', 'vtt', 'ass', 'bad', 'late'].map(type => ({ id: `sub-${type}`, name: `关联字幕.${type}`, type: ['bad', 'late'].includes(type) ? 'srt' : type, url: `/api/quark/subtitle?${new URLSearchParams({ assetId, subtitleId: `sub-${type}` })}` })) : [];
+          const formats = automaticSubtitleFixture === 'generic' ? ['srt'] : ['srt', 'vtt', 'ass', 'bad', 'late'];
+          const subtitles = quarkSubtitleFixture || automaticSubtitleFixture ? formats.map(type => ({ id: `sub-${type}`, name: `关联字幕.${type}`, type: ['bad', 'late'].includes(type) ? 'srt' : type, url: `/api/quark/subtitle?${new URLSearchParams({ assetId, subtitleId: `sub-${type}` })}` })) : [];
+          if (automaticSubtitleFixture === 'directory') {
+            Object.assign(subtitles[0], { name: '影片.繁体.srt', language: 'zh' });
+            Object.assign(subtitles[1], { name: '影片.简体.vtt', language: 'zh' });
+          }
+          if (automaticSubtitleFixture === 'broken') Object.assign(subtitles[3], { name: '影片.简体.srt', language: 'zh' });
           if (quarkSubtitleFixture) subtitles.push({ id: 'unsafe', name: '外站字幕', type: 'srt', url: 'https://example.invalid/a.srt' }, { id: 'other-asset', name: '别的影片字幕', type: 'srt', url: `/api/quark/subtitle?assetId=${'f'.repeat(32)}&subtitleId=other-asset` });
           return route.fulfill({ json: { subtitles } });
+        }
+        if (parsed.pathname === '/api/quark/subtitles/auto') {
+          assert.equal(method, 'POST'); assert.deepEqual(Object.keys(body), ['assetId']); assert.ok(quarkAssets.has(body.assetId));
+          const mode = automaticSubtitleFixture;
+          if (mode === 'held') await new Promise(ok => { releaseAutomaticSubtitle = ok; });
+          return route.fulfill({ json: ['held', 'broken'].includes(mode)
+            ? { status: 'found', subtitle: { name: '在线简体.srt', type: 'srt', content: subtitleFixtures.srt.replace('开头字幕', '在线简体字幕') } }
+            : { status: 'unconfigured' } });
         }
         if (parsed.pathname === '/api/quark/subtitle') {
           assert.ok(quarkAssets.has(parsed.searchParams.get('assetId'))); const type = parsed.searchParams.get('subtitleId').slice(4);
@@ -703,6 +719,7 @@ try {
       releaseQuarkResources = releaseQuarkPrepare = releaseQuarkPlayback = releaseTranscode = releaseQuarkFolderRepair = null;
       for (const release of heldQuarkFileReads.values()) release(); heldQuarkFileReads.clear();
       releaseQuarkSubtitle?.(); releaseQuarkSubtitle = null; quarkSubtitleFixture = false;
+      releaseAutomaticSubtitle?.(); releaseAutomaticSubtitle = null; automaticSubtitleFixture = '';
       holdPreferences = false; releasePreferences?.(); releasePreferences = null;
       quarkCleanupReply = null; automaticDanmakuFixture = false;
       quarkQualityFixture = ''; quarkSavedFixture = false;
@@ -1220,6 +1237,67 @@ try {
       await p.getByLabel('夸克当前集数', { exact: true }).selectOption('1'); await prepareCloudFile(p, 'file-2');
       assert.equal(await p.getByLabel('播放字幕', { exact: true }).inputValue(), '', '换集的新视频不继承旧字幕');
       console.log('PASS 关联字幕与本机SRT/VTT/ASS实际TextTrack显示、同资产先选后播、兼容offset校准、坏文件/2MiB/502不影响视频、迟到响应和外站/其他资产隔离、关闭停止换集撤销blob');
+    });
+  }
+
+  async function verifyAutomaticQuarkSubtitles() {
+    await withCloudFixture(async open => {
+      const start = async mode => {
+        automaticSubtitleFixture = mode;
+        const { page: p } = await open();
+        const discovery = p.locator('#quark-resources .quark-discovery');
+        if (!await discovery.evaluate(section => section.open)) await discovery.locator('summary').first().click();
+        await prepareCloudFile(p); await playCloudFile(p);
+        const panel = p.locator('.player-subtitles'); await panel.locator('summary').click();
+        return { p, panel, select: p.getByLabel('播放字幕', { exact: true }), track: p.locator('video track') };
+      };
+      const onlineRequests = () => quarkRequests.filter(entry => entry.path === '/api/quark/subtitles/auto').length;
+      const before = onlineRequests();
+      const directory = await start('directory');
+      await until(() => directory.track.evaluate(track => track.track.mode === 'showing' && track.track.cues?.[0]?.text === 'VTT 第一行\n第二行'), '自动加载夸克目录简体字幕');
+      assert.equal(await directory.select.inputValue(), 'sub-vtt');
+      assert.equal(onlineRequests(), before, '目录有可靠简体字幕时无需在线搜索');
+
+      const online = await start('broken');
+      await online.panel.getByText('已自动加载在线字幕。', { exact: true }).waitFor();
+      await until(() => online.track.evaluate(track => track.track.mode === 'showing' && track.track.cues?.[0]?.text === '在线简体字幕'), '目录加载失败后在线字幕显示');
+      assert.equal(await online.select.inputValue(), 'online');
+      assert.equal(await online.select.locator('option:checked').textContent(), '在线简体.srt（在线字幕）');
+      assert.equal(onlineRequests(), before + 1);
+
+      const generic = await start('generic');
+      await generic.panel.getByText('已自动加载夸克目录字幕。', { exact: true }).waitFor();
+      assert.equal(await generic.select.inputValue(), 'sub-srt', '未配置在线匹配时自动加载唯一安全目录字幕');
+
+      const held = await start('held');
+      await until(() => Boolean(releaseAutomaticSubtitle), '在线字幕请求等待中');
+      const originalSource = await held.p.locator('video').evaluate(video => video.currentSrc);
+      await held.select.selectOption('sub-srt');
+      await held.panel.getByText('字幕已加载。', { exact: true }).waitFor();
+      await held.select.selectOption('');
+      releaseAutomaticSubtitle(); releaseAutomaticSubtitle = null;
+      await held.p.waitForTimeout(100);
+      assert.equal(await held.select.inputValue(), '', '迟到的在线结果不覆盖手动关闭');
+      assert.equal(await held.track.count(), 0);
+      assert.equal(await held.p.locator('video').evaluate(video => video.currentSrc), originalSource, '自动匹配不重启当前视频');
+
+      const { page: settings } = await open({ hash: '#settings' });
+      await openSettingsSection(settings, '夸克网盘');
+      const key = settings.getByLabel('SubDL API Key', { exact: true });
+      const clear = settings.getByLabel('清除 SubDL API Key', { exact: true });
+      const save = settings.getByRole('button', { name: '保存夸克设置', exact: true });
+      assert.equal(await key.getAttribute('type'), 'password');
+      assert.equal(await settings.getByRole('link', { name: '申请 SubDL API Key' }).getAttribute('href'), 'https://subdl.com/panel/api');
+      await key.fill('browser-test-subdl-key'); await save.click();
+      await until(() => key.getAttribute('placeholder').then(value => value === '已配置，留空保留'), '保存字幕配置后显示配置状态');
+      assert.equal(await key.inputValue(), '');
+      await save.click();
+      const lastSettingsSave = () => quarkRequests.findLast(entry => entry.path === '/api/quark/settings' && entry.method === 'PUT');
+      await until(() => !Object.hasOwn(lastSettingsSave().body, 'subtitleApiKey'), '留空保存时保留已配置密钥');
+      await clear.check(); await save.click();
+      await until(() => clear.isHidden(), '清除字幕配置后隐藏清除操作');
+      assert.equal(lastSettingsSave().body.subtitleApiKey, '');
+      console.log('PASS 夸克自动字幕优先简体目录、失败时在线补查、唯一无语种目录回退、关闭挡住迟到响应，资源设置可保存并清除 SubDL 密钥');
     });
   }
 
@@ -3328,7 +3406,7 @@ try {
   }
   if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
   else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkCatalogStatus(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
-  else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles]) await verify(); }
+  else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyAutomaticQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
   else if (process.argv.includes('--quark-web-fallback-only')) await verifyQuarkAutomaticWebFallback();
   else if (process.argv.includes('--quark-auto-transfer-only')) await verifyQuarkAutomaticTransfer();
@@ -3350,7 +3428,7 @@ try {
   }
   else if (process.argv.includes('--quark-startup-only')) { await verifyQuarkPlaybackRecovery(); await verifyQuarkPictureReadiness(); await verifyQuarkStartupFailure(); }
   else if (process.argv.includes('--quark-tail-only')) { for (const verify of [verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyNativeFullscreenControls, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
-  else if (process.argv.includes('--quark-subtitles-only')) await verifyQuarkSubtitles();
+  else if (process.argv.includes('--quark-subtitles-only')) { await verifyQuarkSubtitles(); await verifyAutomaticQuarkSubtitles(); }
   else if (process.argv.includes('--playback-fixes-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyQuarkSubtitles, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
   else if (process.argv.includes('--tv-only')) { await verifyTvRemote(); await verifyFullFilmTimeline(); await verifyCompatibilityPauseRelease(); }
   else {
@@ -4368,6 +4446,7 @@ try {
   await verifyQuarkPlaybackRecovery();
   await verifyQuarkStartupFailure();
   await verifyQuarkSubtitles();
+  await verifyAutomaticQuarkSubtitles();
   await verifyFullFilmTimeline();
   await verifyCompatibilityPauseRelease();
   await verifyNativeFullscreenControls();

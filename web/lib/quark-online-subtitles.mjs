@@ -1,0 +1,219 @@
+import { createHash } from 'node:crypto';
+import { request as networkRequest, readBuffer, readText } from './network.mjs';
+
+const SEARCH = 'https://api.subdl.com/api/v2/subtitles/search';
+const DOWNLOAD = 'https://dl.subdl.com';
+const MAX_SUBTITLE = 2 * 1024 * 1024;
+const MAX_SEARCH = 512 * 1024;
+const LANGUAGES = 'zh-hans,zh-hant';
+const TYPES = new Set(['srt', 'vtt', 'ass']);
+const clean = value => typeof value === 'string' && !/[\u0000-\u001f\u007f]/.test(value) ? value.trim().slice(0, 300) : '';
+const titleKey = value => clean(value).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+const imdbId = value => /^tt[0-9]{7,12}$/i.test(String(value ?? '')) ? String(value).toLowerCase() : '';
+const tmdbId = value => /^[1-9][0-9]{0,11}$/.test(String(value ?? '')) ? String(value) : '';
+const coordinate = (value, max) => /^\d{1,3}$/.test(String(value ?? '')) && Number(value) >= 1 && Number(value) <= max ? Number(value) : undefined;
+const languageOf = value => /^(?:zh-hans|zh-cn|chs)$/i.test(String(value ?? '')) ? 'zh-hans'
+  : /^(?:zh-hant|zh-tw|cht)$/i.test(String(value ?? '')) ? 'zh-hant' : '';
+const subtitleType = value => clean(value).replace(/^\./, '').toLowerCase();
+
+function filenameEpisode(value) {
+  const name = clean(value).normalize('NFKC');
+  if (/(?:s\d{1,2}[ ._-]*e\d{1,3}e\d|(?:s\d{1,2}[ ._-]*e\d{1,3}|\d{1,2}x\d{1,3})[ ._]*[-~–—][ ._]*(?:e|s\d{1,2}e)?\d{1,3}(?![a-z0-9]))/i.test(name)) return null;
+  const hits = [...name.matchAll(/(?:^|[^a-z0-9])(?:s(\d{1,2})[ ._-]*e(\d{1,3})|(\d{1,2})x(\d{1,3}))(?![a-z0-9])|第\s*(\d{1,2})\s*季[ ._-]*第?\s*(\d{1,3})\s*[集话]/gi)];
+  const pairs = hits.map(match => ({ season: Number(match[1] || match[3] || match[5]), episode: Number(match[2] || match[4] || match[6]) }));
+  const first = pairs[0];
+  return pairs.some(row => !row.season || !row.episode || row.season !== first.season || row.episode !== first.episode) ? null : first;
+}
+
+function episodeMatches(file, subtitle, expected) {
+  const pack = subtitle.full_season === true || subtitle.full_season === 1 || subtitle.full_season === '1' || Number(subtitle.episode_end) > Number(subtitle.episode_from);
+  const labels = [filenameEpisode(file.name), filenameEpisode(file.release_name), ...(pack ? [] : [filenameEpisode(subtitle.release_name)])];
+  if (labels.includes(null)) return false;
+  const seasons = [coordinate(file.season, 99), coordinate(subtitle.season, 99), ...labels.map(row => row?.season)].filter(value => value !== undefined);
+  const episodes = [coordinate(file.episode, 999), ...(pack ? [] : [coordinate(subtitle.episode, 999)]), ...labels.map(row => row?.episode)].filter(value => value !== undefined);
+  return seasons.length > 0 && episodes.length > 0 && seasons.every(value => value === expected.season) && episodes.every(value => value === expected.episode);
+}
+
+function releaseOf(value) {
+  const stem = clean(value).normalize('NFKC').toLowerCase().replace(/\.(?:mkv|mp4|mov|avi|ts|srt|vtt|ass)$/i, '')
+    .replace(/(?:[ ._\-]+(?:zh[ ._-]?(?:hans|hant|cn|tw)|chs|cht|simplified|traditional|简体|繁体))+$/i, '').replace(/_/g, ' ');
+  const cut = /\bdirector['’]?s?[ ._-]*cut\b|导演剪辑|導演剪輯/i.test(stem) ? 'director'
+    : /\b(?:extended|uncut|unrated)(?:[ ._-]+(?:cut|edition))?\b|加长版|加長版|未删减|未刪減/i.test(stem) ? 'extended'
+      : /\btheatrical(?:[ ._-]+(?:cut|edition))?\b|剧场版|劇場版|院线版|院線版/i.test(stem) ? 'theatrical' : '';
+  const source = /\b(?:blu[ ._-]?ray|bdrip|brrip|bdisc|remux)\b/i.test(stem) ? 'bluray'
+    : /\bweb(?:[ ._-]?(?:dl|rip))?\b/i.test(stem) ? 'web'
+      : /\b(?:hdtv|dvdrip|dvd|cam|telesync)\b/i.exec(stem)?.[0].replace('dvdrip', 'dvd') || '';
+  return { key: titleKey(stem), cut, source };
+}
+
+function releaseRank(selected, labels) {
+  const editions = labels.map(releaseOf);
+  if (editions.some(row => selected.cut && row.cut && row.cut !== selected.cut || selected.source && row.source && row.source !== selected.source)) return -1;
+  if (editions.some(row => row.key && row.key === selected.key)) return 8;
+  return Math.max(0, ...editions.map(row => Number(!!selected.cut && row.cut === selected.cut) * 3 + Number(!!selected.source && row.source === selected.source) * 2));
+}
+
+function downloadUrl(file, subtitle) {
+  try {
+    const target = new URL(file.url, DOWNLOAD);
+    const parts = /^\/subtitle\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{1,128})$/.exec(target.pathname);
+    if (!parts || target.origin !== DOWNLOAD || (file.url !== target.pathname && file.url !== target.href) ||
+        target.username || target.password || target.search || target.hash ||
+        subtitle.n_id && String(subtitle.n_id) !== parts[1] || file.file_n_id && String(file.file_n_id) !== parts[2]) return '';
+    return target.href;
+  } catch { return ''; }
+}
+
+function decode(bytes, type) {
+  const bom = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : '';
+  let content;
+  try { content = new TextDecoder(bom || 'utf-8', { fatal: true }).decode(bytes); }
+  catch (error) {
+    if (bom) throw error;
+    content = new TextDecoder('gb18030', { fatal: true }).decode(bytes);
+  }
+  if (Buffer.byteLength(content) > MAX_SUBTITLE || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]|<(?:!doctype|html|head|body|script)\b/i.test(content)) throw new Error('Invalid subtitle text');
+  const timed = /^\s*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}[ \t]*-->[ \t]*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}/m.test(content);
+  const valid = type === 'ass' ? /^\[Events\][ \t]*\r?$/mi.test(content) && /^Dialogue:[^\r\n]*\d{1,2}:\d{2}:\d{2}\.\d{2}/mi.test(content)
+    : timed && (type === 'srt' || /^WEBVTT(?:[ \t]|\r?\n)/.test(content));
+  if (!valid || !/\p{Script=Han}/u.test(content)) throw new Error('Invalid Chinese subtitle format');
+  return content;
+}
+
+function selectCandidate(data, match, lookup) {
+  if (!Array.isArray(data?.results) || !Array.isArray(data?.subtitles)) throw new Error('Invalid subtitle search response');
+  if (!data.results.length) return { status: 'missing' };
+  // SubDL associates the top-level subtitle rows with the first title in the response.
+  const matches = data.results.filter(match);
+  if (matches.length !== 1 || matches[0] !== data.results[0]) return { status: 'ambiguous', alternate: matches.length === 1 ? matches[0] : undefined };
+  const candidates = new Map();
+  for (const subtitle of data.subtitles) {
+    for (const file of Array.isArray(subtitle?.unpack_files) ? subtitle.unpack_files : []) {
+      if (!file || lookup.series && !episodeMatches(file, subtitle, lookup)) continue;
+      const language = languageOf(file.language ?? subtitle.language);
+      const extension = subtitleType(/\.[a-z0-9]+$/i.exec(clean(file.name))?.[0]);
+      const type = subtitleType(file.format) || extension;
+      if (!language || !TYPES.has(type) || extension && extension !== type ||
+          file.size !== undefined && (!Number.isSafeInteger(Number(file.size)) || Number(file.size) < 1 || Number(file.size) > MAX_SUBTITLE)) continue;
+      const url = downloadUrl(file, subtitle);
+      if (!url) continue;
+      const rank = releaseRank(lookup.release, [file.name, file.release_name, subtitle.release_name]);
+      if (rank >= 0) candidates.set(url, { url, type, language, rank });
+    }
+  }
+  const sorted = [...candidates.values()].sort((a, b) => b.rank - a.rank || a.language.localeCompare(b.language));
+  const [first, second] = sorted;
+  if (!first) return { status: data.subtitles.length ? 'ambiguous' : 'missing', matched: true };
+  if (second && second.rank === first.rank && second.language === first.language) return { status: 'ambiguous', matched: true };
+  return { status: 'candidate', ...first };
+}
+
+export function createOnlineSubtitleLookup({ request = networkRequest, now = Date.now } = {}) {
+  const cache = new Map();
+  let active = 0, blockedUntil = 0, windowAt = 0, requestCount = 0;
+
+  async function get(url, headers, signal, read) {
+    signal.throwIfAborted();
+    const at = now();
+    if (at - windowAt >= 10000 || at < windowAt) { windowAt = at; requestCount = 0; }
+    if (blockedUntil > at || requestCount >= 10) throw new Error('Subtitle request paused');
+    requestCount++;
+    const response = await request(url, { headers, signal, timeout: 5000, followRedirects: false });
+    response.on('error', () => {});
+    const abort = () => response.destroy(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      if (response.finalUrl && response.finalUrl !== url) throw new Error('Unexpected subtitle location');
+      if (response.statusCode === 429) {
+        const raw = String(response.headers?.['retry-after'] ?? '').trim();
+        const wait = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - at;
+        const reset = Number(response.headers?.['x-ratelimit-reset']) * 1000 - at;
+        blockedUntil = at + Math.max(1000, Number.isFinite(wait) ? wait : Number.isFinite(reset) && reset > 0 ? reset : 60000);
+      }
+      if (response.statusCode === 404) return null;
+      if (response.statusCode !== 200) throw new Error('Subtitle request failed');
+      return await read(response);
+    } finally {
+      signal.removeEventListener('abort', abort);
+      response.destroy();
+    }
+  }
+
+  return async function lookup(info = {}, { apiKey, signal } = {}) {
+    const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+    if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
+    if (signal?.aborted) return { status: 'unavailable' };
+    const titles = [...new Map([info.title, ...(Array.isArray(info.aliases) ? info.aliases.slice(0, 6) : [])]
+      .map(clean).filter(value => value.length >= 2 && titleKey(value)).map(value => [titleKey(value), value])).values()];
+    const titleKeys = new Set(titles.map(titleKey));
+    const year = /^\d{4}$/.test(String(info.year ?? '')) ? String(info.year) : '';
+    const tmdb = tmdbId(info.tmdbId), imdb = imdbId(info.imdbId), series = info.series === true, type = series ? 'tv' : 'movie';
+    const episodeLabel = series ? filenameEpisode(info.releaseName) : undefined;
+    const season = coordinate(info.season, 99) ?? episodeLabel?.season;
+    const episode = coordinate(info.episode, 999) ?? episodeLabel?.episode;
+    if (series && (!season || !episode || episodeLabel === null || episodeLabel && (episodeLabel.season !== season || episodeLabel.episode !== episode))) return { status: 'ambiguous' };
+    if (!tmdb && !imdb && (!titles.length || !year)) return { status: 'ambiguous' };
+    const release = releaseOf(info.releaseName);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, year, type, season, episode, release.key]);
+    const stored = cache.get(cacheKey);
+    if (stored && stored.until > now()) return structuredClone(stored.result);
+    if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
+    const calls = [];
+    const consistent = row => row && String(row.type).toLowerCase() === type &&
+      (!tmdb || !tmdbId(row.tmdb_id) || tmdbId(row.tmdb_id) === tmdb) &&
+      (!imdb || !imdbId(row.imdb_id) || imdbId(row.imdb_id) === imdb);
+    if (tmdb) calls.push({ params: { tmdb_id: tmdb }, match: row => consistent(row) && tmdbId(row.tmdb_id) === tmdb });
+    if (imdb) calls.push({ params: { imdb_id: imdb }, match: row => consistent(row) && imdbId(row.imdb_id) === imdb });
+    if (year) {
+      for (const title of titles.slice(0, 2)) calls.push({ params: { film_name: title },
+        match: row => consistent(row) && String(row.year ?? '') === year && [row.name, row.original_name].some(value => titleKeys.has(titleKey(value))) });
+    }
+
+    const timeout = AbortSignal.timeout(10000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const identify = { series, season, episode, release };
+    const search = params => {
+      const url = SEARCH + '?' + new URLSearchParams({ ...params, type, languages: LANGUAGES, ...(series ? { season, episode } : {}) });
+      return get(url, { authorization: 'Bearer ' + key, accept: 'application/json' }, requestSignal,
+        async response => JSON.parse(await readText(response, MAX_SEARCH)));
+    };
+    let result = { status: 'missing' }, rechecked = false;
+    active++;
+    try {
+      for (const { params, match } of calls) {
+        const data = await search(params);
+        if (data === null) continue;
+        let chosen = selectCandidate(data, match, identify);
+        if (params.film_name && chosen.alternate && !rechecked) {
+          const strictTmdb = tmdbId(chosen.alternate.tmdb_id), strictImdb = imdbId(chosen.alternate.imdb_id);
+          if (strictTmdb || strictImdb) {
+            rechecked = true;
+            const exact = await search(strictTmdb ? { tmdb_id: strictTmdb } : { imdb_id: strictImdb });
+            if (exact !== null) chosen = selectCandidate(exact, row => match(row) &&
+              (strictTmdb ? tmdbId(row.tmdb_id) === strictTmdb : imdbId(row.imdb_id) === strictImdb), identify);
+          }
+        }
+        if (chosen.status === 'ambiguous') result = { status: 'ambiguous' };
+        if (chosen.status !== 'candidate') {
+          if (chosen.matched) break;
+          continue;
+        }
+        const content = await get(chosen.url, { accept: 'text/plain, text/vtt, application/octet-stream' }, requestSignal, async response => {
+          if (/(?:text\/html|application\/(?:json|zip))/i.test(response.headers?.['content-type'] || '')) throw new Error('Unexpected subtitle content type');
+          return decode(await readBuffer(response, MAX_SUBTITLE), chosen.type);
+        });
+        if (content === null) break;
+        const label = chosen.language === 'zh-hans' ? '简体中文' : '繁體中文';
+        result = { status: 'found', subtitle: { name: 'SubDL ' + label + '.' + chosen.type, type: chosen.type, content } };
+        break;
+      }
+      requestSignal.throwIfAborted();
+      cache.delete(cacheKey);
+      cache.set(cacheKey, { result, until: now() + (result.status === 'found' ? 600000 : 120000) });
+      while (cache.size > 8) cache.delete(cache.keys().next().value);
+      return structuredClone(result);
+    } catch { return { status: 'unavailable' }; }
+    finally { active--; }
+  };
+}

@@ -141,7 +141,7 @@ test('cloud routes protect account data, resolve trusted selections and proxy on
 test('cloud subtitles expose only registered same-origin files after login', async t => {
   const content = '1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n', calls = [];
   const quark = {
-    subtitles: async (id, options) => { options.valid(); options.visible('movie'); calls.push(['list', id]); return [{ id: 'sub-1', name: '影片.zh.srt', type: 'srt', fid: 'private-fid', url: 'https://drive.quark.cn/private?token=secret' }]; },
+    subtitles: async (id, options) => { options.valid(); options.visible('movie'); calls.push(['list', id]); return [{ id: 'sub-1', name: '影片.zh.srt', type: 'srt', language: 'zh', fid: 'private-fid', url: 'https://drive.quark.cn/private?token=secret' }]; },
     subtitle: async (id, subtitleId, options) => { options.valid(); options.visible('movie'); calls.push(['read', id, subtitleId]); return content; },
   };
   const { call, login } = await running(t, { quark }), path = '/api/quark/subtitles?assetId=asset';
@@ -149,7 +149,7 @@ test('cloud subtitles expose only registered same-origin files after login', asy
   assert.equal((await call('/api/quark/subtitle?assetId=asset&subtitleId=sub-1')).status, 401);
   assert.equal(calls.length, 0);
   const cookie = await login(), list = await (await call(path, undefined, cookie)).json();
-  assert.deepEqual(list, { subtitles: [{ id: 'sub-1', name: '影片.zh.srt', type: 'srt', url: '/api/quark/subtitle?assetId=asset&subtitleId=sub-1' }] });
+  assert.deepEqual(list, { subtitles: [{ id: 'sub-1', name: '影片.zh.srt', type: 'srt', language: 'zh', url: '/api/quark/subtitle?assetId=asset&subtitleId=sub-1' }] });
   const subtitle = await call(list.subtitles[0].url, undefined, cookie);
   assert.equal(subtitle.status, 200); assert.equal(await subtitle.text(), content);
   assert.equal(subtitle.headers.get('content-type'), 'text/plain; charset=utf-8');
@@ -171,6 +171,45 @@ test('cloud subtitles obey hidden categories and bounded text responses', async 
   assert.equal((await call('/api/quark/subtitles?assetId=hidden', undefined, cookie)).status, 403);
   const oversized = await call('/api/quark/subtitle?assetId=asset&subtitleId=large', undefined, cookie);
   assert.equal(oversized.status, 400); assert.match((await oversized.json()).error, /2 MiB/);
+});
+
+test('online subtitles accept only a registered asset request and return bounded same-origin text', async t => {
+  const path = '/api/quark/subtitles/auto', content = '1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n', calls = [];
+  const quark = { onlineSubtitle: async (id, { valid, visible, signal }) => {
+    valid(); visible(id === 'hidden' ? 'adult' : 'movie');
+    assert.equal(signal.aborted, false); calls.push(id);
+    if (id === 'missing') return { status: 'missing', message: 'private upstream detail' };
+    return { status: 'found', url: 'https://subtitles.example/private', subtitle: { name: '在线字幕.srt', type: 'srt',
+      content: id === 'big' ? '字'.repeat(2 * 1024 * 1024) : content, token: 'private' } };
+  } };
+  const { call, login } = await running(t, { quark });
+  assert.equal((await call(path, { assetId: 'asset' })).status, 401);
+  const cookie = await login();
+  assert.equal((await call(path, { assetId: 'asset' }, cookie, 'POST', { Origin: 'https://unrelated.example' })).status, 403);
+  assert.equal((await call(path, { assetId: 'asset', title: 'injected' }, cookie)).status, 400);
+  assert.equal((await call(path + '?url=https://example.test', { assetId: 'asset' }, cookie)).status, 400);
+  assert.equal((await call(path, { assetId: 'hidden' }, cookie)).status, 403);
+  const found = await call(path, { assetId: 'asset' }, cookie);
+  assert.equal(found.status, 200);
+  assert.equal(found.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await found.json(), { status: 'found', subtitle: { name: '在线字幕.srt', type: 'srt', content } });
+  assert.deepEqual(await (await call(path, { assetId: 'missing' }, cookie)).json(), { status: 'missing' });
+  assert.deepEqual(await (await call(path, { assetId: 'big' }, cookie)).json(), { status: 'unavailable' });
+  assert.deepEqual(calls, ['asset', 'missing', 'big']);
+});
+
+test('online subtitles cannot finish after the household session is revoked', async t => {
+  const entered = Promise.withResolvers(), held = Promise.withResolvers();
+  const quark = { onlineSubtitle: async () => {
+    entered.resolve(); await held.promise;
+    return { status: 'found', subtitle: { name: '字幕.srt', type: 'srt', content: '字幕内容' } };
+  } };
+  const { call, login } = await running(t, { quark }), cookie = await login();
+  t.after(held.resolve);
+  const response = call('/api/quark/subtitles/auto', { assetId: 'asset' }, cookie);
+  await entered.promise;
+  try { assert.equal((await call('/api/auth/logout', {}, cookie)).status, 200); } finally { held.resolve(); }
+  assert.equal((await response).status, 401);
 });
 
 test('cloud subtitle reads cannot finish after the household session is revoked', async t => {
