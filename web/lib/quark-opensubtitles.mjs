@@ -51,19 +51,23 @@ function selectSubtitle(data, info, field) {
     const rank = releaseRank(info.release, releaseLabels);
     if (rank < 0) continue;
     const prior = candidates.get(id);
-    if (!prior || prior.rank < rank) candidates.set(id, { id, rank, language });
+    if (!prior || prior.rank < rank) candidates.set(id, { id, rank, language, label: releaseLabels.find(Boolean) || labels.get(language) });
   }
   const priority = [...labels.keys()];
-  const [first, second] = [...candidates.values()].sort((a, b) => b.rank - a.rank || priority.indexOf(a.language) - priority.indexOf(b.language));
+  const sorted = [...candidates.values()].sort((a, b) => b.rank - a.rank || priority.indexOf(a.language) - priority.indexOf(b.language));
+  const [first, second] = sorted;
   if (!first) return { status: data.data.length ? 'ambiguous' : 'missing' };
-  if (second?.rank === first.rank && second.language === first.language) return { status: 'ambiguous' };
-  if (Number(data.total_pages) > 1 && first.rank < 8) return { status: 'ambiguous' };
+  if (second?.rank === first.rank && second.language === first.language || Number(data.total_pages) > 1 && first.rank < 8) {
+    return { status: 'ambiguous', choices: sorted.slice(0, 4) };
+  }
   return { status: 'candidate', ...first };
 }
 
 export function createOpenSubtitlesLookup({ request = networkRequest, now = Date.now } = {}) {
   const cache = new Map();
   let active = false, blockedUntil = 0, quotaUntil = 0;
+  const authHeaders = key => ({ 'api-key': key, 'user-agent': USER_AGENT, accept: 'application/json' });
+  const json = response => readText(response, MAX_REPLY).then(JSON.parse);
 
   async function get(url, options, signal, read) {
     signal.throwIfAborted();
@@ -88,7 +92,35 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     }
   }
 
-  return async function lookup(info = {}, { apiKey, signal } = {}) {
+  async function download(file, headers, signal) {
+    const ticket = await get(`${API}/download`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ file_id: file.id, sub_format: 'srt' }) }, signal, json);
+    if (ticket?.remaining === 0) {
+      const reset = Date.parse(ticket.reset_time_utc);
+      quotaUntil = Number.isFinite(reset) && reset > now() ? reset : now() + 60 * 60 * 1000;
+    }
+    const link = subtitleLink(ticket?.link);
+    if (!link) return { status: 'unavailable' };
+    const content = await get(link, { headers: { 'user-agent': USER_AGENT, accept: 'text/plain, application/octet-stream' } }, signal, async response => {
+      if (/(?:text\/html|application\/(?:json|zip|gzip))/i.test(response.headers?.['content-type'] || '')) throw new Error('Unexpected OpenSubtitles content type');
+      return decodeSubtitle(await readBuffer(response, MAX_SUBTITLE), 'srt');
+    });
+    return content ? { status: 'found', subtitle: { name: `OpenSubtitles ${labels.get(file.language)}.srt`, type: 'srt', content } } : { status: 'unavailable' };
+  }
+
+  function candidate(file) {
+    const language = file.language === 'zh-cn' ? 'zh-Hans' : file.language === 'zh-tw' ? 'zh-Hant' : 'zh';
+    return { label: file.label, language, async load({ apiKey, signal } = {}) {
+      if (typeof apiKey !== 'string' || !/^[A-Za-z0-9._~-]{1,256}$/.test(apiKey) || signal?.aborted || active || blockedUntil > now() || quotaUntil > now()) return { status: 'unavailable' };
+      const timeout = AbortSignal.timeout(9000);
+      active = true;
+      try { return await download(file, authHeaders(apiKey), signal ? AbortSignal.any([signal, timeout]) : timeout); }
+      catch { return { status: 'unavailable' }; }
+      finally { active = false; }
+    } };
+  }
+
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -104,7 +136,7 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     // The subtitle API reports the episode's year rather than the parent series premiere year.
     if (!imdb && !tmdb && (series || !titles.length || !years.length)) return { status: 'ambiguous' };
     const release = releaseOf(releaseName);
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), ids, titles, years, type, season, episode, release.key]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), ids, titles, years, type, season, episode, release.key, includeCandidates]);
     const cached = cache.get(cacheKey);
     if (cached?.until > now()) return structuredClone(cached.result);
     if (active || blockedUntil > now() || quotaUntil > now()) return { status: 'unavailable' };
@@ -114,15 +146,14 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     const timeout = AbortSignal.timeout(9000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const action = { ids, years, titleKeys: new Set(titles.map(subtitleTitleKey)), series, season, episode, release };
-    const headers = { 'api-key': key, 'user-agent': USER_AGENT, accept: 'application/json' };
-    const json = response => readText(response, MAX_REPLY).then(JSON.parse);
+    const headers = authHeaders(key);
     const search = (params, page) => {
       const query = new URLSearchParams({ ...params, foreign_parts_only: 'exclude', languages, type,
         ...(series ? { season_number: season, episode_number: episode } : {}), ...(page ? { page } : {}) });
       query.sort();
       return get(`${API}/subtitles?${query}`, { headers }, requestSignal, json);
     };
-    let result = { status: 'missing' };
+    let result = { status: 'missing' }, choices;
     let followedPage = false;
     active = true;
     try {
@@ -135,25 +166,16 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
           const next = await search(params, 2);
           if (Array.isArray(next?.data)) choice = selectSubtitle({ total_pages: Number(data.total_pages) - 1, data: [...data.data, ...next.data] }, action, field);
         }
-        if (choice.status === 'ambiguous') result = { status: 'ambiguous' };
-        if (choice.status !== 'candidate') continue;
-        const ticket = await get(`${API}/download`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
-          body: JSON.stringify({ file_id: choice.id, sub_format: 'srt' }) }, requestSignal, json);
-        if (ticket?.remaining === 0) {
-          const reset = Date.parse(ticket.reset_time_utc);
-          quotaUntil = Number.isFinite(reset) && reset > now() ? reset : now() + 60 * 60 * 1000;
+        if (choice.status === 'ambiguous') {
+          result = { status: 'ambiguous' };
+          if (choice.choices?.length) choices ??= choice.choices;
         }
-        const link = subtitleLink(ticket?.link);
-        if (!link) return { status: 'unavailable' };
-        const content = await get(link, { headers: { 'user-agent': USER_AGENT, accept: 'text/plain, application/octet-stream' } }, requestSignal, async response => {
-          if (/(?:text\/html|application\/(?:json|zip|gzip))/i.test(response.headers?.['content-type'] || '')) throw new Error('Unexpected OpenSubtitles content type');
-          return decodeSubtitle(await readBuffer(response, MAX_SUBTITLE), 'srt');
-        });
-        if (!content) return { status: 'unavailable' };
-        result = { status: 'found', subtitle: { name: `OpenSubtitles ${labels.get(choice.language)}.srt`, type: 'srt', content } };
+        if (choice.status !== 'candidate') continue;
+        result = await download(choice, headers, requestSignal);
         break;
       }
       requestSignal.throwIfAborted();
+      if (result.status === 'ambiguous' && choices && includeCandidates) return { ...result, candidates: choices.map(candidate) };
       cache.delete(cacheKey);
       cache.set(cacheKey, { result, until: now() + (result.status === 'found' ? 600000 : 120000) });
       while (cache.size > 8) cache.delete(cache.keys().next().value);

@@ -383,6 +383,46 @@ test('legacy movie metadata and encrypted credentials allow online subtitle sour
   assert.equal(cleared.subtitleProviderConfigured, true);
 });
 
+test('verified subtitle choices are bound to the current session, registered asset and expiry', async t => {
+  const owner = '1'.repeat(64), anotherOwner = '2'.repeat(64), key = 'a'.repeat(32);
+  const { service, state, connect, save, metadata } = await fixture(t, {
+    assrtSubtitleLookup: async (_info, { includeCandidates }) => {
+      assert.equal(includeCandidates, true);
+      return { status: 'ambiguous', candidates: [
+        { label: '影片.2026.WEB-DL.简体', language: 'zh-Hans', async load({ apiKey }) {
+          assert.equal(apiKey, key);
+          return { status: 'found', subtitle: { name: 'ASSRT 简体字幕.srt', type: 'srt', content: SRT, url: 'https://private.example/' } };
+        } },
+        { label: 'https://private.example/subtitle?secret=1', language: 'zh-Hant', load: async () => ({ status: 'missing' }) },
+      ] };
+    },
+  });
+  await connect({ assrtApiKey: key });
+  const { assetId } = await save(detail);
+  const result = await service.onlineSubtitle(assetId, { owner });
+  assert.equal(result.status, 'ambiguous');
+  assert.equal(result.candidates.length, 2);
+  const [first, second] = result.candidates;
+  assert.match(first.id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(first, { id: first.id, label: '影片.2026.WEB-DL.简体', language: 'zh-Hans', provider: 'assrt' });
+  assert.equal(second.label, '字幕版本 2');
+  assert.doesNotMatch(JSON.stringify(result), /https:|secret|load/);
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner: anotherOwner }), { status: 'missing' });
+  assert.deepEqual(await service.chooseOnlineSubtitle('0'.repeat(32), first.id, { owner }), { status: 'missing' });
+  const file = state.files.find(row => row.fid === JSON.parse(metadata.get('quark-registry-v1')).assets[0].fid);
+  file.size++;
+  await assert.rejects(service.chooseOnlineSubtitle(assetId, first.id, { owner }), { status: 409 });
+  file.size--;
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner }), {
+    status: 'found', subtitle: { name: 'ASSRT 简体字幕.srt', type: 'srt', content: SRT },
+  });
+  state.clock += 300001;
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner }), { status: 'missing' });
+  const next = await service.onlineSubtitle(assetId, { owner });
+  await service.configure({ assrtApiKey: '' });
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, next.candidates[0].id, { owner }), { status: 'missing' });
+});
+
 test('a standard selected-directory share reaches the tenth nested title and saves only the chosen video with its ASS sidecar', async t => {
   const { service, state, connect } = await fixture(t); await connect(); state.sourceTree = true;
   const wrapper = 'c'.repeat(32), target = 'e20b58b5eb2149adb4628ef1d33f195a', base = 'https://pan.quark.cn/s/10109ef3e449';

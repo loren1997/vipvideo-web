@@ -212,6 +212,29 @@ test('online subtitles cannot finish after the household session is revoked', as
   assert.equal((await response).status, 401);
 });
 
+test('ambiguous online subtitles expose only selectable labels and accept only a same-session candidate ID', async t => {
+  const auto = '/api/quark/subtitles/auto', choose = '/api/quark/subtitles/choose', candidateId = 'c'.repeat(32);
+  const label = { id: candidateId, label: 'WEB-DL 中文字幕', provider: 'assrt', language: 'zh-Hans' };
+  let owner;
+  const quark = {
+    onlineSubtitle: async (_id, options) => {
+      owner = options.owner;
+      return { status: 'ambiguous', candidates: [{ ...label, url: 'https://secret.example/' }, { ...label, id: 'invalid' }] };
+    },
+    chooseOnlineSubtitle: async (id, selected, options) => {
+      options.valid(); assert.equal(id, 'asset'); assert.equal(selected, candidateId);
+      return options.owner === owner ? { status: 'found', subtitle: { name: 'ASSRT.srt', type: 'srt', content: '中文字幕' } } : { status: 'missing' };
+    },
+  };
+  const { call, login } = await running(t, { quark }), cookie = await login(), other = await login();
+  assert.deepEqual(await (await call(auto, { assetId: 'asset' }, cookie)).json(), { status: 'ambiguous', candidates: [label] });
+  assert.equal((await call(choose, { assetId: 'asset', candidateId })).status, 401);
+  assert.equal((await call(choose, { assetId: 'asset', candidateId: 'https://evil.example/' }, cookie)).status, 400);
+  assert.equal((await call(choose, { assetId: 'asset', candidateId, url: 'https://evil.example/' }, cookie)).status, 400);
+  assert.deepEqual(await (await call(choose, { assetId: 'asset', candidateId }, other)).json(), { status: 'missing' });
+  assert.deepEqual(await (await call(choose, { assetId: 'asset', candidateId }, cookie)).json(), { status: 'found', subtitle: { name: 'ASSRT.srt', type: 'srt', content: '中文字幕' } });
+});
+
 test('cloud subtitle reads cannot finish after the household session is revoked', async t => {
   let entered, release;
   const started = new Promise(resolve => { entered = resolve; }), paused = new Promise(resolve => { release = resolve; });

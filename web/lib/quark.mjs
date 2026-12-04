@@ -11,10 +11,12 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const PLAYBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 const DAY = 86400000, GIB = 1024 ** 3, DAILY_BYTES = 3_000_000_000_000, SIDECAR = 'http://pansou:8888/api/search';
 const ACCOUNT_AAD = 'vipvideo/quark-account/v1';
+const SUBTITLE_CHOICE_TTL = 5 * 60 * 1000;
+const SUBTITLE_CHOICE_LIMIT = 8;
 const subtitleProviders = [
-  { field: 'assrtSubtitleProvider', input: 'assrtApiKey', aad: 'vipvideo/assrt-api-key/v1', key: /^[A-Za-z0-9]{32}$/ },
-  { field: 'subtitleProvider', input: 'subtitleApiKey', aad: 'vipvideo/subdl-api-key/v1', key: /^[A-Za-z0-9._~-]{1,256}$/ },
-  { field: 'openSubtitlesProvider', input: 'openSubtitlesApiKey', aad: 'vipvideo/opensubtitles-api-key/v1', key: /^[A-Za-z0-9._~-]{1,256}$/ },
+  { field: 'assrtSubtitleProvider', input: 'assrtApiKey', id: 'assrt', aad: 'vipvideo/assrt-api-key/v1', key: /^[A-Za-z0-9]{32}$/ },
+  { field: 'subtitleProvider', input: 'subtitleApiKey', id: 'subdl', aad: 'vipvideo/subdl-api-key/v1', key: /^[A-Za-z0-9._~-]{1,256}$/ },
+  { field: 'openSubtitlesProvider', input: 'openSubtitlesApiKey', id: 'opensubtitles', aad: 'vipvideo/opensubtitles-api-key/v1', key: /^[A-Za-z0-9._~-]{1,256}$/ },
 ];
 const defaults = { enabled: false, autoSave: true, cleanupEnabled: false, retentionDays: 7, maxDailyTransfers: 100, maxDailyBytes: DAILY_BYTES, searchApi: '' };
 const id = () => randomBytes(16).toString('hex');
@@ -305,6 +307,7 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
     }
   }
   const shares = new Map(), candidates = new Map(), searches = new Map(), searchFlights = new Map(), prepareFlights = new Map();
+  const subtitleChoices = new Map();
   let cookie = '', loaded = false, unlocking, key, epoch = 0, active = 0, tail = Promise.resolve(), timer, started = false, stopped = false, stopPromise, lastError = '';
   const waiters = [], jobs = new Set();
   const persist = () => { store.setMeta('quark-settings-v1', JSON.stringify(config)); store.setMeta('quark-registry-v1', JSON.stringify(registry)); };
@@ -479,11 +482,12 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       else delete config[field];
     }
     if (nextCookie !== undefined) { cookie = nextCookie; loaded = true; }
+    if (nextCookie !== undefined || providerUpdates.length || next.enabled !== config.enabled) subtitleChoices.clear();
     Object.assign(config, next); searches.clear(); shareValidator.clear(); lastError = ''; persist(); schedule(); return settings();
   }
   async function clearAccount() {
     epoch++; cookie = ''; loaded = true; delete config.account; config.enabled = false; config.autoSave = false; config.cleanupEnabled = false;
-    candidates.clear(); searches.clear(); shareValidator.clear();
+    candidates.clear(); searches.clear(); subtitleChoices.clear(); shareValidator.clear();
     persist(); schedule(); return settings();
   }
   function addShare(info, link, label) {
@@ -942,6 +946,24 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       return { id, name, type, ...(language ? { language } : {}) };
     });
   }
+  function foundOnlineSubtitle(result) {
+    const subtitle = result?.subtitle;
+    if (result?.status !== 'found' || typeof subtitle?.name !== 'string' || !['srt', 'vtt', 'ass'].includes(subtitle.type)
+      || typeof subtitle.content !== 'string' || !subtitle.content.length || Buffer.byteLength(subtitle.content) > SUBTITLE_BYTES) return;
+    return { status: 'found', subtitle: { name: name(subtitle.name), type: subtitle.type, content: subtitle.content } };
+  }
+  function publishSubtitleChoices(owner, asset, rows) {
+    const at = now();
+    for (const [key, choice] of subtitleChoices) {
+      if (choice.expires <= at || choice.owner === owner && choice.asset === asset) subtitleChoices.delete(key);
+    }
+    return rows.slice(0, SUBTITLE_CHOICE_LIMIT).map(({ label, load, language, provider }, index) => {
+      const candidateId = id();
+      subtitleChoices.set(candidateId, { owner, asset, stored: asset.subtitleContext, provider, load, expires: at + SUBTITLE_CHOICE_TTL });
+      while (subtitleChoices.size > 128) subtitleChoices.delete(subtitleChoices.keys().next().value);
+      return { id: candidateId, label: label || '字幕版本 ' + (index + 1), language, provider: provider.id };
+    });
+  }
   async function onlineSubtitle(assetId, options = {}) {
     options.signal?.throwIfAborted();
     const { context, asset } = await subtitleAsset(assetId, options);
@@ -984,21 +1006,51 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       }
     }
     if (Number.isFinite(asset.duration) && asset.duration >= 60 && asset.duration <= 86400) info.duration = asset.duration;
-    const statuses = new Set();
-    for (const { field, key, record, aad } of providers) {
+    const statuses = new Set(), choices = [];
+    const includeCandidates = typeof options.owner === 'string' && /^[a-f0-9]{64}$/.test(options.owner);
+    for (const provider of providers) {
+      const { field, key, record, aad } = provider;
       try {
         const apiKey = await decrypt(record, aad); check();
         if (!key.test(apiKey)) { statuses.add('unavailable'); continue; }
-        const result = await subtitleLookups[field](info, { apiKey, signal: options.signal }); check();
-        const subtitle = result?.subtitle;
-        if (result?.status === 'found' && typeof subtitle?.name === 'string' && ['srt', 'vtt', 'ass'].includes(subtitle.type)
-          && typeof subtitle.content === 'string' && subtitle.content.length && Buffer.byteLength(subtitle.content) <= SUBTITLE_BYTES) {
-          return { status: 'found', subtitle: { name: name(subtitle.name), type: subtitle.type, content: subtitle.content } };
+        const result = await subtitleLookups[field](info, { apiKey, signal: options.signal, ...(includeCandidates ? { includeCandidates: true } : {}) }); check();
+        const found = foundOnlineSubtitle(result); if (found) return found;
+        if (includeCandidates && result?.status === 'ambiguous' && Array.isArray(result.candidates)) {
+          for (const candidate of result.candidates.slice(0, 4)) {
+            if (typeof candidate?.load !== 'function' || !['zh-Hans', 'zh-Hant', 'zh'].includes(candidate.language)) continue;
+            const value = name(candidate.label).normalize('NFKC').slice(0, 180);
+            const label = /[\/\\?&=<>]|(?:https?|file):|%[0-9a-f]{2}/iu.test(value) || value.includes(apiKey) ? '' : value;
+            choices.push({ label, load: candidate.load, language: candidate.language, provider });
+          }
         }
         statuses.add(result?.status === 'missing' || result?.status === 'ambiguous' ? result.status : 'unavailable');
       } catch { check(); statuses.add('unavailable'); }
     }
-    return { status: ['ambiguous', 'unavailable', 'missing'].find(status => statuses.has(status)) };
+    const status = ['ambiguous', 'unavailable', 'missing'].find(value => statuses.has(value));
+    return { status, ...(choices.length ? { candidates: publishSubtitleChoices(options.owner, asset, choices) } : {}) };
+  }
+  async function chooseOnlineSubtitle(assetId, candidateId, options = {}) {
+    options.signal?.throwIfAborted();
+    const choice = subtitleChoices.get(candidateId);
+    if (!choice || choice.expires <= now() || choice.asset.id !== assetId || choice.owner !== options.owner) return { status: 'missing' };
+    const { field, record, key, aad } = choice.provider;
+    if (config[field] !== record || choice.active) return { status: 'unavailable' };
+    choice.active = true;
+    try {
+      const { context, asset } = await subtitleAsset(assetId, options);
+      const check = () => {
+        current(context); options.signal?.throwIfAborted();
+        if (subtitleChoices.get(candidateId) !== choice || choice.expires <= now() || config[field] !== record || asset !== choice.asset
+          || findAsset(assetId, context) !== asset || asset.status !== 'ready' || asset.subtitleContext !== choice.stored) {
+          throw failure('字幕选项已失效，请重新匹配', 409);
+        }
+      };
+      check(); await ownedFile(context, asset); check();
+      const apiKey = await decrypt(record, aad); check();
+      if (!key.test(apiKey)) return { status: 'unavailable' };
+      const result = await choice.load({ apiKey, signal: options.signal }); check();
+      return foundOnlineSubtitle(result) || { status: result?.status === 'missing' ? 'missing' : 'unavailable' };
+    } finally { choice.active = false; }
   }
   async function subtitle(assetId, subtitleId, options = {}) {
     const { context, asset } = await subtitleAsset(assetId, options);
@@ -1308,5 +1360,5 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
     stopPromise = (async () => { await shareValidator.stop(); await Promise.allSettled([...jobs]); await tail; })();
     return stopPromise;
   };
-  return { settings: track(settings), configure: track(configure), clearAccount: track(clearAccount), resources: track(resources), files: track(files), savedFiles: track(savedFiles), prepare: track(prepare), playback: track(playback), subtitles: track(subtitles), subtitle: track(subtitle), onlineSubtitle: track(onlineSubtitle), subtitleCoverage, progress: track(progress), repairFolder: track(repairFolder), cleanup: track(cleanup), start, stop };
+  return { settings: track(settings), configure: track(configure), clearAccount: track(clearAccount), resources: track(resources), files: track(files), savedFiles: track(savedFiles), prepare: track(prepare), playback: track(playback), subtitles: track(subtitles), subtitle: track(subtitle), onlineSubtitle: track(onlineSubtitle), chooseOnlineSubtitle: track(chooseOnlineSubtitle), subtitleCoverage, progress: track(progress), repairFolder: track(repairFolder), cleanup: track(cleanup), start, stop };
 }

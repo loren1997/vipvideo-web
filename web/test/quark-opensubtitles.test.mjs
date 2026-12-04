@@ -78,6 +78,22 @@ test('OpenSubtitles also supports strict alias and supplied release-year matches
   assert.equal(calls.length, 4);
 });
 
+test('OpenSubtitles returns verified tied releases and spends one download on the manual choice', async t => {
+  const { calls, lookup } = fixture(t, () => response({ data: [
+    row(33, { release: `${STRIP}-A` }), row(34, { release: `${STRIP}-B` }),
+    row(35, { release: 'The.Furious.2026.2160p.BluRay' }),
+  ] }), { download: (_url, options) => {
+    assert.deepEqual(JSON.parse(options.body), { file_id: 34, sub_format: 'srt' });
+    return response({ link: LINK });
+  } });
+  const result = await lookup(MOVIE, { includeCandidates: true });
+  assert.equal(result.status, 'ambiguous');
+  assert.deepEqual(result.candidates.map(choice => choice.label), [`${STRIP}-A`, `${STRIP}-B`]);
+  assert.ok(calls.every(({ url }) => url.pathname.endsWith('/subtitles')));
+  assert.equal((await result.candidates[1].load({ apiKey: KEY })).subtitle.content, SUBTITLE);
+  assert.equal(calls.at(-1).options.headers['api-key'], undefined);
+});
+
 test('OpenSubtitles verifies parent identity, both episode coordinates and conflicting release names before download', async t => {
   const show = { series: true, title: '剧集', season: 1, episode: 5, tmdbId: 693, releaseName: 'Show.S01E05.WEB-DL.mkv' };
   const details = { feature_type: 'Episode', tmdb_id: 38366, parent_tmdb_id: 693, season_number: 1, episode_number: 5 };

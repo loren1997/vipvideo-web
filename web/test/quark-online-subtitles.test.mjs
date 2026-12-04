@@ -113,6 +113,20 @@ test('equally plausible subtitles and conflicting source or cuts are not downloa
   assert.equal(f.requests.length, 1);
 });
 
+test('SubDL exposes approved tied releases and downloads only the choice on request', async () => {
+  const f = fixture(url => url.hostname === 'api.subdl.com' ? response(url, { results: [TITLE], subtitles: [pack([
+    file('Dune.WEB-DL.GroupA.srt'), file('Dune.WEB-DL.GroupB.srt', { file_n_id: 'file2', url: '/subtitle/upload1/file2' }),
+    file('Dune.BluRay.srt', { file_n_id: 'file3', url: '/subtitle/upload1/file3' }),
+  ])] }) : response(url, SRT));
+  const result = await f.lookup({ title: 'Dune', tmdbId: 438631, releaseName: 'Dune.WEB-DL.mkv' }, { apiKey: KEY, includeCandidates: true });
+  assert.equal(result.status, 'ambiguous');
+  assert.deepEqual(result.candidates.map(choice => choice.label), ['Dune.WEB-DL.GroupA.srt', 'Dune.WEB-DL.GroupB.srt']);
+  assert.equal(f.requests.length, 1);
+  assert.equal((await result.candidates[1].load()).subtitle.content, SRT);
+  assert.equal(f.requests.at(-1).url.pathname, '/subtitle/upload1/file2');
+  assert.equal(f.requests.at(-1).options.headers.authorization, undefined);
+});
+
 test('unknown and manipulated raw download targets cannot leave the provider search origin', async () => {
   const f = fixture(url => response(url, { results: [TITLE], subtitles: [pack([
     file('Dune.srt', { url: 'https://dl.subdl.com.evil.invalid/subtitle/upload1/file1' }),

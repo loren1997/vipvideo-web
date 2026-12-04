@@ -78,6 +78,20 @@ function directUrl(value, id, name) {
   } catch { return undefined; }
 }
 
+function availableFiles(row, id, lookup, score) {
+  const files = Array.isArray(row.filelist) ? row.filelist.slice(0, 30) : [];
+  return [...files, { f: row.filename, url: row.url, size: row.size }].flatMap(file => {
+    const name = text(file?.f), type = fileType(name), language = languageOf(row, name);
+    if (!type || !language || Number(file.size) > MAX_FILE) return [];
+    const fileRank = releaseRank(lookup.release, [name]), year = yearToken.exec(name)?.[1];
+    if (fileRank < 0 || year && lookup.years.size && !lookup.years.has(year)) return [];
+    const coordinates = filenameEpisode(name);
+    if (coordinates === null || coordinates && (!lookup.series || coordinates.season !== lookup.season || coordinates.episode !== lookup.episode)) return [];
+    const url = directUrl(file.url, id, name);
+    return url ? [{ id, name, url: url.href, path: url.pathname, type, language, score: score + fileRank }] : [];
+  });
+}
+
 export function createAssrtSubtitleLookup({ request = networkRequest, now = Date.now } = {}) {
   const cache = new Map(), apiRequests = [];
   let active = 0, blockedUntil = 0;
@@ -118,7 +132,34 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     return response.sub.subs;
   }
 
-  return async function lookup(info = {}, { apiKey, signal } = {}) {
+  async function download(file, signal) {
+    const content = await get(file.url, { accept: 'text/plain, text/vtt, application/octet-stream' }, signal, async response => {
+      if (/text\/html|application\/(?:json|zip|x-rar)/i.test(response.headers?.['content-type'] || '')) throw new Error('Invalid ASSRT file');
+      return decodeSubtitle(await readBuffer(response, MAX_FILE), file.type);
+    });
+    if (content === null) return { status: 'missing' };
+    const label = file.language === 3 ? '简体中文' : file.language === 1 ? '繁體中文' : '中文字幕';
+    return { status: 'found', subtitle: { name: 'ASSRT ' + label + '.' + file.type, type: file.type, content } };
+  }
+
+  function choice({ id, name, type, path, language, evidence }, lookup) {
+    return { label: name, language: language === 3 ? 'zh-Hans' : language === 1 ? 'zh-Hant' : 'zh', async load({ apiKey, signal } = {}) {
+      if (!/^[A-Za-z0-9]{32}$/.test(apiKey || '') || signal?.aborted || active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
+      const timeout = AbortSignal.timeout(10000), requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      active++;
+      try {
+        const rows = await api('detail', { id }, apiKey, requestSignal);
+        if (rows.length !== 1 || idOf(rows[0]?.id) !== id) return { status: 'missing' };
+        const row = { ...evidence, ...rows[0] }, score = matchRow(row, lookup);
+        if (score === undefined) return { status: 'missing' };
+        const file = availableFiles(row, id, lookup, score).find(row => row.path === path && row.name === name && row.type === type && row.language === language);
+        return file ? await download(file, requestSignal) : { status: 'missing' };
+      } catch { return { status: 'unavailable' }; }
+      finally { active--; }
+    } };
+  }
+
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9]{32}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -130,7 +171,7 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     if (!titles.size || series && (!Number.isInteger(season) || season < 1 || season > 99 || !Number.isInteger(episode) || episode < 1 || episode > 999)) return { status: 'ambiguous' };
     const seconds = Number(info.duration), duration = Number.isFinite(seconds) && seconds >= 60 && seconds <= 86400 ? seconds : 0;
     const lookup = { titles, years, series, season, episode, release, duration, localTitle: names.some(name => /\p{Script=Han}/u.test(name)) };
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), names, [...years], series, season, episode, release.key, duration]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), names, [...years], series, season, episode, release.key, duration, includeCandidates]);
     const stored = cache.get(cacheKey);
     if (stored && stored.until > now()) return structuredClone(stored.result);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
@@ -153,26 +194,20 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
         if (rows.length !== 1 || idOf(rows[0]?.id) !== id) continue;
         const row = { ...matched.row, ...rows[0] }, score = matchRow(row, lookup);
         if (score === undefined) continue;
-        const files = Array.isArray(row.filelist) ? row.filelist.slice(0, 30) : [];
-        for (const file of [...files, { f: row.filename, url: row.url, size: row.size }]) {
-          const name = text(file?.f), type = fileType(name), language = languageOf(row, name);
-          if (!type || !language || Number(file.size) > MAX_FILE) continue;
-          const fileRank = releaseRank(lookup.release, [name]), year = yearToken.exec(name)?.[1];
-          if (fileRank < 0 || year && years.size && !years.has(year)) continue;
-          const coordinates = filenameEpisode(name);
-          if (coordinates === null || coordinates && (!series || coordinates.season !== season || coordinates.episode !== episode)) continue;
-          const url = directUrl(file.url, id, name);
-          if (url) candidates.set(url.origin + url.pathname, { url: url.href, type, language, score: score + fileRank });
+        const { native_name, videoname, title, lang } = matched.row;
+        for (const file of availableFiles(row, id, lookup, score)) {
+          candidates.set(file.path, { ...file, evidence: { native_name, videoname, title, lang } });
         }
       }
       let result = { status: matches.size ? 'ambiguous' : 'missing' };
-      const [first, second] = [...candidates.values()].sort((a, b) => b.score - a.score || b.language - a.language);
-      if (first && (!second || first.score !== second.score || first.language !== second.language)) {
-        const content = await get(first.url, { accept: 'text/plain, text/vtt, application/octet-stream' }, requestSignal, async response => {
-          if (/text\/html|application\/(?:json|zip|x-rar)/i.test(response.headers?.['content-type'] || '')) throw new Error('Invalid ASSRT file');
-          return decodeSubtitle(await readBuffer(response, MAX_FILE), first.type);
-        });
-        if (content !== null) result = { status: 'found', subtitle: { name: 'ASSRT ' + (first.language === 3 ? '简体中文' : first.language === 1 ? '繁體中文' : '中文字幕') + '.' + first.type, type: first.type, content } };
+      const sorted = [...candidates.values()].sort((a, b) => b.score - a.score || b.language - a.language);
+      const [first, second] = sorted;
+      if (first && second?.score === first.score && second.language === first.language && includeCandidates) {
+        requestSignal.throwIfAborted();
+        return { status: 'ambiguous', candidates: sorted.filter(file => file.score === first.score && file.language === first.language).slice(0, 4).map(file => choice(file, lookup)) };
+      } else if (first && (!second || first.score !== second.score || first.language !== second.language)) {
+        const selected = await download(first, requestSignal);
+        if (selected.status === 'found') result = selected;
       }
       requestSignal.throwIfAborted();
       cache.delete(cacheKey);

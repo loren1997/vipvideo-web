@@ -84,6 +84,29 @@ test('ASSRT only loads the selected season and episode, including files inside a
   assert.equal(result.subtitle.content, SRT);
 });
 
+test('ASSRT lists equally compatible files and refreshes only the chosen file link before downloading', async () => {
+  const first = row(602333, '火遮眼 (2025)', '火遮眼 (2025) 4K HDR 对应时长01:53:11');
+  const second = row(602334, '火遮眼 (2025)', '火遮眼 (2025) 4K HDR 对应时长01:53:11');
+  const f = fixture(url => {
+    if (url.pathname.endsWith('/search')) return replies([first, second]);
+    if (url.pathname.endsWith('/detail')) {
+      const record = url.searchParams.get('id') === '602333' ? first : second;
+      return replies([{ ...record, filelist: [file(record.id, `火遮眼.2025.简体.${record.id}.srt`)] }]);
+    }
+    assert.match(url.pathname, /^\/onthefly\/602334\//);
+    return { body: SRT };
+  });
+  const result = await f.lookup(MOVIE, { apiKey: KEY, includeCandidates: true });
+  assert.equal(result.status, 'ambiguous');
+  assert.deepEqual(result.candidates.map(choice => [choice.label, choice.language]), [
+    ['火遮眼.2025.简体.602333.srt', 'zh-Hans'], ['火遮眼.2025.简体.602334.srt', 'zh-Hans'],
+  ]);
+  assert.ok(f.requests.every(({ url }) => url.hostname === 'api.assrt.net'));
+  assert.equal((await result.candidates[1].load({ apiKey: KEY })).subtitle.content, SRT);
+  assert.equal(f.requests.at(-2).url.searchParams.get('id'), '602334');
+  assert.equal(f.requests.at(-1).options.headers.authorization, undefined);
+});
+
 test('ASSRT direct caption links must belong to the requested record and approved host', async () => {
   const matched = row(602333, '火遮眼 (2025)', '火遮眼 (2025) WEB-DL');
   const filename = '火遮眼.2025.chs.srt';

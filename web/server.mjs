@@ -335,19 +335,28 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           res.end(body);
           return;
         }
-        if (path === '/api/quark/subtitles/auto' && method === 'POST') {
+        if (['/api/quark/subtitles/auto', '/api/quark/subtitles/choose'].includes(path) && method === 'POST') {
+          const choosing = path.endsWith('/choose');
           const input = await readBody(req);
-          if (url.search || !input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 1 || !Object.hasOwn(input, 'assetId')) throw badRequest('字幕查询参数无效');
+          if (url.search || !input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== (choosing ? 2 : 1)
+            || !Object.hasOwn(input, 'assetId') || choosing && (!Object.hasOwn(input, 'candidateId') || typeof input.candidateId !== 'string' || !/^[a-f0-9]{32}$/.test(input.candidateId))) throw badRequest('字幕查询参数无效');
           const assetId = text(input.assetId, '夸克影片标识', 200), owner = hashToken(token);
           const valid = () => { requireSession(owner); return true; };
           valid();
           const controller = new AbortController(), cancel = () => controller.abort();
           res.once('close', cancel);
           try {
-            const result = await quarkService.onlineSubtitle(assetId, { valid, visible: ensureVisible, signal: controller.signal });
+            const options = { owner, valid, visible: ensureVisible, signal: controller.signal };
+            const result = choosing ? await quarkService.chooseOnlineSubtitle(assetId, input.candidateId, options) : await quarkService.onlineSubtitle(assetId, options);
             if (res.destroyed) return;
             valid();
-            if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return json(res, 200, { status: result.status });
+            if (!choosing && result?.status === 'ambiguous') {
+              const candidates = (Array.isArray(result.candidates) ? result.candidates : []).slice(0, 8).filter(row => typeof row?.id === 'string' && /^[a-f0-9]{32}$/.test(row.id)
+                && typeof row.label === 'string' && !!row.label && row.label.length <= 180 && ['assrt', 'subdl', 'opensubtitles'].includes(row.provider)
+                && ['zh-Hans', 'zh-Hant', 'zh'].includes(row.language)).map(({ id, label, provider, language }) => ({ id, label, provider, language }));
+              return json(res, 200, { status: 'ambiguous', ...(candidates.length ? { candidates } : {}) });
+            }
+            if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return json(res, 200, { status: choosing && result.status !== 'missing' ? 'unavailable' : result.status });
             const { name, type, content } = result?.subtitle || {};
             if (result?.status !== 'found' || typeof name !== 'string' || !['srt', 'vtt', 'ass'].includes(type) || typeof content !== 'string'
               || !content.length || Buffer.byteLength(content) > 2 * 1024 * 1024) return json(res, 200, { status: 'unavailable' });

@@ -324,6 +324,12 @@ html[data-tv="true"] .quark-saved-file strong { font-size:20px; }
 .player-controls-idle > .player-film-controls { opacity:0; visibility:hidden; pointer-events:none; }
 .player-film-controls .player-clock { color:var(--text); }
 .player-film-controls .player-toolbar { padding:6px 0 0; }
+.player-subtitle-menu { width:min(100%,37rem); max-height:min(16rem,40vh); margin-left:auto; overflow:auto; padding:12px; border:1px solid var(--line); border-radius:10px; background:var(--surface); box-shadow:0 5px 22px #0006; }
+.player-film-controls .player-subtitle-menu .player-toolbar { padding:0; }
+.player-film-controls .player-subtitle-menu .button { background:var(--surface2); border-color:var(--line); }
+.player-subtitle-menu select { flex:1 1 12rem; }
+.player-subtitle-menu p:not(:empty) { margin:7px 0 0; font-size:12px; overflow-wrap:anywhere; }
+.player-film-controls .button[aria-controls="player-subtitle-menu"][aria-expanded="true"] { color:var(--accent); background:var(--accent-dim); }
 .player-film-controls label { display:flex; align-items:center; gap:8px; min-width:0; }
 .player-film-controls label input[type=range] { width:110px; min-width:0; accent-color:var(--accent); }
 .player-frame:fullscreen { display:flex; flex-direction:column; width:100%; height:100%; background:#000; }

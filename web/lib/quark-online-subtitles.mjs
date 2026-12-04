@@ -101,13 +101,13 @@ function selectCandidate(data, match, lookup) {
       const url = downloadUrl(file, subtitle);
       if (!url) continue;
       const rank = releaseRank(lookup.release, [file.name, file.release_name, subtitle.release_name]);
-      if (rank >= 0) candidates.set(url, { url, type, language, rank });
+      if (rank >= 0) candidates.set(url, { url, type, language, rank, label: clean(file.release_name) || clean(subtitle.release_name) || clean(file.name) });
     }
   }
   const sorted = [...candidates.values()].sort((a, b) => b.rank - a.rank || a.language.localeCompare(b.language));
   const [first, second] = sorted;
   if (!first) return { status: data.subtitles.length ? 'ambiguous' : 'missing', matched: true };
-  if (second && second.rank === first.rank && second.language === first.language) return { status: 'ambiguous', matched: true };
+  if (second && second.rank === first.rank && second.language === first.language) return { status: 'ambiguous', matched: true, choices: sorted.slice(0, 4) };
   return { status: 'candidate', ...first };
 }
 
@@ -143,7 +143,28 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     }
   }
 
-  return async function lookup(info = {}, { apiKey, signal } = {}) {
+  async function download(file, signal) {
+    const content = await get(file.url, { accept: 'text/plain, text/vtt, application/octet-stream' }, signal, async response => {
+      if (/(?:text\/html|application\/(?:json|zip))/i.test(response.headers?.['content-type'] || '')) throw new Error('Unexpected subtitle content type');
+      return decodeSubtitle(await readBuffer(response, MAX_SUBTITLE), file.type);
+    });
+    if (content === null) return { status: 'missing' };
+    const label = file.language === 'zh-hans' ? '简体中文' : '繁體中文';
+    return { status: 'found', subtitle: { name: 'SubDL ' + label + '.' + file.type, type: file.type, content } };
+  }
+
+  function candidate(file) {
+    return { label: file.label, language: file.language === 'zh-hans' ? 'zh-Hans' : 'zh-Hant', async load({ signal } = {}) {
+      if (signal?.aborted || active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
+      const timeout = AbortSignal.timeout(6000);
+      active++;
+      try { return await download(file, signal ? AbortSignal.any([signal, timeout]) : timeout); }
+      catch { return { status: 'unavailable' }; }
+      finally { active--; }
+    } };
+  }
+
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -158,7 +179,7 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     if (series && (!season || !episode || episodeLabel === null || episodeLabel && (episodeLabel.season !== season || episodeLabel.episode !== episode))) return { status: 'ambiguous' };
     if (!tmdb && !imdb && (!titles.length || !year)) return { status: 'ambiguous' };
     const release = releaseOf(info.releaseName);
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, year, type, season, episode, release.key]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, year, type, season, episode, release.key, includeCandidates]);
     const stored = cache.get(cacheKey);
     if (stored && stored.until > now()) return structuredClone(stored.result);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
@@ -182,7 +203,7 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
       return get(url, { authorization: 'Bearer ' + key, accept: 'application/json' }, requestSignal,
         async response => JSON.parse(await readText(response, MAX_SEARCH)));
     };
-    let result = { status: 'missing' }, rechecked = false;
+    let result = { status: 'missing' }, rechecked = false, choices;
     active++;
     try {
       for (const [index, { params, match }] of calls.entries()) {
@@ -200,19 +221,17 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
         }
         if (chosen.status === 'ambiguous') {
           result = { status: 'ambiguous' };
+          if (chosen.choices?.length) choices ??= chosen.choices;
           if (chosen.matched && !calls.slice(index + 1).some(call => call.params.tmdb_id || call.params.imdb_id)) break;
         }
         if (chosen.status !== 'candidate') continue;
-        const content = await get(chosen.url, { accept: 'text/plain, text/vtt, application/octet-stream' }, requestSignal, async response => {
-          if (/(?:text\/html|application\/(?:json|zip))/i.test(response.headers?.['content-type'] || '')) throw new Error('Unexpected subtitle content type');
-          return decodeSubtitle(await readBuffer(response, MAX_SUBTITLE), chosen.type);
-        });
-        if (content === null) continue;
-        const label = chosen.language === 'zh-hans' ? '简体中文' : '繁體中文';
-        result = { status: 'found', subtitle: { name: 'SubDL ' + label + '.' + chosen.type, type: chosen.type, content } };
+        const downloaded = await download(chosen, requestSignal);
+        if (downloaded.status !== 'found') continue;
+        result = downloaded;
         break;
       }
       requestSignal.throwIfAborted();
+      if (result.status === 'ambiguous' && choices && includeCandidates) return { ...result, candidates: choices.map(candidate) };
       cache.delete(cacheKey);
       cache.set(cacheKey, { result, until: now() + (result.status === 'found' ? 600000 : 120000) });
       while (cache.size > 8) cache.delete(cache.keys().next().value);
