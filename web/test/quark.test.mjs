@@ -407,8 +407,8 @@ test('verified subtitle choices are bound to the current session, registered ass
   assert.deepEqual(first, { id: first.id, label: '影片.2026.WEB-DL.简体', language: 'zh-Hans', provider: 'assrt' });
   assert.equal(second.label, '字幕版本 2');
   assert.doesNotMatch(JSON.stringify(result), /https:|secret|load/);
-  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner: anotherOwner }), { status: 'missing' });
-  assert.deepEqual(await service.chooseOnlineSubtitle('0'.repeat(32), first.id, { owner }), { status: 'missing' });
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner: anotherOwner }), { status: 'expired' });
+  assert.deepEqual(await service.chooseOnlineSubtitle('0'.repeat(32), first.id, { owner }), { status: 'expired' });
   const file = state.files.find(row => row.fid === JSON.parse(metadata.get('quark-registry-v1')).assets[0].fid);
   file.size++;
   await assert.rejects(service.chooseOnlineSubtitle(assetId, first.id, { owner }), { status: 409 });
@@ -416,11 +416,14 @@ test('verified subtitle choices are bound to the current session, registered ass
   assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner }), {
     status: 'found', subtitle: { name: 'ASSRT 简体字幕.srt', type: 'srt', content: SRT },
   });
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, second.id, { owner }), { status: 'missing' });
   state.clock += 300001;
-  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner }), { status: 'missing' });
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, first.id, { owner }), { status: 'expired' });
   const next = await service.onlineSubtitle(assetId, { owner });
+  const refreshed = await service.onlineSubtitle(assetId, { owner });
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, next.candidates[0].id, { owner }), { status: 'expired' });
   await service.configure({ assrtApiKey: '' });
-  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, next.candidates[0].id, { owner }), { status: 'missing' });
+  assert.deepEqual(await service.chooseOnlineSubtitle(assetId, refreshed.candidates[0].id, { owner }), { status: 'expired' });
 });
 
 test('a standard selected-directory share reaches the tenth nested title and saves only the chosen video with its ASS sidecar', async t => {

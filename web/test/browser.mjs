@@ -109,13 +109,18 @@ let quarkAssetPosition = 0;
 let quarkChoicesFixture = false, quarkFilesFixture = 'matched';
 let quarkSubtitleFixture = false, releaseQuarkSubtitle = null;
 let automaticSubtitleFixture = '', releaseAutomaticSubtitle = null;
-let releaseSubtitleChoice = null;
+let releaseSubtitleChoice = null, expiredSubtitleMatches = 0;
 let quarkCleanupReply = null, automaticDanmakuFixture = false;
 let quarkQualityFixture = '', quarkSavedFixture = false;
 const onlineSubtitleChoices = [
   { id: 'a'.repeat(32), label: 'The Furious.2025.2160p.WEB-DL', provider: 'assrt', language: 'zh-Hant' },
   { id: 'b'.repeat(32), label: 'The Furious.2026.2160p.MA.WEB-DL', provider: 'opensubtitles', language: 'zh-Hans' },
 ];
+const refreshedSubtitleChoices = [
+  { ...onlineSubtitleChoices[1], id: 'c'.repeat(32), provider: 'subdl' },
+  { ...onlineSubtitleChoices[1], id: 'd'.repeat(32) },
+];
+const duplicateSubtitleChoices = [...refreshedSubtitleChoices, { ...onlineSubtitleChoices[1], id: 'e'.repeat(32) }];
 const subtitleFixtures = {
   srt: '1\n00:00:00,000 --> 00:00:04,000\n开头字幕\n\n2\n00:00:05,000 --> 00:00:10,000\n续播字幕\n\n3\n00:00:20,000 --> 00:00:25,000\n末段字幕\n',
   vtt: 'WEBVTT\n\nNOTE 备注不应显示\n00:00.000 --> 00:03.000\n这不是字幕\n\n00:00.000 --> 00:04.000\nVTT 第一行\n第二行\n',
@@ -363,7 +368,7 @@ try {
         if (parsed.pathname === '/api/quark/subtitles') {
           const assetId = parsed.searchParams.get('assetId'); assert.ok(quarkAssets.has(assetId));
           const formats = automaticSubtitleFixture === 'generic' ? ['srt'] : ['srt', 'vtt', 'ass', 'bad', 'late'];
-          const hasDirectorySubtitles = quarkSubtitleFixture || (automaticSubtitleFixture && automaticSubtitleFixture !== 'candidates');
+          const hasDirectorySubtitles = quarkSubtitleFixture || (automaticSubtitleFixture && automaticSubtitleFixture !== 'candidates' && !automaticSubtitleFixture.startsWith('expired-'));
           const subtitles = hasDirectorySubtitles ? formats.map(type => ({ id: `sub-${type}`, name: `关联字幕.${type}`, type: ['bad', 'late'].includes(type) ? 'srt' : type, url: `/api/quark/subtitle?${new URLSearchParams({ assetId, subtitleId: `sub-${type}` })}` })) : [];
           if (automaticSubtitleFixture === 'directory') {
             Object.assign(subtitles[0], { name: '影片.繁体.srt', language: 'zh' });
@@ -378,6 +383,12 @@ try {
           const mode = automaticSubtitleFixture;
           if (mode === 'held') await new Promise(ok => { releaseAutomaticSubtitle = ok; });
           if (mode === 'candidates') return route.fulfill({ json: { status: 'ambiguous', candidates: onlineSubtitleChoices } });
+          if (mode.startsWith('expired-')) {
+            const initial = mode === 'expired-original-duplicate' ? [...onlineSubtitleChoices, duplicateSubtitleChoices.at(-1)] : onlineSubtitleChoices;
+            const refreshed = mode === 'expired-duplicate' ? duplicateSubtitleChoices : refreshedSubtitleChoices;
+            const candidates = expiredSubtitleMatches++ ? refreshed : initial;
+            return route.fulfill({ json: { status: 'ambiguous', candidates } });
+          }
           return route.fulfill({ json: ['held', 'broken'].includes(mode)
             ? { status: 'found', subtitle: { name: '在线简体.srt', type: 'srt', content: subtitleFixtures.srt.replace('开头字幕', '在线简体字幕') } }
             : { status: 'unconfigured' } });
@@ -385,8 +396,10 @@ try {
         if (parsed.pathname === '/api/quark/subtitles/choose') {
           assert.equal(method, 'POST'); assert.deepEqual(Object.keys(body).sort(), ['assetId', 'candidateId']); assert.ok(quarkAssets.has(body.assetId));
           assert.match((await route.request().allHeaders()).cookie || '', /(?:^|;\s*)vipvideo_session=[^;\s]+/, '选择在线字幕使用当前播放会话');
-          const index = onlineSubtitleChoices.findIndex(choice => choice.id === body.candidateId);
+          const index = [...onlineSubtitleChoices, ...duplicateSubtitleChoices].findIndex(choice => choice.id === body.candidateId);
           assert.ok(index >= 0, '只可选择已返回的在线字幕候选');
+          if (automaticSubtitleFixture.startsWith('expired-') && index < 2) return route.fulfill({ json: { status: 'expired' } });
+          if (automaticSubtitleFixture === 'expired-duplicate' && index === 2) return route.fulfill({ json: { status: 'missing' } });
           if (index === 0) await new Promise(ok => { releaseSubtitleChoice = ok; });
           return route.fulfill({ json: { status: 'found', subtitle: { name: `候选字幕${index + 1}.srt`, type: 'srt',
             content: subtitleFixtures.srt.replace('开头字幕', index === 0 ? '迟到的在线字幕' : '在线候选简体字幕') } } });
@@ -738,7 +751,7 @@ try {
       for (const release of heldQuarkFileReads.values()) release(); heldQuarkFileReads.clear();
       releaseQuarkSubtitle?.(); releaseQuarkSubtitle = null; quarkSubtitleFixture = false;
       releaseAutomaticSubtitle?.(); releaseAutomaticSubtitle = null; automaticSubtitleFixture = '';
-      releaseSubtitleChoice?.(); releaseSubtitleChoice = null;
+      releaseSubtitleChoice?.(); releaseSubtitleChoice = null; expiredSubtitleMatches = 0;
       holdPreferences = false; releasePreferences?.(); releasePreferences = null;
       quarkCleanupReply = null; automaticDanmakuFixture = false;
       quarkQualityFixture = ''; quarkSavedFixture = false;
@@ -766,6 +779,8 @@ try {
     await assertVideoFrames(p.locator('video'), '所选夸克文件');
   }
   const subtitleToolbarButton = page => page.locator('.player-frame .player-film-controls .player-toolbar').getByRole('button', { name: '字幕', exact: true });
+  const subtitleChoice = (panel, name) => panel.getByRole('button', { name, exact: true });
+  const subtitleOff = panel => subtitleChoice(panel, '关闭外挂字幕');
   async function openPlaybackSubtitles(page) {
     const control = subtitleToolbarButton(page), panel = page.locator('.player-frame .player-subtitles');
     await control.waitFor();
@@ -1189,30 +1204,37 @@ try {
       await prepareCloudFile(p); await p.locator('#quark-resources .subtitle-warning').getByText('字幕未全部就绪：固定字幕转存失败', { exact: true }).waitFor();
       let panel = p.locator('.player-subtitles');
       if (!await panel.evaluate(el => el.open)) await panel.locator('summary').click();
-      let select = p.getByLabel('播放字幕', { exact: true }); await select.locator('option[value="sub-srt"]').waitFor({ state: 'attached' });
-      assert.equal(await select.locator('option').count(), 6, '外站地址和其他资产字幕不展示');
-      await select.selectOption('sub-srt'); await panel.getByText('字幕已加载。', { exact: true }).waitFor();
+      const choose = name => subtitleChoice(panel, name);
+      await choose('关联字幕.srt').waitFor();
+      assert.equal(await panel.locator('select').count(), 0, '字幕候选使用可直接点击的行');
+      assert.equal(await choose('外站字幕').count(), 0, '外站字幕不展示');
+      assert.equal(await choose('别的影片字幕').count(), 0, '其他资产字幕不展示');
+      await choose('关联字幕.srt').click(); await panel.getByText('字幕已加载。', { exact: true }).waitFor();
       quarkSubtitleFixture = false;
       await panel.getByRole('button', { name: '刷新夸克目录字幕', exact: true }).click();
       await panel.getByText('当前视频目录没有匹配的字幕。', { exact: true }).waitFor();
-      assert.equal(await select.locator('option[value="sub-srt"]').count(), 0); assert.equal(await select.inputValue(), '', '目录移除的字幕不保留失效选择');
+      assert.equal(await choose('关联字幕.srt').count(), 0);
+      assert.equal(await subtitleOff(panel).getAttribute('aria-pressed'), 'true', '目录移除的字幕不保留失效选择');
       quarkSubtitleFixture = true;
       await panel.getByRole('button', { name: '刷新夸克目录字幕', exact: true }).click();
-      await select.locator('option[value="sub-srt"]').waitFor({ state: 'attached' });
-      await select.selectOption('sub-srt'); await panel.getByText('字幕已加载。', { exact: true }).waitFor();
+      await choose('关联字幕.srt').click(); await panel.getByText('字幕已加载。', { exact: true }).waitFor();
       assert.equal(await p.locator('video').count(), 0, '可先选关联字幕，不自动播放');
-      quarkMode = 'hls'; await playCloudFile(p); panel = await openPlaybackSubtitles(p); select = panel.getByLabel('播放字幕', { exact: true });
+      quarkMode = 'hls'; await playCloudFile(p); panel = await openPlaybackSubtitles(p);
       assert.equal(await p.locator('#quark-resources .subtitle-warning').textContent(), '字幕未全部就绪：固定字幕转存失败', '字幕部分转存失败单独提示，不覆盖正在播放状态');
       const cues = () => p.locator('video track').evaluate(track => [...(track.track.cues || [])].map(cue => ({ start: cue.startTime, end: cue.endTime, text: cue.text })));
       await until(() => cues().then(rows => rows.length === 3), '关联SRT实际加载原生字幕轨道');
       assert.equal(await p.locator('video track').evaluate(track => track.track.mode), 'showing', 'Hls清单清理后恢复外挂字幕显示');
-      assert.equal(await select.inputValue(), 'sub-srt'); assert.deepEqual((await cues())[0], { start: 0, end: 4, text: '开头字幕' });
+      assert.equal(await choose('关联字幕.srt').getAttribute('aria-pressed'), 'true'); assert.deepEqual((await cues())[0], { start: 0, end: 4, text: '开头字幕' });
       await p.locator('video').evaluate(video => { video.pause(); video.currentTime = 1; });
       await until(() => p.locator('video track').evaluate(track => track.track.activeCues?.[0]?.text === '开头字幕'), '原生字幕在视频对应时间显示');
 
       const source = await p.locator('video').evaluate(video => video.currentSrc), starts = playerRequests.length;
       for (const type of ['vtt', 'ass', 'srt']) {
-        await p.getByLabel('添加字幕文件', { exact: true }).setInputFiles({ name: `本机字幕.${type}`, mimeType: 'text/plain', buffer: Buffer.from(subtitleFixtures[type]) });
+        const file = { name: `本机字幕.${type}`, mimeType: 'text/plain', buffer: Buffer.from(subtitleFixtures[type]) };
+        if (type === 'vtt') {
+          const [chooser] = await Promise.all([p.waitForEvent('filechooser'), subtitleChoice(panel, '本机文件').click()]);
+          await chooser.setFiles(file);
+        } else await panel.getByLabel('添加字幕文件', { exact: true }).setInputFiles(file);
         await panel.getByText('本机字幕已添加。', { exact: true }).waitFor();
         await until(() => cues().then(rows => rows.length === (type === 'srt' ? 3 : 1)), `本机${type}实际字幕轨道`);
         const row = (await cues())[0]; assert.equal(row.start, 0); assert.equal(row.end, 4);
@@ -1225,7 +1247,7 @@ try {
       await until(() => cues().then(rows => rows.length === 3 && rows[0].text === '开头字幕'), 'UTF16带BOM正确解码中文');
       await panel.getByRole('button', { name: '刷新夸克目录字幕', exact: true }).click();
       await panel.getByText('夸克目录字幕 5 个', { exact: true }).waitFor();
-      assert.equal(await select.inputValue(), 'manual', '刷新目录保留本机字幕选择');
+      assert.equal(await choose('UTF16字幕.srt').getAttribute('aria-pressed'), 'true', '刷新目录保留本机字幕选择');
       assert.equal((await cues())[0].text, '开头字幕', '刷新目录不替换正在显示的本机字幕');
       await p.getByLabel('添加字幕文件', { exact: true }).setInputFiles({ name: `${'中英文长字幕名称'.repeat(15)}.srt`, mimeType: 'text/plain', buffer: Buffer.from(subtitleFixtures.srt) });
       await p.setViewportSize({ width: 390, height: 844 }); assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, '长字幕名在手机不撑破页面');
@@ -1236,13 +1258,13 @@ try {
       await p.getByLabel('添加字幕文件', { exact: true }).setInputFiles({ name: '过大.srt', mimeType: 'text/plain', buffer: Buffer.alloc(2 * 1024 * 1024 + 1) });
       await panel.getByText('字幕文件不能超过 2 MiB。', { exact: true }).waitFor();
 
-      await select.selectOption('sub-bad'); await panel.getByText(/字幕读取失败（502）。.*视频可继续播放/).waitFor();
+      await choose('关联字幕.bad').click(); await panel.getByText(/字幕读取失败（502）/).waitFor();
       assert.equal(await p.locator('video').evaluate(video => video.currentSrc), source, '字幕接口错误不触发播放回退');
-      await select.selectOption('sub-late'); await until(() => Boolean(releaseQuarkSubtitle), '旧字幕请求等待中');
-      await select.selectOption('sub-vtt'); await until(() => cues().then(rows => rows[0]?.text === 'VTT 第一行\n第二行'), '后选字幕立即生效');
+      await choose('关联字幕.late').click(); await until(() => Boolean(releaseQuarkSubtitle), '旧字幕请求等待中');
+      await choose('关联字幕.vtt').click(); await until(() => cues().then(rows => rows[0]?.text === 'VTT 第一行\n第二行'), '后选字幕立即生效');
       releaseQuarkSubtitle(); releaseQuarkSubtitle = null; await p.waitForTimeout(100);
       assert.equal((await cues())[0].text, 'VTT 第一行\n第二行', '迟到旧字幕不覆盖新选择');
-      await select.selectOption('sub-srt'); await until(() => cues().then(rows => rows.length === 3), '恢复关联SRT');
+      await choose('关联字幕.srt').click(); await until(() => cues().then(rows => rows.length === 3), '恢复关联SRT');
       await p.locator('video').evaluate(video => { video.pause(); video.currentTime = 5; });
       await p.locator('.player-toolbar').getByRole('button', { name: '兼容播放', exact: true }).click();
       await until(() => transcodeStarts.at(-1)?.position >= 5, '兼容播放保留原片位置');
@@ -1255,8 +1277,8 @@ try {
       if (!await p.locator('#quark-resources .quark-discovery').evaluate(el => el.open)) await p.locator('#quark-resources .quark-discovery > summary').click();
       await p.getByLabel('夸克视频文件', { exact: true }).selectOption('file-2'); assert.equal(await p.locator('video track').count(), 1); assert.equal(await p.locator('video').evaluate(video => video.currentSrc), playingSource, '播放旧资产时重选文件不清除正确字幕或重启视频');
       await p.getByLabel('夸克视频文件', { exact: true }).selectOption('file-1'); await p.getByRole('button', { name: '转存所选单集', exact: true }).click(); await p.locator('#quark-resources').getByRole('button', { name: '正在夸克播放', exact: true }).waitFor();
-      await select.selectOption(''); assert.equal(await p.locator('video track').count(), 0); assert.equal(await p.evaluate(() => window.subtitleBlobs.size), 0, '关闭字幕撤销blob');
-      await select.selectOption('sub-srt'); await until(() => p.evaluate(() => window.subtitleBlobs.size === 1), '重新启用字幕仅保留一个blob');
+      await subtitleOff(panel).click(); assert.equal(await p.locator('video track').count(), 0); assert.equal(await p.evaluate(() => window.subtitleBlobs.size), 0, '关闭字幕撤销blob');
+      await choose('关联字幕.srt').click(); await until(() => p.evaluate(() => window.subtitleBlobs.size === 1), '重新启用字幕仅保留一个blob');
       await p.getByRole('button', { name: '返回夸克资源', exact: true }).click(); assert.equal(await p.locator('video').count(), 0); assert.equal(await p.evaluate(() => window.subtitleBlobs.size), 0, '停止播放撤销字幕blob');
       await p.locator('#quark-resources .quark-saved-file').getByText('网盘样例第1集.mp4', { exact: true }).waitFor();
       if (!await p.locator('#quark-resources .quark-discovery').evaluate(el => el.open)) await p.locator('#quark-resources .quark-discovery > summary').click();
@@ -1264,7 +1286,9 @@ try {
       await prepareCloudFile(p);
       await p.getByLabel('夸克视频文件', { exact: true }).selectOption('file-2'); assert.equal(await p.locator('.player-subtitles').count(), 0, '未播放时重选文件立即清除旧资产字幕菜单');
       await p.getByLabel('夸克当前集数', { exact: true }).selectOption('1'); await prepareCloudFile(p, 'file-2');
-      assert.equal(await p.getByLabel('播放字幕', { exact: true }).inputValue(), '', '换集的新视频不继承旧字幕');
+      panel = p.locator('.player-subtitles');
+      if (!await panel.evaluate(el => el.open)) await panel.locator('summary').click();
+      assert.equal(await subtitleOff(panel).getAttribute('aria-pressed'), 'true', '换集的新视频不继承旧字幕');
       console.log('PASS 关联字幕与本机SRT/VTT/ASS实际TextTrack显示、同资产先选后播、兼容offset校准、坏文件/2MiB/502不影响视频、迟到响应和外站/其他资产隔离、关闭停止换集撤销blob');
     });
   }
@@ -1278,41 +1302,41 @@ try {
         if (!await discovery.evaluate(section => section.open)) await discovery.locator('summary').first().click();
         await prepareCloudFile(p); await playCloudFile(p);
         const panel = openMenu ? await openPlaybackSubtitles(p) : p.locator('.player-frame .player-subtitles');
-        return { p, panel, select: panel.getByLabel('播放字幕', { exact: true }), track: p.locator('video track') };
+        return { p, panel, track: p.locator('video track') };
       };
       const onlineRequests = () => quarkRequests.filter(entry => entry.path === '/api/quark/subtitles/auto').length;
       const before = onlineRequests();
       const directory = await start('directory');
       await until(() => directory.track.evaluate(track => track.track.mode === 'showing' && track.track.cues?.[0]?.text === 'VTT 第一行\n第二行'), '自动加载夸克目录简体字幕');
-      assert.equal(await directory.select.inputValue(), 'sub-vtt');
-      assert.equal(await directory.select.locator('optgroup[label="夸克目录字幕"] option:checked').textContent(), '影片.简体.vtt', '目录字幕归入明确的下拉组');
+      const directoryGroup = directory.panel.getByRole('group', { name: '夸克目录字幕', exact: true });
+      assert.equal(await subtitleChoice(directoryGroup, '影片.简体.vtt').getAttribute('aria-pressed'), 'true', '自动选中简体目录字幕');
       assert.equal(onlineRequests(), before, '目录有可靠简体字幕时无需在线搜索');
 
       const online = await start('broken');
       await online.panel.getByText('已自动加载在线字幕。', { exact: true }).waitFor();
       await until(() => online.track.evaluate(track => track.track.mode === 'showing' && track.track.cues?.[0]?.text === '在线简体字幕'), '目录加载失败后在线字幕显示');
-      assert.equal(await online.select.inputValue(), 'online');
-      assert.equal(await online.select.locator('optgroup[label="在线字幕"] option:checked').textContent(), '在线简体.srt（在线字幕）');
+      const onlineGroup = online.panel.getByRole('group', { name: '在线字幕', exact: true });
+      assert.equal(await subtitleChoice(onlineGroup, '在线简体.srt（在线字幕）').getAttribute('aria-pressed'), 'true');
       assert.equal(onlineRequests(), before + 1);
 
       const generic = await start('generic');
       await generic.panel.getByText('已自动加载夸克目录字幕。', { exact: true }).waitFor();
-      assert.equal(await generic.select.inputValue(), 'sub-srt', '未配置在线匹配时自动加载唯一安全目录字幕');
+      assert.equal(await subtitleChoice(generic.panel, '关联字幕.srt').getAttribute('aria-pressed'), 'true', '未配置在线匹配时自动加载唯一安全目录字幕');
 
       const held = await start('held');
       await until(() => Boolean(releaseAutomaticSubtitle), '在线字幕请求等待中');
       const originalSource = await held.p.locator('video').evaluate(video => video.currentSrc);
-      await held.select.selectOption('sub-srt');
+      await subtitleChoice(held.panel, '关联字幕.srt').click();
       await held.panel.getByText('字幕已加载。', { exact: true }).waitFor();
-      await held.select.selectOption('');
+      await subtitleOff(held.panel).click();
       releaseAutomaticSubtitle(); releaseAutomaticSubtitle = null;
       await held.p.waitForTimeout(100);
-      assert.equal(await held.select.inputValue(), '', '迟到的在线结果不覆盖手动关闭');
+      assert.equal(await subtitleOff(held.panel).getAttribute('aria-pressed'), 'true', '迟到的在线结果不覆盖手动关闭');
       assert.equal(await held.track.count(), 0);
       assert.equal(await held.p.locator('video').evaluate(video => video.currentSrc), originalSource, '自动匹配不重启当前视频');
 
       const selection = await start('candidates', false), toggle = subtitleToolbarButton(selection.p);
-      const { p: candidatePage, panel: candidatePanel, select: candidateSelect, track: candidateTrack } = selection;
+      const { p: candidatePage, panel: candidatePanel, track: candidateTrack } = selection;
       assert.equal(await toggle.getAttribute('aria-expanded'), 'false', '播放器字幕面板默认关闭');
       assert.equal(await candidatePanel.isVisible(), false);
       await openPlaybackSubtitles(candidatePage);
@@ -1321,20 +1345,23 @@ try {
       await candidatePanel.getByText('当前视频目录没有匹配的字幕。', { exact: true }).waitFor();
       await candidatePanel.getByText('找到可选的在线字幕，请从「在线字幕」选择。', { exact: true }).waitFor();
       assert.equal(await candidateTrack.count(), 0, '有多个在线结果时不猜选字幕');
-      const choices = candidateSelect.locator('optgroup[label="在线字幕"] option');
-      assert.equal(await choices.count(), 2);
-      for (const choice of onlineSubtitleChoices) {
-        const option = candidateSelect.locator(`optgroup[label="在线字幕"] option[value="online:${choice.id}"]`);
-        assert.ok((await option.textContent()).includes(choice.label), '在线候选标明可辨认的发行版本');
-      }
+      await candidatePanel.getByText('在线字幕', { exact: true }).waitFor();
+      const [firstChoice, secondChoice] = [
+        subtitleChoice(candidatePanel, `ASSRT · 繁体 · ${onlineSubtitleChoices[0].label}`),
+        subtitleChoice(candidatePanel, `OpenSubtitles · 简体 · ${onlineSubtitleChoices[1].label}`),
+      ];
+      assert.equal(await firstChoice.count(), 1, '在线候选显示来源、语言和发行版本');
+      assert.equal(await secondChoice.count(), 1);
       await candidatePage.getByRole('button', { name: '全屏', exact: true }).click();
       await until(() => candidatePanel.evaluate(el => document.fullscreenElement?.contains(el)), '字幕面板随播放器进入真实全屏');
       await openPlaybackSubtitles(candidatePage);
       assert.equal(await toggle.evaluate(el => document.fullscreenElement.contains(el)), true);
       const chooseRequests = quarkCount('/api/quark/subtitles/choose');
-      await candidateSelect.selectOption(`online:${onlineSubtitleChoices[0].id}`);
+      await firstChoice.click();
       await until(() => Boolean(releaseSubtitleChoice), '第一个在线候选等待下载');
-      await candidateSelect.selectOption(`online:${onlineSubtitleChoices[1].id}`);
+      assert.equal(await firstChoice.getAttribute('aria-pressed'), 'false', '等待读取时仍未应用字幕');
+      assert.equal(await firstChoice.getAttribute('aria-busy'), 'true');
+      await secondChoice.click();
       await until(() => candidateTrack.evaluate(el => el.track.mode === 'showing' && el.track.cues?.[0]?.text === '在线候选简体字幕'), '全屏手动选择的在线字幕已载入真实轨道');
       assert.equal(quarkCount('/api/quark/subtitles/choose'), chooseRequests + 2);
       assert.deepEqual(quarkRequests.filter(entry => entry.path === '/api/quark/subtitles/choose').slice(-2).map(entry => entry.body.candidateId), onlineSubtitleChoices.map(choice => choice.id));
@@ -1344,6 +1371,41 @@ try {
       await candidatePage.getByRole('button', { name: '退出全屏', exact: true }).click();
       await until(() => candidatePage.evaluate(() => !document.fullscreenElement), '退出全屏后字幕轨道仍可用');
       assert.equal(await candidateTrack.evaluate(el => el.track.cues?.[0]?.text), '在线候选简体字幕');
+
+      const beforeExpiry = onlineRequests(), beforeExpiryChoices = quarkCount('/api/quark/subtitles/choose');
+      const expired = await start('expired-choice');
+      const refreshedChoice = subtitleChoice(expired.panel, `OpenSubtitles · 简体 · ${onlineSubtitleChoices[1].label}`);
+      await refreshedChoice.click();
+      await until(() => expired.track.evaluate(el => el.track.mode === 'showing' && el.track.cues?.[0]?.text === '在线候选简体字幕'), '在线候选过期后自动刷新并应用同来源同语言同版本字幕');
+      assert.equal(onlineRequests(), beforeExpiry + 2, '过期候选只触发一次重新匹配');
+      assert.deepEqual(quarkRequests.filter(entry => entry.path === '/api/quark/subtitles/choose').slice(beforeExpiryChoices).map(entry => entry.body.candidateId),
+        [onlineSubtitleChoices[1].id, refreshedSubtitleChoices[1].id], '同名的其他来源候选不会替换用户选择');
+      assert.equal(await refreshedChoice.getAttribute('aria-pressed'), 'true');
+      await refreshedChoice.focus(); await expired.p.keyboard.press('Escape');
+      assert.equal(await subtitleToolbarButton(expired.p).getAttribute('aria-expanded'), 'false');
+      assert.equal(await subtitleToolbarButton(expired.p).evaluate(el => document.activeElement === el), true);
+
+      expiredSubtitleMatches = 0;
+      const beforeDuplicates = quarkCount('/api/quark/subtitles/choose'), duplicates = await start('expired-duplicate');
+      await duplicates.panel.getByLabel('添加字幕文件', { exact: true }).setInputFiles({ name: '当前字幕.srt', mimeType: 'text/plain', buffer: Buffer.from(subtitleFixtures.srt) });
+      await until(() => duplicates.track.evaluate(el => el.track.cues?.[0]?.text === '开头字幕'), '选在线候选前已有可用字幕');
+      await subtitleChoice(duplicates.panel, `OpenSubtitles · 简体 · ${onlineSubtitleChoices[1].label}`).click();
+      await duplicates.panel.getByText('在线字幕已更新，请重新选择。', { exact: true }).waitFor();
+      assert.equal(quarkCount('/api/quark/subtitles/choose'), beforeDuplicates + 1, '同来源、同语言、同版本的多个候选不得自动选取');
+      assert.equal(await subtitleChoice(duplicates.panel, '当前字幕.srt').getAttribute('aria-pressed'), 'true');
+      assert.equal(await duplicates.track.evaluate(el => el.track.cues?.[0]?.text), '开头字幕', '候选过期和重复时保留已应用字幕');
+      const beforeMissing = onlineRequests();
+      await subtitleChoice(duplicates.panel, `SubDL · 简体 · ${onlineSubtitleChoices[1].label}`).click();
+      await duplicates.panel.getByText('字幕源未返回这份文件，可选择另一项。', { exact: true }).waitFor();
+      assert.equal(onlineRequests(), beforeMissing, '字幕源没有文件时不会当作选项过期');
+      assert.equal(await duplicates.track.evaluate(el => el.track.cues?.[0]?.text), '开头字幕');
+
+      expiredSubtitleMatches = 0;
+      const beforeOriginal = quarkCount('/api/quark/subtitles/choose'), originals = await start('expired-original-duplicate');
+      await originals.panel.locator(`[data-subtitle-choice="online:${onlineSubtitleChoices[1].id}"]`).click();
+      await originals.panel.getByText('在线字幕已更新，请重新选择。', { exact: true }).waitFor();
+      assert.equal(quarkCount('/api/quark/subtitles/choose'), beforeOriginal + 1, '原来同名的候选即使刷新后只剩一个也不自动选择');
+      assert.equal(await originals.track.count(), 0);
 
       const { page: settings } = await open({ hash: '#settings' });
       await openSettingsSection(settings, '夸克网盘');
@@ -2759,7 +2821,10 @@ try {
       catch (error) { console.error('官方切档诊断', { errors: errors.slice(-5), media: await p.evaluate(() => ({ events: window.qualityEvents, note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, duration: window.qualityVideo.duration, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }
       await video.hover({ position: { x: 100, y: 100 } }); await video.evaluate(v => v.focus()); await p.keyboard.press('Shift'); await p.clock.fastForward(4000); assert.equal(await quality.isVisible(), false, '官方全屏播放闲置时隐藏画质控件'); await video.hover({ position: { x: 120, y: 100 } }); await quality.waitFor();
       assert.equal(await video.evaluate(v => v === window.qualityVideo), true, '切档保留同一播放器及全屏'); assert.equal(await p.evaluate(() => Boolean(document.fullscreenElement)), true);
-      assert.equal(await p.getByLabel('播放字幕', { exact: true }).inputValue(), 'manual'); await until(() => p.locator('video track').evaluate(t => t.track.cues?.[0]?.text === '画质切换字幕'), '切档恢复外挂字幕');
+      const subtitlePanel = await openPlaybackSubtitles(p);
+      assert.equal(await subtitleChoice(subtitlePanel, 'quality.srt').getAttribute('aria-pressed'), 'true');
+      await subtitleToolbarButton(p).click();
+      await until(() => p.locator('video track').evaluate(t => t.track.cues?.[0]?.text === '画质切换字幕'), '切档恢复外挂字幕');
       await video.evaluate(v => { v.currentTime = 5; v.pause(); }); await until(() => video.evaluate(v => v.paused && !v.seeking && Math.abs(v.currentTime - 5) < .1), '原档实际暂停并完成定位'); await quality.selectOption('q2');
       try { await until(() => video.evaluate(v => v.currentSrc.includes('token=q2') && v.readyState >= 2 && v.paused && Math.abs(v.currentTime - 5) < .1).catch(() => false), '暂停中切官方HLS档保留暂停和位置'); }
       catch (error) { console.error('暂停切档诊断', { errors: errors.slice(-5), media: await p.evaluate(() => ({ events: window.qualityEvents, note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }

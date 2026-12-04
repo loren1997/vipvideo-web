@@ -356,6 +356,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
                 && ['zh-Hans', 'zh-Hant', 'zh'].includes(row.language)).map(({ id, label, provider, language }) => ({ id, label, provider, language }));
               return json(res, 200, { status: 'ambiguous', ...(candidates.length ? { candidates } : {}) });
             }
+            if (choosing && result?.status === 'expired') return json(res, 200, { status: 'expired' });
             if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return json(res, 200, { status: choosing && result.status !== 'missing' ? 'unavailable' : result.status });
             const { name, type, content } = result?.subtitle || {};
             if (result?.status !== 'found' || typeof name !== 'string' || !['srt', 'vtt', 'ass'].includes(type) || typeof content !== 'string'

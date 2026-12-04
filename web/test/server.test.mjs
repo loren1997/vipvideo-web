@@ -223,7 +223,7 @@ test('ambiguous online subtitles expose only selectable labels and accept only a
     },
     chooseOnlineSubtitle: async (id, selected, options) => {
       options.valid(); assert.equal(id, 'asset'); assert.equal(selected, candidateId);
-      return options.owner === owner ? { status: 'found', subtitle: { name: 'ASSRT.srt', type: 'srt', content: '中文字幕' } } : { status: 'missing' };
+      return options.owner === owner ? { status: 'found', subtitle: { name: 'ASSRT.srt', type: 'srt', content: '中文字幕' } } : { status: 'expired' };
     },
   };
   const { call, login } = await running(t, { quark }), cookie = await login(), other = await login();
@@ -231,7 +231,7 @@ test('ambiguous online subtitles expose only selectable labels and accept only a
   assert.equal((await call(choose, { assetId: 'asset', candidateId })).status, 401);
   assert.equal((await call(choose, { assetId: 'asset', candidateId: 'https://evil.example/' }, cookie)).status, 400);
   assert.equal((await call(choose, { assetId: 'asset', candidateId, url: 'https://evil.example/' }, cookie)).status, 400);
-  assert.deepEqual(await (await call(choose, { assetId: 'asset', candidateId }, other)).json(), { status: 'missing' });
+  assert.deepEqual(await (await call(choose, { assetId: 'asset', candidateId }, other)).json(), { status: 'expired' });
   assert.deepEqual(await (await call(choose, { assetId: 'asset', candidateId }, cookie)).json(), { status: 'found', subtitle: { name: 'ASSRT.srt', type: 'srt', content: '中文字幕' } });
 });
 

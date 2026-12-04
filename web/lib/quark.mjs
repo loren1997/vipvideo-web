@@ -1032,23 +1032,26 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
   async function chooseOnlineSubtitle(assetId, candidateId, options = {}) {
     options.signal?.throwIfAborted();
     const choice = subtitleChoices.get(candidateId);
-    if (!choice || choice.expires <= now() || choice.asset.id !== assetId || choice.owner !== options.owner) return { status: 'missing' };
+    if (!choice || choice.expires <= now() || choice.asset.id !== assetId || choice.owner !== options.owner) return { status: 'expired' };
     const { field, record, key, aad } = choice.provider;
-    if (config[field] !== record || choice.active) return { status: 'unavailable' };
+    if (config[field] !== record) return { status: 'expired' };
+    if (choice.active) return { status: 'unavailable' };
     choice.active = true;
     try {
       const { context, asset } = await subtitleAsset(assetId, options);
-      const check = () => {
+      const stillValid = () => {
         current(context); options.signal?.throwIfAborted();
-        if (subtitleChoices.get(candidateId) !== choice || choice.expires <= now() || config[field] !== record || asset !== choice.asset
-          || findAsset(assetId, context) !== asset || asset.status !== 'ready' || asset.subtitleContext !== choice.stored) {
-          throw failure('字幕选项已失效，请重新匹配', 409);
-        }
+        return subtitleChoices.get(candidateId) === choice && choice.expires > now() && config[field] === record && asset === choice.asset
+          && findAsset(assetId, context) === asset && asset.status === 'ready' && asset.subtitleContext === choice.stored;
       };
-      check(); await ownedFile(context, asset); check();
-      const apiKey = await decrypt(record, aad); check();
+      if (!stillValid()) return { status: 'expired' };
+      await ownedFile(context, asset);
+      if (!stillValid()) return { status: 'expired' };
+      const apiKey = await decrypt(record, aad);
+      if (!stillValid()) return { status: 'expired' };
       if (!key.test(apiKey)) return { status: 'unavailable' };
-      const result = await choice.load({ apiKey, signal: options.signal }); check();
+      const result = await choice.load({ apiKey, signal: options.signal });
+      if (!stillValid()) return { status: 'expired' };
       return foundOnlineSubtitle(result) || { status: result?.status === 'missing' ? 'missing' : 'unavailable' };
     } finally { choice.active = false; }
   }
