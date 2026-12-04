@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets } from './catalog-filters.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkMovieProductionCountries } from './catalog-filters.mjs';
 import { request as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
@@ -13,6 +13,7 @@ const DAY = 24 * 60 * 60000, RETRY_AFTER = 10 * 60000, CHECKPOINT_AGE = 3 * DAY;
 const SNAPSHOT_LIMIT = 64 * 1024 * 1024;
 const ID = /^tmdb:(movie|tv):([1-9]\d{0,9})$/;
 const REGION = /^[A-Z]{2}$/;
+const MOVIE_COUNTRY_POLICY = 2;
 const POSTER = /^\/[\w-]+\.(?:jpg|jpeg|png|webp)$/i;
 const GENRE = {
   12: '冒险', 14: '奇幻', 16: '动画', 18: '剧情', 27: '恐怖', 28: '动作',
@@ -29,6 +30,7 @@ const failure = (message, status = 502) => Object.assign(new Error(message), { s
 const text = (value, max = 300) => typeof value === 'string' ? value.replace(/<[^>]*>|[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max) : '';
 const numberId = value => Number.isSafeInteger(value) && value > 0 && value <= 2147483647;
 const regionCodes = values => Array.isArray(values) ? [...new Set(values.filter(value => typeof value === 'string' && REGION.test(value) && value !== 'ZZ'))].sort() : [];
+const productionCodes = raw => regionCodes(Array.isArray(raw.production_countries) ? raw.production_countries.map(country => country?.iso_3166_1) : []);
 
 export function isNetflixId(value) {
   const parts = typeof value === 'string' && ID.exec(value);
@@ -58,10 +60,15 @@ function summarize(raw, kind) {
   const score = votes && Number.isFinite(raw.vote_average) && raw.vote_average > 0 && raw.vote_average <= 10 ? raw.vote_average : null;
   const popularity = Number.isFinite(raw.popularity) && raw.popularity >= 0 ? raw.popularity : undefined;
   const posterPath = typeof raw.poster_path === 'string' && POSTER.test(raw.poster_path) ? raw.poster_path : '';
-  const countryCodes = regionCodes([...(Array.isArray(raw.origin_country) ? raw.origin_country : []), ...(Array.isArray(raw.production_countries) ? raw.production_countries.map(country => country?.iso_3166_1) : [])]);
+  const origins = regionCodes(raw.origin_country);
+  const production = productionCodes(raw);
+  const countryCodes = kind !== 'movie' ? regionCodes([...origins, ...production])
+    : production.length ? quarkMovieProductionCountries(production, origins)
+      : raw.kind === 'movie' && raw.country_policy !== MOVIE_COUNTRY_POLICY ? quarkMovieProductionCountries(origins) : origins;
   return { kind, id: raw.id, title, original_title: originalTitle, original_language: catalogLanguage(raw.original_language),
     genre_ids: genreIds, ...(genreNames.length ? { genre_names: genreNames } : {}), release_date: releaseDate, year,
-    ...(unreleased ? { unreleased: true } : {}), vote_count: votes, vote_average: score, popularity, poster_path: posterPath, origin_country: countryCodes };
+    ...(unreleased ? { unreleased: true } : {}), vote_count: votes, vote_average: score, popularity, poster_path: posterPath, origin_country: countryCodes,
+    ...(kind === 'movie' ? { country_policy: MOVIE_COUNTRY_POLICY } : {}) };
 }
 
 function itemOf(summary, regions) {
@@ -142,7 +149,20 @@ function episodesOf(kind, raw) {
 
 function describeItem(item, raw, episodes) {
   const overview = text(raw.overview, 1600), chinese = /\p{Script=Han}/u.test(overview);
+  const imdbId = [raw.imdb_id, raw.external_ids?.imdb_id].find(value => typeof value === 'string' && /^tt\d{7,12}$/.test(value));
+  const translations = raw.translations?.translations;
+  const englishTitle = text(Array.isArray(translations) ? translations.find(row => row?.iso_639_1 === 'en' && row.iso_3166_1 === 'US')?.data?.title : '');
+  const releaseYears = new Set();
+  const releases = raw.release_dates?.results;
+  if (Array.isArray(releases) && /^\d{4}$/.test(item.year)) for (const row of releases) {
+    for (const release of Array.isArray(row?.release_dates) ? row.release_dates : []) {
+      const value = typeof release?.release_date === 'string' ? date(release.release_date.slice(0, 10)).slice(0, 4) : '';
+      if (value && [1, 2, 3, 4].includes(release.type) && Math.abs(Number(value) - Number(item.year)) <= 1) releaseYears.add(value);
+    }
+  }
   return Object.assign(item, { description: chinese ? overview : '暂无中文剧情简介。', descriptionLanguage: chinese ? 'zh' : 'unavailable',
+    ...(imdbId ? { imdbId } : {}), ...(englishTitle ? { englishTitle } : {}),
+    ...(releaseYears.size ? { subtitleYears: [...releaseYears].sort() } : {}),
     ...(!chinese && overview ? { originalDescription: overview } : {}), episodeCount: episodes.length,
     lines: [{ name: '夸克网盘', episodes }], errors: [], stale: false });
 }
@@ -155,8 +175,8 @@ export function normalizeExpandedTmdbMovie(raw, now = Date.now()) {
   if (Array.isArray(keywords) && normalizeQuarkSourceGenres(keywords.map(keyword => keyword?.name)).includes('短片')) return null;
   const summary = summarize(raw, 'movie');
   if (!summary?.poster_path) return null;
-  const production = Array.isArray(raw.production_countries) ? raw.production_countries : [];
-  const item = itemOf({ ...summary, origin_country: regionCodes(production.map(country => country?.iso_3166_1)) });
+  if (!productionCodes(raw).length) return null;
+  const item = itemOf(summary);
   if (!item.countries.length || !item.genres.length || !matchesQuarkCategory(item, 'movie') || !isQuarkReleased(item, now)) return null;
   // Use the same 0–10 range as the other catalogue sources while preserving TMDB's order.
   if (summary.popularity !== undefined) item.catalogPopularity = 10 * (summary.popularity / (1 + summary.popularity));
@@ -448,7 +468,7 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       if (detailJobs.size >= 8) throw failure('TMDB 影片详情正在排队，请稍后重试。', 503);
       const [, kind, externalId] = ID.exec(id);
       const pending = (async () => {
-        const raw = await fetchJson(`${kind}/${externalId}`, { language: 'zh-CN' });
+        const raw = await fetchJson(`${kind}/${externalId}`, { language: 'zh-CN', append_to_response: kind === 'movie' ? 'translations,release_dates' : 'external_ids' });
         const summary = raw.id === Number(externalId) && summarize(raw, kind);
         if (!summary) throw failure('此 TMDB 条目不在夸克影院展示范围。', 404);
         const listed = visible()?.items.get(id);

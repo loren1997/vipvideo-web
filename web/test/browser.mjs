@@ -303,6 +303,8 @@ try {
             Object.assign(quarkSettings, { enabled: body.enabled, autoSave: body.autoSave, cleanupEnabled: body.cleanupEnabled, retentionDays: body.retentionDays, maxDailyTransfers: body.maxDailyTransfers, searchApi: body.searchApi });
             if (body.cookie) { quarkCookie = body.cookie; quarkSettings.configured = true; quarkSettings.account = { connected: true, label: '测试账号' }; }
             if (typeof body.subtitleApiKey === 'string') quarkSettings.subtitleProviderConfigured = Boolean(body.subtitleApiKey);
+            if (typeof body.assrtApiKey === 'string') quarkSettings.assrtSubtitleProviderConfigured = Boolean(body.assrtApiKey);
+            if (typeof body.openSubtitlesApiKey === 'string') quarkSettings.openSubtitlesProviderConfigured = Boolean(body.openSubtitlesApiKey);
           }
           return route.fulfill({ json: quarkSettings });
         }
@@ -1284,20 +1286,31 @@ try {
       const { page: settings } = await open({ hash: '#settings' });
       await openSettingsSection(settings, '夸克网盘');
       const key = settings.getByLabel('SubDL API Key', { exact: true });
+      const assrt = settings.getByLabel('ASSRT Token', { exact: true });
+      const openSubtitles = settings.getByLabel('OpenSubtitles API Key', { exact: true });
       const clear = settings.getByLabel('清除 SubDL API Key', { exact: true });
       const save = settings.getByRole('button', { name: '保存夸克设置', exact: true });
       assert.equal(await key.getAttribute('type'), 'password');
       assert.equal(await settings.getByRole('link', { name: '申请 SubDL API Key' }).getAttribute('href'), 'https://subdl.com/panel/api');
-      await key.fill('browser-test-subdl-key'); await save.click();
+      await key.fill('browser-test-subdl-key');
+      await assrt.fill('A'.repeat(32));
+      await openSubtitles.fill('browser-test-opensubtitles-key');
+      await save.click();
       await until(() => key.getAttribute('placeholder').then(value => value === '已配置，留空保留'), '保存字幕配置后显示配置状态');
       assert.equal(await key.inputValue(), '');
+      assert.equal(await assrt.inputValue(), '');
+      assert.equal(await openSubtitles.inputValue(), '');
+      assert.equal(await assrt.getAttribute('placeholder'), '已配置，留空保留');
+      assert.equal(await openSubtitles.getAttribute('placeholder'), '已配置，留空保留');
       await save.click();
       const lastSettingsSave = () => quarkRequests.findLast(entry => entry.path === '/api/quark/settings' && entry.method === 'PUT');
       await until(() => !Object.hasOwn(lastSettingsSave().body, 'subtitleApiKey'), '留空保存时保留已配置密钥');
       await clear.check(); await save.click();
       await until(() => clear.isHidden(), '清除字幕配置后隐藏清除操作');
       assert.equal(lastSettingsSave().body.subtitleApiKey, '');
-      console.log('PASS 夸克自动字幕优先简体目录、失败时在线补查、唯一无语种目录回退、关闭挡住迟到响应，资源设置可保存并清除 SubDL 密钥');
+      assert.equal(Object.hasOwn(lastSettingsSave().body, 'assrtApiKey'), false);
+      assert.equal(Object.hasOwn(lastSettingsSave().body, 'openSubtitlesApiKey'), false);
+      console.log('PASS 夸克自动字幕优先简体目录、失败时在线补查、唯一无语种目录回退、手动选择保留，资源设置支持三个在线字幕源');
     });
   }
 

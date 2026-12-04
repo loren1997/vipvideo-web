@@ -10,7 +10,12 @@ const API = 'https://drive.quark.cn/1/clouddrive', SAVE_API = 'https://drive-h.q
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const PLAYBACK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
 const DAY = 86400000, GIB = 1024 ** 3, DAILY_BYTES = 3_000_000_000_000, SIDECAR = 'http://pansou:8888/api/search';
-const ACCOUNT_AAD = 'vipvideo/quark-account/v1', SUBTITLE_AAD = 'vipvideo/subdl-api-key/v1';
+const ACCOUNT_AAD = 'vipvideo/quark-account/v1';
+const subtitleProviders = [
+  { field: 'assrtSubtitleProvider', input: 'assrtApiKey', aad: 'vipvideo/assrt-api-key/v1', key: /^[A-Za-z0-9]{32}$/ },
+  { field: 'subtitleProvider', input: 'subtitleApiKey', aad: 'vipvideo/subdl-api-key/v1', key: /^[A-Za-z0-9._~-]{1,256}$/ },
+  { field: 'openSubtitlesProvider', input: 'openSubtitlesApiKey', aad: 'vipvideo/opensubtitles-api-key/v1', key: /^[A-Za-z0-9._~-]{1,256}$/ },
+];
 const defaults = { enabled: false, autoSave: true, cleanupEnabled: false, retentionDays: 7, maxDailyTransfers: 100, maxDailyBytes: DAILY_BYTES, searchApi: '' };
 const id = () => randomBytes(16).toString('hex');
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -231,7 +236,6 @@ function matches(info, file) {
   return !info.series && info.index === 0 && /^(?:正片|电影|完整版|全集)$/i.test(info.selected.name || '') && episodeNumber(file.name.replace(/\.[^.]+$/, '')) === undefined;
 }
 
-const subtitleKey = value => typeof value === 'string' && /^[A-Za-z0-9._~-]{1,256}$/.test(value);
 const subtitleSearchText = value => typeof value === 'string' && value.length <= 300
   && !/[\u0000-\u001f\u007f\\/]|(?:^|\W)(?:https?:|www\.|(?:pan|drive)\.quark\.cn|(?:cookie|token|pwd|password|stoken|fid)=)/iu.test(value) ? value.trim() : '';
 const subtitleSearchYear = value => typeof value === 'string' && /^(?:18|19|20)\d{2}$/.test(value) ? value : '';
@@ -264,7 +268,8 @@ function subtitleSearchInfo(asset) {
     ...(subtitleSearchTmdbId(tmdbId) ? { tmdbId } : {}), ...(imdbId ? { imdbId } : {}), ...(releaseName ? { releaseName } : {}) };
 }
 
-export function createQuark({ store, dataDir, request = networkRequest, searchRequest = networkRequest, defaultSearchApi = '', onlineSubtitleLookup, now = Date.now } = {}) {
+export function createQuark({ store, dataDir, request = networkRequest, searchRequest = networkRequest, defaultSearchApi = '',
+  onlineSubtitleLookup, assrtSubtitleLookup, openSubtitlesLookup, subtitleMetadata, now = Date.now } = {}) {
   if (!store?.meta || !store?.setMeta || typeof dataDir !== 'string') throw new TypeError('Quark requires store and dataDir');
   const parse = (key, fallback) => { try { const text = store.meta(key); return text && text.length <= 2 * 1024 * 1024 ? JSON.parse(text) : fallback; } catch { return fallback; } };
   const initial = parse('quark-settings-v1', {}), config = { ...defaults, installId: /^[a-f0-9]{32}$/.test(initial.installId || '') ? initial.installId : id() };
@@ -272,9 +277,13 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
   for (const [field, minimum, maximum] of [['retentionDays', 0, 365], ['maxDailyTransfers', 1, 100], ['maxDailyBytes', 1024 * 1024, DAILY_BYTES]]) if (Number.isSafeInteger(initial[field]) && initial[field] >= minimum && initial[field] <= maximum) config[field] = initial[field];
   if (typeof initial.searchApi === 'string' && initial.searchApi.length <= 2048) config.searchApi = initial.searchApi;
   if (/^[a-f0-9]{64}$/.test(initial.account?.id || '') && ['iv', 'tag', 'ciphertext'].every(field => typeof initial.account[field] === 'string' && initial.account[field].length <= 16384)) config.account = { id: initial.account.id, iv: initial.account.iv, tag: initial.account.tag, ciphertext: initial.account.ciphertext };
-  if (['iv', 'tag', 'ciphertext'].every(field => typeof initial.subtitleProvider?.[field] === 'string' && initial.subtitleProvider[field].length > 0 && initial.subtitleProvider[field].length <= 512)) {
-    const { iv, tag, ciphertext } = initial.subtitleProvider;
-    config.subtitleProvider = { iv, tag, ciphertext };
+  const subtitleLookups = { subtitleProvider: onlineSubtitleLookup, assrtSubtitleProvider: assrtSubtitleLookup, openSubtitlesProvider: openSubtitlesLookup };
+  for (const { field } of subtitleProviders) {
+    const record = initial[field];
+    if (['iv', 'tag', 'ciphertext'].every(part => typeof record?.[part] === 'string' && record[part].length > 0 && record[part].length <= 512)) {
+      const { iv, tag, ciphertext } = record;
+      config[field] = { iv, tag, ciphertext };
+    }
   }
   if (store.meta('quark-transfer-default-100-v1') !== '1') {
     if (initial.maxDailyTransfers === 10) { config.maxDailyTransfers = initial.maxDailyTransfers = 100; store.setMeta('quark-settings-v1', JSON.stringify(initial)); }
@@ -428,7 +437,9 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
   }
   async function settings() {
     const value = await unlock();
-    return { ...Object.fromEntries(Object.keys(defaults).map(field => [field, config[field]])), searchApi: config.searchApi || defaultSearchApi, configured: !!value, subtitleProviderConfigured: !!config.subtitleProvider, account: { connected: !!value, label: value ? '已连接账号' : '未连接' }, managedFiles: registry.assets.filter(asset => asset.account === config.account?.id && asset.parent === registry.folders[config.account?.id]?.fid && asset.status !== 'deleted').reduce((count, asset) => count + 1 + (asset.subtitles || []).filter(row => !['queued', 'deleted'].includes(row.status)).length, 0), lastCleanup: registry.lastCleanup, lastError };
+    return { ...Object.fromEntries(Object.keys(defaults).map(field => [field, config[field]])), searchApi: config.searchApi || defaultSearchApi, configured: !!value,
+      ...Object.fromEntries(subtitleProviders.map(({ field }) => [`${field}Configured`, !!config[field]])),
+      account: { connected: !!value, label: value ? '已连接账号' : '未连接' }, managedFiles: registry.assets.filter(asset => asset.account === config.account?.id && asset.parent === registry.folders[config.account?.id]?.fid && asset.status !== 'deleted').reduce((count, asset) => count + 1 + (asset.subtitles || []).filter(row => !['queued', 'deleted'].includes(row.status)).length, 0), lastCleanup: registry.lastCleanup, lastError };
   }
   function schedule() {
     clearTimeout(timer); timer = undefined;
@@ -440,10 +451,15 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
   }
   async function configure(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw failure('夸克设置格式无效', 400);
-    const { subtitleProvider: previousProvider, ...next } = config;
-    const updateProvider = Object.hasOwn(input, 'subtitleApiKey');
-    const apiKey = typeof input.subtitleApiKey === 'string' ? input.subtitleApiKey.trim() : undefined;
-    if (updateProvider && apiKey !== '' && !subtitleKey(apiKey)) throw failure('字幕 API 密钥格式无效', 400);
+    const next = { ...config }, providerUpdates = [];
+    for (const provider of subtitleProviders) {
+      const { field, input: keyField, key } = provider;
+      delete next[field];
+      if (!Object.hasOwn(input, keyField)) continue;
+      const apiKey = typeof input[keyField] === 'string' ? input[keyField].trim() : undefined;
+      if (apiKey !== '' && (apiKey === undefined || !key.test(apiKey))) throw failure('字幕 API 密钥格式无效', 400);
+      providerUpdates.push({ ...provider, apiKey, prior: config[field] });
+    }
     for (const field of ['enabled', 'autoSave', 'cleanupEnabled']) if (Object.hasOwn(input, field)) { if (typeof input[field] !== 'boolean') throw failure('夸克开关设置无效', 400); next[field] = input[field]; }
     for (const [field, minimum, maximum] of [['retentionDays', 0, 365], ['maxDailyTransfers', 1, 100], ['maxDailyBytes', 1024 * 1024, DAILY_BYTES]]) if (Object.hasOwn(input, field)) { if (!Number.isSafeInteger(input[field]) || input[field] < minimum || input[field] > maximum) throw failure('夸克容量或保留期设置无效', 400); next[field] = input[field]; }
     if (Object.hasOwn(input, 'searchApi')) { if (typeof input.searchApi !== 'string' || input.searchApi.length > 2048) throw failure('公开搜索地址无效', 400); next.searchApi = input.searchApi ? searchUrl(input.searchApi) : ''; }
@@ -456,11 +472,11 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       next.account = { id: account, ...await encrypt(nextCookie, ACCOUNT_AAD) };
       if (generation !== epoch) throw failure('账号配置已被更新，本次验证已取消', 409);
     }
-    if (updateProvider) {
-      const record = apiKey ? await encrypt(apiKey, SUBTITLE_AAD) : undefined;
-      if (generation !== epoch || previousProvider !== config.subtitleProvider) throw failure('字幕设置已被更新，本次保存已取消', 409);
-      if (record) config.subtitleProvider = record;
-      else delete config.subtitleProvider;
+    for (const update of providerUpdates) if (update.apiKey) update.record = await encrypt(update.apiKey, update.aad);
+    if (generation !== epoch || providerUpdates.some(update => update.prior !== config[update.field])) throw failure('夸克设置已被更新，本次保存已取消', 409);
+    for (const { field, record } of providerUpdates) {
+      if (record) config[field] = record;
+      else delete config[field];
     }
     if (nextCookie !== undefined) { cookie = nextCookie; loaded = true; }
     Object.assign(config, next); searches.clear(); shareValidator.clear(); lastError = ''; persist(); schedule(); return settings();
@@ -930,28 +946,59 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
     options.signal?.throwIfAborted();
     const { context, asset } = await subtitleAsset(assetId, options);
     current(context); options.signal?.throwIfAborted();
-    const provider = config.subtitleProvider;
-    if (!provider || typeof onlineSubtitleLookup !== 'function') return { status: 'unconfigured' };
+    const providers = subtitleProviders.filter(({ field }) => config[field] && typeof subtitleLookups[field] === 'function')
+      .map(provider => ({ ...provider, record: config[provider.field] }));
+    if (!providers.length) return { status: 'unconfigured' };
     const info = subtitleSearchInfo(asset);
     if (!info) return { status: 'missing' };
     const stored = asset.subtitleContext;
     const check = () => {
       current(context); options.signal?.throwIfAborted();
-      if (config.subtitleProvider !== provider || findAsset(assetId, context) !== asset || asset.status !== 'ready' || asset.subtitleContext !== stored) throw failure('字幕设置或影片已变更，已取消在线字幕搜索', 409);
+      if (providers.some(({ field, record }) => config[field] !== record) || findAsset(assetId, context) !== asset || asset.status !== 'ready' || asset.subtitleContext !== stored) throw failure('字幕设置或影片已变更，已取消在线字幕搜索', 409);
     };
     await ownedFile(context, asset); check();
-    try {
-      const apiKey = await decrypt(provider, SUBTITLE_AAD); check();
-      if (!subtitleKey(apiKey)) return { status: 'unavailable' };
-      const result = await onlineSubtitleLookup(info, { apiKey, signal: options.signal }); check();
-      if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return { status: result.status };
-      const subtitle = result?.subtitle;
-      if (result?.status === 'found' && typeof subtitle?.name === 'string' && ['srt', 'vtt', 'ass'].includes(subtitle.type)
-        && typeof subtitle.content === 'string' && subtitle.content.length && Buffer.byteLength(subtitle.content) <= SUBTITLE_BYTES) {
-        return { status: 'found', subtitle: { name: name(subtitle.name), type: subtitle.type, content: subtitle.content } };
+    let catalogId = asset.catalogId;
+    if (!validQuarkTitleId(catalogId) && asset.detailKey && typeof store.list === 'function') {
+      const row = store.list('history').find(row => row.source === 'quark-library' && row.quarkAsset === assetId &&
+        validQuarkTitleId(row.id) && row.title && detailInfo(row).key === asset.detailKey);
+      catalogId = row?.id;
+    }
+    if (validQuarkTitleId(catalogId) && subtitleMetadata) {
+      const timeout = AbortSignal.timeout(5500);
+      const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+      const item = await Promise.race([
+        Promise.resolve().then(() => subtitleMetadata(catalogId)).catch(() => null),
+        new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })),
+      ]);
+      check();
+      if (item?.source === 'quark-library' && item.id === catalogId && name(item.title) && (item.type === 'series' && info.series || item.type === 'movie' && !info.series)) {
+        options.visible?.(item.category);
+        const enriched = detailInfo(item);
+        if (!info.tmdbId && subtitleSearchTmdbId(enriched.tmdbId)) info.tmdbId = enriched.tmdbId;
+        if (!info.imdbId && enriched.imdbId) info.imdbId = enriched.imdbId;
+        info.aliases = [...new Set([item.englishTitle, ...info.aliases, item.originalTitle, item.title, ...enriched.aliases]
+          .map(subtitleSearchText).filter(value => value && value !== info.title))].slice(0, 6);
+        if (!info.year && subtitleSearchYear(enriched.subtitleYear)) info.year = enriched.subtitleYear;
+        const years = Array.isArray(item.subtitleYears) ? item.subtitleYears.filter(subtitleSearchYear) : [];
+        if (years.length) info.years = years.slice(0, 3);
       }
-    } catch { check(); }
-    return { status: 'unavailable' };
+    }
+    if (Number.isFinite(asset.duration) && asset.duration >= 60 && asset.duration <= 86400) info.duration = asset.duration;
+    const statuses = new Set();
+    for (const { field, key, record, aad } of providers) {
+      try {
+        const apiKey = await decrypt(record, aad); check();
+        if (!key.test(apiKey)) { statuses.add('unavailable'); continue; }
+        const result = await subtitleLookups[field](info, { apiKey, signal: options.signal }); check();
+        const subtitle = result?.subtitle;
+        if (result?.status === 'found' && typeof subtitle?.name === 'string' && ['srt', 'vtt', 'ass'].includes(subtitle.type)
+          && typeof subtitle.content === 'string' && subtitle.content.length && Buffer.byteLength(subtitle.content) <= SUBTITLE_BYTES) {
+          return { status: 'found', subtitle: { name: name(subtitle.name), type: subtitle.type, content: subtitle.content } };
+        }
+        statuses.add(result?.status === 'missing' || result?.status === 'ambiguous' ? result.status : 'unavailable');
+      } catch { check(); statuses.add('unavailable'); }
+    }
+    return { status: ['ambiguous', 'unavailable', 'missing'].find(status => statuses.has(status)) };
   }
   async function subtitle(assetId, subtitleId, options = {}) {
     const { context, asset } = await subtitleAsset(assetId, options);

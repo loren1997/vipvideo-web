@@ -29,6 +29,19 @@ test('complete TMDB films use verified production countries and shared movie det
   assert.equal(noRuntime.originalDescription, 'Original synopsis.');
 });
 
+test('mixed TMDB movie credits use origin evidence for a Chinese region', () => {
+  const countries = codes => codes.map(iso_3166_1 => ({ iso_3166_1 }));
+  const ghost = normalizeExpandedTmdbMovie({ ...movie, id: 1562642, title: '鬼影战士', original_title: 'Ghost Soldier', origin_country: ['US'],
+    production_countries: countries(['US', 'HK']), production_companies: [{ name: 'Puji Films', origin_country: 'HK' }] }, NOW);
+  const hokum = normalizeExpandedTmdbMovie({ ...movie, id: 1430077, title: '幽旅巫咒', original_title: 'Hokum', origin_country: ['IE', 'US'],
+    production_countries: countries(['AE', 'HK', 'IE', 'US']) }, NOW);
+  assert.deepEqual(ghost.countries, ['美国']);
+  assert.deepEqual(hokum.countries, ['阿拉伯联合酋长国', '爱尔兰', '美国']);
+  assert.deepEqual(normalizeExpandedTmdbMovie({ ...movie, origin_country: ['HK'], production_countries: countries(['HK', 'US']) }, NOW).countries,
+    ['中国香港', '美国']);
+  assert.deepEqual(normalizeExpandedTmdbMovie({ ...movie, origin_country: [], production_countries: countries(['TW']) }, NOW).countries, ['中国台湾']);
+});
+
 test('expanded movies require released feature metadata and reject excluded content', () => {
   const cases = {
     adult: { adult: true }, video: { video: true }, shortRuntime: { runtime: 44 },

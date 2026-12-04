@@ -60,6 +60,23 @@ test('episode metadata and strict filename proof select the one requested file i
   assert.equal(f.requests[1].url.pathname, '/subtitle/upload1/episode4');
 });
 
+test('an empty TMDB subtitle result falls back to IMDb across release years and keeps the matching WEB edition', async () => {
+  const movie = { type: 'movie', name: 'The Furious', original_name: '火遮眼', year: 2025, tmdb_id: 1280738, imdb_id: 'tt33311069' };
+  const f = fixture(url => {
+    if (url.hostname === 'dl.subdl.com') return response(url, SRT);
+    assert.equal(url.searchParams.get('film_name'), null);
+    return response(url, { results: [movie], subtitles: url.searchParams.has('imdb_id') ? [pack([
+      file('The.Furious.2025.AMZN.WEB-DL.srt', { url: '/subtitle/upload1/amazon', file_n_id: 'amazon' }),
+      file('The.Furious.2026.iTunes.WEB-DL.srt', { url: '/subtitle/upload1/apple', file_n_id: 'apple' }),
+    ])] : [] });
+  });
+  const result = await f.lookup({ title: '火遮眼', aliases: ['The Furious'], year: '2026',
+    tmdbId: 1280738, imdbId: 'tt33311069', releaseName: '2026.2160p.MA.WEB-DL.H265.mkv' }, { apiKey: KEY });
+  assert.equal(result.status, 'found');
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests.at(-1).url.pathname, '/subtitle/upload1/apple');
+});
+
 test('title fallback requires a matching type, normalized title or alias, and proven year', async () => {
   const f = fixture(url => url.hostname === 'api.subdl.com' ? response(url, { results: [TITLE], subtitles: [pack([file('Dune.srt')])] }) : response(url, SRT));
   assert.deepEqual(await f.lookup({ title: '沙丘', aliases: ['Dune'] }, { apiKey: KEY }), { status: 'ambiguous' });

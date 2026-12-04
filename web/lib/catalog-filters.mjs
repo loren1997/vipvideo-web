@@ -39,6 +39,14 @@ export function matchesQuarkCountry(countries, country) {
   return country === '' || Boolean(country && countries?.some(credit => typeof credit === 'string' && quarkCountryBucket(regionNames.get(credit.toLowerCase())) === country));
 }
 
+export function quarkMovieProductionCountries(credits, origins = []) {
+  if (!credits.some(credit => {
+    const country = normalizeQuarkCountry(credit);
+    return country && country !== '中国';
+  })) return credits;
+  return credits.filter(credit => normalizeQuarkCountry(credit) !== '中国' || origins.includes(credit));
+}
+
 const nonMovieGenres = new Set(['纪录片', '短片', '音乐', '歌舞', '真人秀', '脱口秀', '儿童', '新闻', '肥皂剧']);
 const quarkMovieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒险', '恐怖', '动画', '战争', '悬疑', '灾难', '青春'];
 const genreAliases = new Map(Object.entries({

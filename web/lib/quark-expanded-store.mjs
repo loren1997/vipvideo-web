@@ -1,9 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isQuarkReleased, matchesQuarkCategory, normalizeQuarkCountry, quarkItemOrder } from './catalog-filters.mjs';
+import { isQuarkReleased, matchesQuarkCategory, normalizeQuarkCountry, quarkItemOrder, quarkMovieProductionCountries } from './catalog-filters.mjs';
 
 const PAGE_SIZE = 100, SCOPED_SORT_LIMIT = 4000;
+const COUNTRY_POLICY = 'tmdb-mixed-movie-production-country-v2';
 const sameId = 'legacy.tmdb_id=movies.movie_id';
 const sameTitle = `legacy.title_key<>'' AND legacy.title_key=movies.title_key AND legacy.hot_year=movies.hot_year
   AND (legacy.original_key='' OR movies.original_key='' OR legacy.original_key=movies.original_key)`;
@@ -125,6 +126,23 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       throw error;
     }
   }
+
+  if (!readMeta.get(COUNTRY_POLICY)) transaction(() => {
+    const mixed = db.prepare(`SELECT movies.movie_id, movies.visible_from, movies.payload, movies.countries
+      FROM movie_facets JOIN movies USING (movie_id, visible_from)
+      WHERE movie_facets.scope=? AND movies.hidden_from IS NULL AND json_array_length(movies.countries)>1`).all(scopeKey('', '中国'));
+    const update = db.prepare('UPDATE movies SET payload=?, countries=? WHERE movie_id=? AND visible_from=?');
+    const removeScope = db.prepare(`DELETE FROM movie_facets WHERE movie_id=? AND visible_from=? AND json_extract(scope, '$[1]')='中国'`);
+    for (const row of mixed) {
+      const item = JSON.parse(row.payload);
+      item.countries = quarkMovieProductionCountries(item.countries);
+      const countries = JSON.parse(row.countries).filter(country => country !== '中国');
+      update.run(JSON.stringify(item), JSON.stringify(countries), row.movie_id, row.visible_from);
+      removeScope.run(row.movie_id, row.visible_from);
+      requeue.run(row.movie_id, Number.MAX_SAFE_INTEGER);
+    }
+    writeMeta.run(COUNTRY_POLICY, '1');
+  });
 
   function loadOverlay(items) {
     if (items === overlay) return;

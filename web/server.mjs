@@ -21,6 +21,8 @@ import { createTranscoder, supportsDolbyMapping } from './lib/transcode.mjs';
 import { createAdMarkers } from './lib/ad-markers.mjs';
 import { createQuark } from './lib/quark.mjs';
 import { createOnlineSubtitleLookup } from './lib/quark-online-subtitles.mjs';
+import { createAssrtSubtitleLookup } from './lib/quark-assrt-subtitles.mjs';
+import { createOpenSubtitlesLookup } from './lib/quark-opensubtitles.mjs';
 import { createQuarkCatalog, validQuarkTitleId } from './lib/quark-catalog.mjs';
 import { createNetflixCatalog, normalizeExpandedTmdbMovie } from './lib/netflix-catalog.mjs';
 import { createQuarkExpandedStore } from './lib/quark-expanded-store.mjs';
@@ -96,13 +98,21 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const searchPool = quarkSearchPool ?? createQuarkSearchPool({ store, getSearchApi: async () => (await quarkService.settings()).searchApi, telegramSearch: createQuarkTelegramSearch({ resolveChannels: createQuarkChannelCatalog({ store }).resolve }), qasTelegramSearch, ...(process.env.QUARK_BROWSER_URL === 'http://quark-browser:3020' ? { renderSearch: createQuarkBrowserSearch() } : {}) });
   const qasTelegramConfigured = typeof qasTelegramSearch === 'function';
   const quarkStatus = result => ({ ...result, searchPool: searchPool.status(), ...(qasTelegramConfigured ? { qasTelegramConfigured: true } : {}) });
-  const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '', onlineSubtitleLookup: createOnlineSubtitleLookup() });
   let expanded;
   if (!quarkCatalog && (tmdbToken || existsSync(resolve(dataDir, 'quark-expanded.sqlite')))) {
     const index = createQuarkExpandedStore(dataDir);
     expanded = { index, importer: createQuarkExpandedImport({ store: index, token: tmdbToken, normalizeMovie: normalizeExpandedTmdbMovie }) };
   }
-  const cloudCatalog = quarkCatalog ?? createQuarkCatalog({ store, netflix: netflixCatalog ?? createNetflixCatalog({ token: tmdbToken, dataDir }), expanded });
+  const tmdbCatalog = quarkCatalog ? null : netflixCatalog ?? createNetflixCatalog({ token: tmdbToken, dataDir });
+  const cloudCatalog = quarkCatalog ?? createQuarkCatalog({ store, netflix: tmdbCatalog, expanded });
+  const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '',
+    onlineSubtitleLookup: createOnlineSubtitleLookup(), assrtSubtitleLookup: createAssrtSubtitleLookup(), openSubtitlesLookup: createOpenSubtitlesLookup(),
+    subtitleMetadata: async id => {
+      if (id.startsWith('tmdb:') && tmdbCatalog) {
+        try { return await tmdbCatalog.detail(id); } catch { /* 已收录的本地资料可用于检索。 */ }
+      }
+      return cloudCatalog.detail(id);
+    } });
   const cloudPosters = quarkPosters ?? createQuarkPosters({ catalog: cloudCatalog });
   const cloudMedia = quarkMedia ?? createQuarkMedia({ quark: quarkService, visible: category => ensureVisible(category), probeColor: input => transcodeService.inspectColor(input) });
   const salt = store.meta('password-salt') ?? randomBytes(16).toString('hex');

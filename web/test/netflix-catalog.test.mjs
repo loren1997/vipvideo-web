@@ -126,8 +126,10 @@ test('Netflix keeps future titles in its saved snapshot and shows them only afte
 
 test('Netflix country facets preserve source credits and respect Quark country buckets', async t => {
   const titles = [movie(1, { origin_country: ['HK'] }), movie(2, { origin_country: ['TW', 'BR'] }), movie(3, { origin_country: ['MO'] }),
-    movie(4, { origin_country: ['CN'] }), movie(5, { origin_country: ['FR', 'NZ'] }), movie(6, { origin_country: ['ZZ'] })];
-  const source = mockRequest({ countries: ['JP'], discover(url) {
+    movie(4, { origin_country: ['CN'] }), movie(5, { origin_country: ['FR', 'NZ'] }), movie(6, { origin_country: ['ZZ'] }),
+    movie(7, { title: '鬼影战士', origin_country: ['US'], production_countries: [{ iso_3166_1: 'US' }, { iso_3166_1: 'HK' }] }),
+    movie(8, { origin_country: ['HK'], production_countries: [{ iso_3166_1: 'US' }, { iso_3166_1: 'HK' }] })];
+  const source = mockRequest({ countries: ['HK'], discover(url) {
     return response(url, list(url.pathname.endsWith('/movie') ? titles : [], 1));
   } });
   const catalog = createNetflixCatalog({ token: TOKEN, now: () => NOW, request: source.request });
@@ -137,8 +139,11 @@ test('Netflix country facets preserve source credits and respect Quark country b
   const ids = result => result.items.map(item => item.tmdb.id).sort();
   const china = catalog.browse(query({ country: '台灣' }));
   assert.equal(china.country, '中国');
-  assert.deepEqual(ids(china), [1, 2, 3, 4]);
+  assert.deepEqual(ids(china), [1, 2, 3, 4, 8]);
   assert.deepEqual(new Set(china.items.find(item => item.tmdb.id === 2).countries), new Set(['中国台湾', '巴西']));
+  assert.deepEqual(ids(catalog.browse(query({ country: '美国' }))), [7, 8]);
+  assert.deepEqual(catalog.item('tmdb:movie:7').countries, ['美国']);
+  assert.deepEqual(catalog.item('tmdb:movie:7').availabilityRegions, ['HK']);
   assert.deepEqual(ids(catalog.browse(query({ country: '其他' }))), [2, 5]);
   assert.deepEqual(ids(catalog.browse(query({ country: 'FR' }))), [5]);
 });

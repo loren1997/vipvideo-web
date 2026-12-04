@@ -1978,7 +1978,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset) {
   };
   const request = async (url, { json = false, body, signal } = {}) => {
     const controller = new AbortController(), abort = () => controller.abort();
-    const timer = setTimeout(abort, body ? 25000 : 15000);
+    const timer = setTimeout(abort, body ? 45000 : 15000);
     if (!json && !signal) { current.subtitleRead?.abort(); current.subtitleRead = controller; }
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -2067,7 +2067,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset) {
       } catch { /* 在线匹配失败时仍可使用目录字幕。 */ }
       if (await loadDirectory(regular.length === 1 && !regular[0].language ? regular[0] : null) || !stillMatching()) return;
       switch (result?.status) {
-        case 'unconfigured': state.autoStatus = '未匹配到夸克目录中文字幕，可在资源设置配置 SubDL 在线字幕。'; break;
+        case 'unconfigured': state.autoStatus = '未匹配到夸克目录中文字幕，可在资源设置配置在线字幕源。'; break;
         case 'missing': state.autoStatus = '未找到匹配字幕，可从目录列表选择，或添加本机字幕。'; break;
         case 'ambiguous': state.autoStatus = '有多个在线字幕结果，请从目录列表选择，或添加本机字幕。'; break;
         default: state.autoStatus = '在线字幕暂时无法读取，可重试自动匹配，或添加本机字幕。';
@@ -3370,18 +3370,26 @@ function quarkSettingsPanel(stamp) {
   const dailyLabel = node('label', '每日最多转存次数'), dailyTransfers = node('input'); dailyTransfers.type = 'number'; dailyTransfers.min = '1'; dailyTransfers.max = '100'; dailyTransfers.step = '1'; dailyTransfers.required = true; dailyTransfers.value = '100'; dailyTransfers.setAttribute('aria-label', '每日最多转存次数'); dailyLabel.append(dailyTransfers); fields.append(dailyLabel);
   const searchLabel = node('label', '资源搜索接口（可选）'), search = node('input'); search.type = 'url'; search.placeholder = 'https://…'; search.setAttribute('aria-label', '夸克资源搜索接口'); searchLabel.append(search); fields.append(searchLabel);
   const cookieLabel = node('label', '官方网页登录 Cookie'), cookie = node('input'); cookie.type = 'password'; cookie.autocomplete = 'off'; cookie.placeholder = '留空保留已连接账号'; cookie.setAttribute('aria-label', '夸克账号 Cookie'); cookieLabel.append(cookie); fields.append(cookieLabel);
-  const subtitleLabel = node('label', 'SubDL API Key'), subtitleKey = node('input');
-  subtitleKey.type = 'password'; subtitleKey.autocomplete = 'off'; subtitleLabel.append(subtitleKey);
-  const clearSubtitleLabel = node('label', '清除 SubDL API Key', 'player-option'), clearSubtitleKey = node('input'); clearSubtitleKey.type = 'checkbox'; clearSubtitleLabel.hidden = true; clearSubtitleLabel.prepend(clearSubtitleKey);
-  clearSubtitleKey.addEventListener('change', () => { subtitleKey.disabled = clearSubtitleKey.checked; if (clearSubtitleKey.checked) subtitleKey.value = ''; });
-  fields.append(subtitleLabel, clearSubtitleLabel);
-  const subtitleHelp = node('p', '在线匹配字幕使用 SubDL，可选配置。', 'muted'), subtitleLink = node('a', '申请 SubDL API Key');
-  subtitleLink.href = 'https://subdl.com/panel/api'; subtitleLink.target = '_blank'; subtitleLink.rel = 'noopener noreferrer'; subtitleHelp.append(' ', subtitleLink);
+  const subtitleHelp = node('p', '配置任一字幕源后即可在线查找，多源会依次尝试。', 'muted');
+  const subtitleFields = [
+    ['ASSRT Token', 'assrtApiKey', 'assrtSubtitleProviderConfigured', 'https://secure.assrt.net/usercp.php'],
+    ['SubDL API Key', 'subtitleApiKey', 'subtitleProviderConfigured', 'https://subdl.com/panel/api'],
+    ['OpenSubtitles API Key', 'openSubtitlesApiKey', 'openSubtitlesProviderConfigured', 'https://www.opensubtitles.com/en/consumers'],
+  ].map(([label, field, configured, href]) => {
+    const keyLabel = node('label', label), input = node('input');
+    input.type = 'password'; input.autocomplete = 'off'; keyLabel.append(input);
+    const clearLabel = node('label', `清除 ${label}`, 'player-option'), clear = node('input');
+    clear.type = 'checkbox'; clearLabel.hidden = true; clearLabel.prepend(clear);
+    clear.addEventListener('change', () => { input.disabled = clear.checked; if (clear.checked) input.value = ''; });
+    fields.append(keyLabel, clearLabel);
+    subtitleHelp.append(' ', externalLink(`申请 ${label}`, href, 'text-link'));
+    return { field, configured, input, clear, clearLabel };
+  });
   panel.append(fields, node('p', '首次连接时，复制夸克官方网页文件列表请求 Request Headers 的 Cookie 完整值，支持 Cookie: 前缀。保存后清空此输入，账号凭证不会回填或包含在配置导出中。', 'muted'));
   panel.append(subtitleHelp);
   const actions = node('div', undefined, 'settings-actions'); panel.append(actions);
   const cleanupStatus = node('p', undefined, 'muted'); cleanupStatus.setAttribute('aria-live', 'polite'); panel.append(cleanupStatus);
-  const settingsInputs = [...Object.values(inputs), retention, dailyTransfers, search, cookie, subtitleKey, clearSubtitleKey];
+  const settingsInputs = [...Object.values(inputs), retention, dailyTransfers, search, cookie, ...subtitleFields.flatMap(({ input, clear }) => [input, clear])];
   for (const input of settingsInputs) input.disabled = true;
   let data = null, version = 0;
   const valid = request => stamp === routeVersion && panel.isConnected && request === version;
@@ -3389,8 +3397,10 @@ function quarkSettingsPanel(stamp) {
     data = next; for (const [key, input] of Object.entries(inputs)) input.checked = next[key] === true;
     for (const input of settingsInputs) input.disabled = false; save.disabled = false;
     retention.value = String(next.retentionDays ?? 7); dailyTransfers.value = String(next.maxDailyTransfers ?? 100); search.value = next.searchApi || '';
-    subtitleKey.placeholder = next.subtitleProviderConfigured ? '已配置，留空保留' : '选填，用于在线字幕匹配';
-    clearSubtitleLabel.hidden = !next.subtitleProviderConfigured; clearSubtitleKey.checked = false;
+    for (const { configured, input, clear, clearLabel } of subtitleFields) {
+      input.placeholder = next[configured] ? '已配置，留空保留' : '选填，用于在线字幕匹配';
+      clearLabel.hidden = !next[configured]; clear.checked = false;
+    }
     const count = Number.isFinite(next.managedFiles) ? next.managedFiles : Array.isArray(next.managedFiles) ? next.managedFiles.length : Number.isFinite(next.managedFiles?.total) ? next.managedFiles.total : null;
     status.textContent = `${next.account?.connected ? `已连接 · ${next.account.label || '夸克账号'}` : '尚未连接夸克账号'}${count !== null ? ` · 管理 ${count} 个文件` : ''} · 最近清理：${formatDate(next.lastCleanup)}${next.lastError ? ` · ${next.lastError}` : ''}`;
     searchStatus.hidden = !next.searchPool; searchStatus.textContent = next.searchPool ? `自动备用搜索接口：可用 ${next.searchPool.healthy} 个 / 待验证 ${next.searchPool.pending} 个 / 暂不可用 ${next.searchPool.suspended} 个` : '';
@@ -3407,9 +3417,11 @@ function quarkSettingsPanel(stamp) {
     if (!retention.reportValidity() || !dailyTransfers.reportValidity() || !search.reportValidity() || retention.value === '') return;
     const request = ++version; save.disabled = true;
     try {
-      const subtitleApiKey = clearSubtitleKey.checked ? '' : subtitleKey.value.trim() || undefined;
-      const next = await api('/api/quark/settings', { method: 'PUT', body: { ...Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.checked])), retentionDays: Number(retention.value), maxDailyTransfers: Number(dailyTransfers.value), searchApi: search.value.trim(), ...(cookie.value.trim() ? { cookie: cookie.value.trim() } : {}), subtitleApiKey }, timeoutMs: 35000 });
-      if (!valid(request)) return; cookie.value = ''; subtitleKey.value = ''; draw(next); notify('夸克设置已保存');
+      const subtitleKeys = Object.fromEntries(subtitleFields.map(({ field, input, clear }) => [field, clear.checked ? '' : input.value.trim() || undefined]));
+      const next = await api('/api/quark/settings', { method: 'PUT', body: { ...Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.checked])), retentionDays: Number(retention.value), maxDailyTransfers: Number(dailyTransfers.value), searchApi: search.value.trim(), ...(cookie.value.trim() ? { cookie: cookie.value.trim() } : {}), ...subtitleKeys }, timeoutMs: 35000 });
+      if (!valid(request)) return;
+      cookie.value = ''; for (const { input } of subtitleFields) input.value = '';
+      draw(next); notify('夸克设置已保存');
     } catch (error) { if (valid(request)) status.textContent = `夸克设置未保存：${error.message}`; }
     finally { if (valid(request)) save.disabled = false; }
   }, 'button primary small');

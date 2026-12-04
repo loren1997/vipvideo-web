@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { compareQuarkItems } from '../lib/catalog-filters.mjs';
 import { createQuarkExpandedStore } from '../lib/quark-expanded-store.mjs';
 
@@ -18,7 +19,8 @@ function fixture(t) {
     assert.ok(directory.startsWith(tmpdir() + sep) && basename(directory).startsWith('vipvideo-quark-expanded-'));
     rmSync(directory, { recursive: true, force: true });
   });
-  return () => {
+  return beforeOpen => {
+    beforeOpen?.(directory);
     const store = createQuarkExpandedStore(directory, { now: () => now });
     stores.push(store);
     return store;
@@ -65,6 +67,31 @@ test('expansion persists prioritized seeds, retries, finished IDs and numeric co
   assert.deepEqual(reopened.pending(10, now + 1500), [7, 9]);
   assert.deepEqual(reopened.pending(10, now + 2000), [7, 9, 11]);
   assert.deepEqual(reopened.status(), { total: 4, checked: 3, eligible: 1, updatedAt: now + 30 });
+});
+
+test('upgraded movie index rechecks mixed old China credits while retaining the catalogue', t => {
+  const open = fixture(t), store = open();
+  const ghost = movie(1562642, { title: '鬼影战士', countries: ['中国香港', '美国'] });
+  const hokum = movie(1430077, { title: '幽旅巫咒', countries: ['中国香港', '爱尔兰', '美国'], genres: ['恐怖'] });
+  const domestic = movie(3, { countries: ['中国台湾'] });
+  const coproduction = movie(4, { countries: ['中国香港', '加拿大'] });
+  for (const item of [ghost, hokum, domestic, coproduction]) store.finish(Number(item.id.split(':').at(-1)), item);
+  const reopened = open(directory => {
+    const db = new DatabaseSync(join(directory, 'quark-expanded.sqlite'));
+    try { db.prepare('DELETE FROM metadata WHERE key=?').run('tmdb-mixed-movie-production-country-v2'); }
+    finally { db.close(); }
+  });
+  assert.equal(reopened.status().eligible, 4);
+  assert.deepEqual(reopened.pending(10), [4, 1430077, 1562642]);
+  assert.deepEqual(reopened.get(1562642).countries, ['美国']);
+  assert.deepEqual(reopened.get(1430077).countries, ['爱尔兰', '美国']);
+  assert.deepEqual(reopened.page({ items: [], values: { country: '中国' } }).items, [domestic]);
+  assert.deepEqual(reopened.page({ items: [], values: { country: '中国', genre: '恐怖' } }).years, []);
+  assert.equal(reopened.page({ items: [], values: { country: '美国' } }).items.length, 2);
+  reopened.finish(4, coproduction);
+  const finallyReopened = open();
+  assert.deepEqual(finallyReopened.get(4), coproduction);
+  assert.equal(finallyReopened.page({ items: [], values: { country: '中国' } }).items.length, 2);
 });
 
 test('mixed movie pages use existing sort and filters and suppress verified legacy overlaps', t => {

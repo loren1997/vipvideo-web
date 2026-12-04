@@ -339,6 +339,50 @@ test('online subtitles infer legacy season and episode and reject a result after
   await assert.rejects(result, { status: 409 });
 });
 
+test('legacy movie metadata and encrypted credentials allow online subtitle sources to fall back independently', async t => {
+  const assrtKey = 'a'.repeat(32), openKey = 'synthetic-open-subtitles-key', attempts = [];
+  const movie = { ...detail, title: '火遮眼', year: '2026', type: 'movie', source: 'quark-library', id: 'tmdb:movie:1280738' };
+  const { service, options, state, metadata, connect, save } = await fixture(t, {
+    subtitleMetadata: async id => {
+      assert.equal(id, movie.id);
+      return { ...movie, imdbId: 'tt33311069', englishTitle: 'The Furious', subtitleYears: ['2025', '2026'] };
+    },
+    assrtSubtitleLookup: async (info, { apiKey }) => {
+      attempts.push(['ASSRT', apiKey, info]);
+      return { status: 'missing' };
+    },
+    onlineSubtitleLookup: async () => { attempts.push(['SubDL']); return { status: 'unavailable' }; },
+    openSubtitlesLookup: async (info, { apiKey }) => {
+      attempts.push(['OpenSubtitles', apiKey, info]);
+      return { status: 'found', subtitle: { name: 'OpenSubtitles 简体中文.srt', type: 'srt', content: SRT } };
+    },
+  });
+  await connect({ assrtApiKey: assrtKey, subtitleApiKey: 'synthetic-subdl-key', openSubtitlesApiKey: openKey });
+  state.source = [sourceVideo('furious', '火遮眼.2026.2160p.MA.WEB-DL.H265.mkv')];
+  const saved = await save(movie);
+  assert.equal(saved.status, 'ready');
+  await service.stop();
+  const registry = JSON.parse(metadata.get('quark-registry-v1'));
+  delete registry.assets[0].subtitleContext;
+  metadata.set('quark-registry-v1', JSON.stringify(registry));
+  const restored = createQuark(options); t.after(() => restored.stop());
+  const settings = await restored.settings();
+  assert.equal(settings.assrtSubtitleProviderConfigured, true);
+  assert.equal(settings.openSubtitlesProviderConfigured, true);
+  assert.doesNotMatch(metadata.get('quark-settings-v1'), new RegExp(`${assrtKey}|${openKey}`));
+  const result = await restored.onlineSubtitle(saved.assetId);
+  assert.equal(result.status, 'found');
+  assert.equal(result.subtitle.name, 'OpenSubtitles 简体中文.srt');
+  assert.deepEqual(attempts.map(call => call[0]), ['ASSRT', 'SubDL', 'OpenSubtitles']);
+  assert.deepEqual(attempts[0].slice(1), [assrtKey, { title: '火遮眼', aliases: ['The Furious'], year: '2026', series: false,
+    tmdbId: 1280738, imdbId: 'tt33311069', years: ['2025', '2026'], releaseName: state.source[0].file_name }]);
+  assert.deepEqual(attempts[2].slice(1), [openKey, attempts[0][2]]);
+  const cleared = await restored.configure({ assrtApiKey: '' });
+  assert.equal(cleared.assrtSubtitleProviderConfigured, false);
+  assert.equal(cleared.openSubtitlesProviderConfigured, true);
+  assert.equal(cleared.subtitleProviderConfigured, true);
+});
+
 test('a standard selected-directory share reaches the tenth nested title and saves only the chosen video with its ASS sidecar', async t => {
   const { service, state, connect } = await fixture(t); await connect(); state.sourceTree = true;
   const wrapper = 'c'.repeat(32), target = 'e20b58b5eb2149adb4628ef1d33f195a', base = 'https://pan.quark.cn/s/10109ef3e449';
