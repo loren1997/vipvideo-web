@@ -1351,6 +1351,7 @@ try {
           variety: { state: 'retrying' }, 'motion-comic': { state: 'ready', updatedAt },
         } },
         netflix: { configured: true, syncing: true, completed: 3, total: 17 },
+        expanded: { configured: true, syncing: true, total: 1282207, checked: 1200, eligible: 884 },
       };
       let statusReads = 0, failed = false;
       await p.route('**/api/quark/library/status', route => {
@@ -1390,6 +1391,8 @@ try {
       await panel.getByRole('heading', { name: '豆瓣目录', exact: true }).waitFor();
       await panel.getByRole('heading', { name: '奈飞片库（TMDB / JustWatch）', exact: true }).waitFor();
       await panel.getByText(/已完成 3\/17 个地区/).waitFor();
+      await panel.getByRole('heading', { name: '全球电影目录（TMDB）', exact: true }).waitFor();
+      await panel.getByText(/已检查 1,200\/1,282,207 条候选.*资料齐全 884 部/).waitFor();
       const category = name => panel.getByRole('listitem').filter({ hasText: name });
       assert.match(await category('电影').innerText(), /1,234 部\s+已就绪/);
       assert.match(await category('电视剧').innerText(), /正在收录/);
@@ -1399,9 +1402,11 @@ try {
       status.douban.syncing = false;
       status.douban.categories.tv = { state: 'ready', updatedAt };
       Object.assign(status.netflix, { syncing: false, completed: 17, updatedAt });
+      Object.assign(status.expanded, { checked: 1234, eligible: 912 });
       await p.clock.fastForward(15000);
       await until(() => category('电视剧').innerText().then(value => value.includes('已就绪')), '资源设置轮询后显示豆瓣完成状态');
       await panel.getByText(/已完成 17\/17 个地区.*上次完成同步/).waitFor();
+      await panel.getByText(/已检查 1,234\/1,282,207 条候选.*资料齐全 912 部/).waitFor();
       assert.match(await category('电视剧').innerText(), /上次检查/);
 
       await p.locator('nav a[href="#home"]').click();

@@ -76,7 +76,7 @@ function itemOf(summary, regions) {
   return { source: 'quark-library', id, key: `quark-library:${id}`, title, originalTitle, aliases: originalTitle && originalTitle !== title ? [originalTitle] : [],
     type, typeName, category, ...(type === 'series' ? catalogSeason(title) : undefined), language: summary.original_language, year: summary.year, releaseDate,
     releaseStatus: summary.unreleased ? 'upcoming' : 'released', countries: normalizeCountries(summary.origin_country),
-    genres, netflix: true, availabilityRegions: regions,
+    genres, ...(regions ? { netflix: true, availabilityRegions: regions } : {}),
     poster: summary.poster_path ? `https://image.tmdb.org/t/p/w342${summary.poster_path}` : '',
     tmdb: { id: externalId, score: summary.vote_average, votes: summary.vote_count, popularity: summary.popularity, url: `https://www.themoviedb.org/${kind}/${externalId}`, attribution: 'TMDB' },
   };
@@ -138,6 +138,29 @@ function episodesOf(kind, raw) {
   }
   return [...seasons].sort((a, b) => a[0] - b[0]).flatMap(([season, { count, year }]) =>
     Array.from({ length: count }, (_, index) => ({ name: `第${season}季 第${index + 1}集`, season, ...(year ? { seasonYear: year } : {}) })));
+}
+
+function describeItem(item, raw, episodes) {
+  const overview = text(raw.overview, 1600), chinese = /\p{Script=Han}/u.test(overview);
+  return Object.assign(item, { description: chinese ? overview : '暂无中文剧情简介。', descriptionLanguage: chinese ? 'zh' : 'unavailable',
+    ...(!chinese && overview ? { originalDescription: overview } : {}), episodeCount: episodes.length,
+    lines: [{ name: '夸克网盘', episodes }], errors: [], stale: false });
+}
+
+export function normalizeExpandedTmdbMovie(raw, now = Date.now()) {
+  if (text(raw?.status, 32).toLowerCase() !== 'released' || raw.video === true || !date(raw.release_date)) return null;
+  // IMDb classifies theatrical and made-for-video films under 45 minutes as shorts.
+  if (Number.isFinite(raw.runtime) && raw.runtime > 0 && raw.runtime < 45) return null;
+  const keywords = raw.keywords?.keywords;
+  if (Array.isArray(keywords) && normalizeQuarkSourceGenres(keywords.map(keyword => keyword?.name)).includes('短片')) return null;
+  const summary = summarize(raw, 'movie');
+  if (!summary?.poster_path) return null;
+  const production = Array.isArray(raw.production_countries) ? raw.production_countries : [];
+  const item = itemOf({ ...summary, origin_country: regionCodes(production.map(country => country?.iso_3166_1)) });
+  if (!item.countries.length || !item.genres.length || !matchesQuarkCategory(item, 'movie') || !isQuarkReleased(item, now)) return null;
+  // Use the same 0–10 range as the other catalogue sources while preserving TMDB's order.
+  if (summary.popularity !== undefined) item.catalogPopularity = 10 * (summary.popularity / (1 + summary.popularity));
+  return describeItem(item, raw, episodesOf('movie', raw));
 }
 
 export function createNetflixCatalog({ token, request = networkRequest, now = Date.now, dataDir } = {}) {
@@ -437,11 +460,8 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         }
         if (!isQuarkReleased(item, now())) item.releaseStatus = 'upcoming';
         item.language ||= listed?.language || '';
-        const episodes = episodesOf(kind, raw);
-        const overview = text(raw.overview, 1600), chinese = /\p{Script=Han}/u.test(overview);
-        Object.assign(item, { netflix: !!listed, description: chinese ? overview : '暂无中文剧情简介。', descriptionLanguage: chinese ? 'zh' : 'unavailable',
-          ...(!chinese && overview ? { originalDescription: overview } : {}), episodeCount: episodes.length,
-          lines: [{ name: '夸克网盘', episodes }], errors: [], stale: false });
+        item.netflix = !!listed;
+        describeItem(item, raw, episodesOf(kind, raw));
         details.delete(id);
         details.set(id, { at: now(), item });
         if (details.size > 256) details.delete(details.keys().next().value);

@@ -166,7 +166,7 @@ function countReleaseCards(items, category) {
   return count;
 }
 
-export function createQuarkCatalog({ store, request = networkRequest, now = Date.now, netflix } = {}) {
+export function createQuarkCatalog({ store, request = networkRequest, now = Date.now, netflix, expanded } = {}) {
   if (!store?.meta || !store?.setMeta) throw new Error('夸克影院需要 SQLite 存储');
   const pages = new Map(), subjects = new Map(), flights = new Map(), controllers = new Set(), waiting = [], failures = new Map();
   const releaseIndexes = new Map(), storedReleaseIndexes = new Map(), releaseJobs = new Map(), releaseViews = new Map();
@@ -651,11 +651,12 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     const key = JSON.stringify([category, genre, year, country, subtitles, ids, sort, snapshot]);
     let view = releaseViews.get(revision);
     if (revision && view?.key !== key) throw failure('上映时间目录已刷新，请重新打开列表。', 409);
+    const expandedThrough = view ? view.expandedThrough : snapshot && category === 'movie' && subtitles === 'all' ? expanded?.index.watermark() : undefined;
     const douban = subtitles === 'all' && supportsDoubanGenre(genre);
     const source = !view && douban ? releaseIndex(snapshot ? { category, genre: '', year: '', country: '' } : values) : undefined;
-    if (source && !source.index) return { ...values, subtitles, indexing: true, ...(!source.job ? { queued: true } : {}), items: [], hasMore: false,
+    if (source && !source.index && !expandedThrough) return { ...values, subtitles, indexing: true, ...(!source.job ? { queued: true } : {}), items: [], hasMore: false,
       facets: { genres: quarkGenreFacets(category), countries: [...QUARK_COUNTRIES] } };
-    const scopeEnabled = view ? view.scopeEnabled : snapshot && douban && Boolean(genre || year || doubanCountryTag(country)) && !(source.index.partial && !source.index.items.length);
+    const scopeEnabled = view ? view.scopeEnabled : snapshot && Boolean(source?.index) && Boolean(genre || year || doubanCountryTag(country)) && !(source.index.partial && !source.index.items.length);
     const scope = scopeEnabled ? releaseIndex(values, undefined, sort === 'score' ? 'score' : 'release-score') : undefined;
     const scopePending = Boolean(scope && (!scope.index || scope.job));
     if (!view) {
@@ -663,7 +664,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       const feeds = [];
       if (subtitles !== 'all') feeds.push(await confirmedSubtitles(ids, values));
       else {
-        if (source) {
+        if (source?.index) {
           const { index } = source;
           const errors = [...(index.errors || [])];
           if (index.retryAt) errors.push('豆瓣目录暂未能完整刷新，已显示可用片目。');
@@ -692,7 +693,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           && (category !== 'anime' || !comicIds.has(item.id) && !learnedComicFamilies.has(motionComicSeriesKey(item.title))))
         .sort((a, b) => compareQuarkItems(a, b, sort) || a.id.localeCompare(b.id));
       const facet = name => [...new Set(feeds.flatMap(feed => feed.facets?.[name] || []))];
-      view = { key, items, scopeEnabled, scopeIndex: scope?.index, incomplete: feeds.some(feed => feed.incomplete), unavailable: !items.length && feeds.some(feed => feed.unavailable), errors: [...new Set(feeds.flatMap(feed => feed.errors || []))],
+      view = { key, items, expandedThrough, scopeEnabled, scopeIndex: scope?.index, incomplete: feeds.some(feed => feed.incomplete), unavailable: !items.length && feeds.some(feed => feed.unavailable), errors: [...new Set(feeds.flatMap(feed => feed.errors || []))],
         facets: { genres: quarkGenreFacets(category, [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])]), years: facet('years').sort().reverse(), countries: [...QUARK_COUNTRIES] } };
       revision = randomUUID();
     }
@@ -700,14 +701,18 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     const scopeUpdated = Boolean(scope?.index && !scopePending && scope.index !== view.scopeIndex && (!scope.index.retryAt || !view.scopeIndex && scope.index.items.length));
     if (statusOnly) return { catalogRevision: revision, scopePending, scopeUpdated };
     const start = (page - 1) * RELEASE_PAGE_SIZE;
-    const items = view.items.slice(start, start + RELEASE_PAGE_SIZE).map(item => ({ ...item, netflix: item.netflix === true || netflix?.matchesTitle?.(item) === true,
+    const indexed = expandedThrough ? expanded.index.page({ items: view.items, values, watermark: expandedThrough }) : undefined;
+    const items = (indexed?.items ?? view.items.slice(start, start + RELEASE_PAGE_SIZE)).map(item => ({ ...item, netflix: item.netflix === true || netflix?.matchesTitle?.(item) === true,
       subtitleStatus: coverage.get(item.id) || 'unknown', catalogOrder: quarkItemOrder(item, sort) }));
     const sortLabel = sort === 'release' ? '按片库上映时间从新到旧，缺少日期的片目按年份排列' : sort === 'latest-hot' ? SORTS[sort][1]
       : sort === 'score' ? '豆瓣高分优先，未收录豆瓣评分的影片排在后面' : '按片库热度排序';
-    return { ...values, subtitles, catalogRevision: revision, items, hasMore: start + RELEASE_PAGE_SIZE < view.items.length,
-      ...(scope ? { scopePending, scopeUpdated } : {}), errors: view.errors, incomplete: view.incomplete, unavailable: view.unavailable && !scopePending, facets: view.facets,
+    const facets = indexed?.years?.length ? { ...view.facets, years: [...new Set([...view.facets.years, ...indexed.years])].sort().reverse() } : view.facets;
+    return { ...values, subtitles, catalogRevision: revision, items, hasMore: indexed?.hasMore ?? start + RELEASE_PAGE_SIZE < view.items.length,
+      ...(scope ? { scopePending, scopeUpdated } : {}), errors: view.errors, incomplete: view.incomplete, unavailable: !items.length && view.unavailable && !scopePending, facets,
       sortLabel };
   }
+
+  const expandedItem = value => value.startsWith('tmdb:movie:') && expanded?.index.get(Number(value.slice(11)));
 
   const catalog = {
     status() {
@@ -731,13 +736,15 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       }
       for (const item of netflixRows) if (Object.hasOwn(rows, item.category)) collect(item, item.category);
       const counts = Object.fromEntries(categories.map(category => [category, countReleaseCards(rows[category], category)]));
+      if (expanded) counts.movie += expanded.index.additionalCount(rows.movie);
       return { total: Object.values(counts).reduce((sum, count) => sum + count, 0), counts,
-        douban: { syncing: !!warmJob || releaseJobs.size > 0, categories: doubanCategories, ...(warmNextAt !== undefined ? { nextAt: warmNextAt } : {}) }, netflix: netflixStatus };
+        douban: { syncing: !!warmJob || releaseJobs.size > 0, categories: doubanCategories, ...(warmNextAt !== undefined ? { nextAt: warmNextAt } : {}) }, netflix: netflixStatus,
+        ...(expanded ? { expanded: { ...expanded.index.status(), ...expanded.importer.status() } } : {}) };
     },
 
     poster(value) {
       if (stopped) return undefined;
-      if (isNetflixId(value)) return netflix?.poster?.(value);
+      if (isNetflixId(value)) return netflix?.poster?.(value) || expandedItem(value)?.poster;
       const id = idOf(value);
       if (!id) return undefined;
       return cachedSubject(id)?.item.poster || undefined;
@@ -1009,6 +1016,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     async detail(value) {
       if (stopped) throw failure('夸克影院已停止', 503);
       if (isNetflixId(value)) {
+        const item = expandedItem(value);
+        if (item) return { ...item, netflix: netflix?.matchesTitle?.(item) === true || netflix?.item?.(value)?.netflix === true, errors: [], stale: false };
         if (!netflix) throw failure('奈飞片库未配置', 503);
         return netflix.detail(value);
       }
@@ -1052,6 +1061,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
 
     start() {
       if (stopped || warmTimer || warmJob) return warmJob;
+      expanded?.importer.start();
       warmNextAt = undefined;
       warmJob = (async () => {
         const categories = new Set(Object.keys(CATEGORY_NAME));
@@ -1090,7 +1100,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       clearTimeout(warmTimer);
       warmNextAt = undefined;
       for (const controller of controllers) controller.abort(failure('夸克影院已停止', 503));
-      await Promise.allSettled([...flights.values(), ...releaseJobs.values(), netflix?.stop?.(), warmJob]);
+      await Promise.allSettled([...flights.values(), ...releaseJobs.values(), netflix?.stop?.(), expanded?.importer.stop(), warmJob]);
+      expanded?.index.close();
     },
   };
   return catalog;

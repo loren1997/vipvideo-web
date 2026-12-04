@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
-import { createReadStream, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { stat, readFile } from 'node:fs/promises';
 import { gzip as gzipCallback } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -21,7 +21,9 @@ import { createTranscoder, supportsDolbyMapping } from './lib/transcode.mjs';
 import { createAdMarkers } from './lib/ad-markers.mjs';
 import { createQuark } from './lib/quark.mjs';
 import { createQuarkCatalog, validQuarkTitleId } from './lib/quark-catalog.mjs';
-import { createNetflixCatalog } from './lib/netflix-catalog.mjs';
+import { createNetflixCatalog, normalizeExpandedTmdbMovie } from './lib/netflix-catalog.mjs';
+import { createQuarkExpandedStore } from './lib/quark-expanded-store.mjs';
+import { createQuarkExpandedImport } from './lib/quark-expanded-import.mjs';
 import { createQuarkPosters } from './lib/quark-posters.mjs';
 import { createQuarkSearchPool } from './lib/quark-search-pool.mjs';
 import { createQuarkBrowserSearch } from './lib/quark-browser-client.mjs';
@@ -94,7 +96,12 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const qasTelegramConfigured = typeof qasTelegramSearch === 'function';
   const quarkStatus = result => ({ ...result, searchPool: searchPool.status(), ...(qasTelegramConfigured ? { qasTelegramConfigured: true } : {}) });
   const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '' });
-  const cloudCatalog = quarkCatalog ?? createQuarkCatalog({ store, netflix: netflixCatalog ?? createNetflixCatalog({ token: tmdbToken, dataDir }) });
+  let expanded;
+  if (!quarkCatalog && (tmdbToken || existsSync(resolve(dataDir, 'quark-expanded.sqlite')))) {
+    const index = createQuarkExpandedStore(dataDir);
+    expanded = { index, importer: createQuarkExpandedImport({ store: index, token: tmdbToken, normalizeMovie: normalizeExpandedTmdbMovie }) };
+  }
+  const cloudCatalog = quarkCatalog ?? createQuarkCatalog({ store, netflix: netflixCatalog ?? createNetflixCatalog({ token: tmdbToken, dataDir }), expanded });
   const cloudPosters = quarkPosters ?? createQuarkPosters({ catalog: cloudCatalog });
   const cloudMedia = quarkMedia ?? createQuarkMedia({ quark: quarkService, visible: category => ensureVisible(category), probeColor: input => transcodeService.inspectColor(input) });
   const salt = store.meta('password-salt') ?? randomBytes(16).toString('hex');

@@ -69,3 +69,42 @@ test('catalogue status reports waiting, indexing, ready and retrying with the la
   assert.equal(catalog.status().total, 1);
   assert.equal(requests, 2);
 });
+
+test('expanded movies share the existing browse revision, detail and status routes', async t => {
+  const local = raw('tmdb:movie:22', { poster: 'https://image.tmdb.org/t/p/w342/example.jpg' });
+  let highwater = 4;
+  const pages = [];
+  const expanded = {
+    index: {
+      watermark: () => highwater,
+      status: () => ({ total: 30, checked: 5, eligible: 1 }),
+      additionalCount: movies => { assert.deepEqual(movies.map(item => item.id), ['1']); return 1; },
+      page: ({ items, values, watermark }) => {
+        pages.push({ page: values.page, watermark });
+        assert.deepEqual(items.map(item => item.id), ['1']);
+        return { items: [local], hasMore: values.page === 1, years: ['2025'] };
+      },
+      get: id => id === 22 ? local : undefined,
+      close() {},
+    },
+    importer: { status: () => ({ configured: true, syncing: true }), stop() {} },
+  };
+  const legacy = JSON.stringify({ at: NOW - 3000, items: [raw(1)] });
+  const catalog = createQuarkCatalog({ now: () => NOW, expanded,
+    store: { meta: key => key === 'quark-release-douban-v1:movie' ? legacy : undefined, setMeta: () => assert.fail('index reads do not rewrite the catalogue') },
+    request: () => assert.fail('expanded index reads do not reach remote sources'),
+  });
+  t.after(() => catalog.stop());
+  assert.equal(catalog.status().total, 2);
+  assert.deepEqual(catalog.status().expanded, { total: 30, checked: 5, eligible: 1, configured: true, syncing: true });
+  const options = { snapshot: '1', category: 'movie', sort: 'release' };
+  const first = await catalog.browseCombined(options);
+  assert.equal(first.items[0].id, local.id);
+  assert.equal(first.items[0].netflix, false);
+  assert.equal(first.hasMore, true);
+  highwater = 8;
+  await catalog.browseCombined({ ...options, page: '2', catalogRevision: first.catalogRevision });
+  assert.deepEqual(pages, [{ page: 1, watermark: 4 }, { page: 2, watermark: 4 }]);
+  assert.equal(catalog.poster(local.id), local.poster);
+  assert.equal((await catalog.detail(local.id)).netflix, false);
+});

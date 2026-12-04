@@ -19,6 +19,12 @@
 
 海报通过本应用的已登记影片 ID 读取。服务端按目录来源校验豆瓣或 TMDB 图片主机、图片格式和大小，并限制缓存与并发。简介优先中文，缺少中文时显示提示，外语原文默认折叠。
 
+## 全球电影目录
+
+配置下方的 TMDB API Read Access Token 后，夸克影院会在后台读取 [TMDB 每日电影 ID 清单](https://developer.themoviedb.org/docs/daily-id-exports)，分批核实片目信息。核实为已上映且具备片名、上映日期、制作国家、类型和海报的电影会进入本地目录。候选数、检查进度和资料齐全的数量可在「资源设置 → 夸克片库收录进度」查看。
+
+目录索引保存在现有数据卷的 `quark-expanded.sqlite`。首次整理可持续多天，期间可以浏览已收录片目。后续添加新候选，并按 [TMDB 变更记录](https://developer.themoviedb.org/reference/changes-movie-list)复查已检查的影片。
+
 ## 奈飞跨地区片库
 
 奈飞筛选按 [TMDB 支持的上架地区](https://developer.themoviedb.org/reference/watch-providers-available-regions) 合并 JustWatch 提供的奈飞片目。电影和剧集按 TMDB 标识去重。制片国家／地区是影片资料，界面显示的数据覆盖地区数对应同步所用的上架地区。片库随来源的覆盖范围和更新时间变化。

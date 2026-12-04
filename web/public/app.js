@@ -236,7 +236,7 @@ function watchQuarkCatalogStatus(valid, draw) {
     if (!current()) return;
     const signature = JSON.stringify([last, available]);
     if (signature !== previous) { previous = signature; draw(last, !available); }
-    const active = available && (last.douban?.syncing || last.netflix?.syncing);
+    const active = available && (last.douban?.syncing || last.netflix?.syncing || last.expanded?.syncing);
     timer = setTimeout(refresh, active ? 15000 : 60000);
   }
   void refresh();
@@ -3181,7 +3181,7 @@ function quarkCatalogStatusPanel() {
     const ready = categories.filter(([key]) => douban.categories?.[key]?.state === 'ready' || douban.categories?.[key]?.updatedAt).length;
     const schedule = [douban.syncing && '正在收录', `已就绪 ${ready}/${categories.length} 个分类`, douban.nextAt && `下次检查 ${formatDate(douban.nextAt)}`];
     status.append(node('h3', '豆瓣目录'), node('p', schedule.filter(Boolean).join(' · '), 'maintenance-summary'),
-      node('p', '分类数量包含豆瓣和奈飞片库，状态与检查时间对应豆瓣目录。', 'maintenance-summary'));
+      node('p', '分类数量包含本地所有来源，状态与检查时间对应豆瓣目录。', 'maintenance-summary'));
     const list = node('ul', undefined, 'maintenance-list quark-status-list');
     for (const [key, title] of categories) {
       const { state, updatedAt } = douban.categories?.[key] || {};
@@ -3200,6 +3200,16 @@ function quarkCatalogStatusPanel() {
     const progress = [netflixState, regions, netflix.updatedAt && `上次完成同步 ${formatDate(netflix.updatedAt)}`];
     status.append(node('p', progress.filter(Boolean).join(' · '), 'maintenance-summary'));
     if (netflix.error) status.append(node('p', netflix.error, 'maintenance-error'));
+    const expanded = data.expanded;
+    if (expanded) {
+      status.append(node('h3', '全球电影目录（TMDB）'));
+      const state = !expanded.configured ? '尚未配置 TMDB' : expanded.error ? '等待重试' : expanded.syncing ? '正在核实资料' : expanded.updatedAt ? '已检查候选' : '等待首次同步';
+      const checks = expanded.total > 0 && `已检查 ${catalogCount(expanded.checked)}/${catalogCount(expanded.total)} 条候选`;
+      const approved = `资料齐全 ${catalogCount(expanded.eligible)} 部`;
+      const next = expanded.nextAt && `下次检查 ${formatDate(expanded.nextAt)}`;
+      status.append(node('p', [state, checks, approved, next].filter(Boolean).join(' · '), 'maintenance-summary'));
+      if (expanded.error) status.append(node('p', expanded.error, 'maintenance-error'));
+    }
   }
   return { panel, draw };
 }
