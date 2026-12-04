@@ -117,9 +117,10 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
             method, agent: (fresh ? retryAgents : agents)[url.protocol], validatedAddress: addressKey, signal,
             autoSelectFamily: candidates.length > 1,
             headers: attemptHeaders,
-            // 只向原生拨号器提供已验证候选，避免再次 DNS 解析产生重绑定。
+            // 只返回已验证的候选地址，等 TLS 套接字完成初始化后再开始拨号。
             lookup: (_host, options, callback) => options.all
-              ? callback(null, candidates) : callback(null, selected.address, selected.family),
+              ? process.nextTick(callback, null, candidates)
+              : process.nextTick(callback, null, selected.address, selected.family),
           }, response => {
             received = true;
             response.setTimeout?.(timeout, () => response.destroy(sourceTimeout('body', 'body', connectionAttempts())));

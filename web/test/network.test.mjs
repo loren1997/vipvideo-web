@@ -32,6 +32,15 @@ test('address fallback uses at most two distinct public candidates and isolates 
   const calls = [], url = 'https://cdn.example/video', request = createRequest({ lookup: async () => records, httpsRequest: transport({ [url]: () => response('ok') }, calls) });
   await readText(await request(url, { addressFallback: true }));
   assert.deepEqual(calls[0].addresses, [{ address: '8.8.8.8', family: 4 }, { address: '1.1.1.1', family: 4 }]);
+  const pinned = await Promise.all([false, true].map(all => new Promise(resolve => {
+    let returned = false;
+    calls[0].options.lookup('cdn.example', { all }, (...args) => resolve({ returned, args }));
+    returned = true;
+  })));
+  assert.deepEqual(pinned, [
+    { returned: true, args: [null, '8.8.8.8', 4] },
+    { returned: true, args: [null, calls[0].addresses] },
+  ]);
   assert.equal(calls[0].options.autoSelectFamily, true);
   const firstKey = calls[0].options.agent.getName(calls[0].options);
   records = [{ address: '8.8.8.8', family: 4 }, { address: '9.9.9.9', family: 4 }];
