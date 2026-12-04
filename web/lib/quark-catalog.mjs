@@ -131,14 +131,48 @@ function mergeReleaseItem(previous, item) {
 }
 
 const releaseCatalogueYear = item => item.year || item.releaseDate?.slice(0, 4) || '';
+const releaseCategoryKey = category => JSON.stringify([category, '', '', '']);
+const releaseStorageKey = category => `quark-release-douban-v1:${category}`;
+
+function countReleaseCards(items, category) {
+  const groupSeries = category === 'anime' || category === 'motion-comic';
+  const ids = new Set(), titles = new Map(), cards = new Set();
+  const folded = value => (value || '').normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+  let count = 0;
+  for (const item of items) {
+    if (ids.has(item.id)) continue;
+    ids.add(item.id);
+    const title = folded(item.title), year = releaseCatalogueYear(item);
+    const identity = title && /^\d{4}$/.test(year) && item.type ? JSON.stringify([title, year, item.type]) : '';
+    if (identity) {
+      const source = isNetflixId(item.id), original = folded(item.originalTitle);
+      const matches = titles.get(identity) || [];
+      if (matches.some(other => other.source !== source && (!other.original || !original || other.original === original))) continue;
+      matches.push({ source, original });
+      titles.set(identity, matches);
+    }
+    if (groupSeries) {
+      const duplicate = identity && JSON.stringify([identity, item.seriesKey || folded(item.originalTitle || item.title)]);
+      if (duplicate && cards.has(duplicate)) continue;
+      if (duplicate) cards.add(duplicate);
+      if (item.type === 'series' && item.seriesKey && item.seasonLabel) {
+        const series = `series:${item.seriesKey}`;
+        if (cards.has(series)) continue;
+        cards.add(series);
+      }
+    }
+    count++;
+  }
+  return count;
+}
 
 export function createQuarkCatalog({ store, request = networkRequest, now = Date.now, netflix } = {}) {
   if (!store?.meta || !store?.setMeta) throw new Error('夸克影院需要 SQLite 存储');
   const pages = new Map(), subjects = new Map(), flights = new Map(), controllers = new Set(), waiting = [], failures = new Map();
-  const releaseIndexes = new Map(), releaseJobs = new Map(), releaseViews = new Map();
+  const releaseIndexes = new Map(), storedReleaseIndexes = new Map(), releaseJobs = new Map(), releaseViews = new Map();
   const learnedComicFamilies = new Set(), checkedComicTags = new Map(), comicDiscoveryUntil = new Map();
   let active = 0, stopped = false;
-  let warmTimer, warmJob;
+  let warmTimer, warmJob, warmNextAt;
   let comicIds = new Set(), shortComicItems = [], shortComicFamilies = new Set(), comicIndexUntil = -Infinity;
   const saved = store.meta(CACHE_KEY);
   if (typeof saved === 'string' && saved.length <= 2 * 1024 * 1024) {
@@ -469,38 +503,48 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     } while (Buffer.byteLength(saved) > RELEASE_INDEX_BYTES);
     retain(releaseIndexes, key, index, 20);
     if (saved) {
-      try { store.setMeta(storageKey, saved); }
+      try {
+        store.setMeta(storageKey, saved);
+        storedReleaseIndexes.set(storageKey, index);
+      }
       catch (error) { console.warn('夸克影院上映时间目录缓存无法保存', error.message); }
     }
     return index;
   }
 
+  function readStoredReleaseIndex(category) {
+    const storageKey = releaseStorageKey(category);
+    if (storedReleaseIndexes.has(storageKey)) return storedReleaseIndexes.get(storageKey);
+    const raw = store.meta(storageKey);
+    let index;
+    try {
+      const at = now();
+      const saved = typeof raw === 'string' && Buffer.byteLength(raw) <= RELEASE_INDEX_BYTES ? JSON.parse(raw) : null;
+      if (Number.isFinite(saved?.at) && saved.at <= at && Array.isArray(saved.items) && saved.items.length <= RELEASE_INDEX_ROWS) {
+        const items = saved.items.map(item => restoreItem(item, at, 13)).filter(item => item && matchesQuarkCategory(item, category));
+        const errors = Array.isArray(saved.errors) ? saved.errors.slice(0, 8).map(error => text(error, 200)).filter(Boolean) : [];
+        index = { at: saved.at, items, errors, facets: { years: [...new Set(items.map(item => item.year).filter(Boolean))].sort().reverse() } };
+      }
+    } catch { console.warn('夸克影院上映时间目录缓存无法读取'); }
+    storedReleaseIndexes.set(storageKey, index);
+    return index;
+  }
+
   function archiveReleaseScope(category, items) {
-    const key = JSON.stringify([category, '', '', '']);
+    const key = releaseCategoryKey(category);
     const index = releaseIndexes.get(key);
     if (!index || index.partial || !items.length) return;
     const rows = new Map(index.items.map(item => [item.id, item]));
     collectReleaseRows(rows, items, false);
-    saveReleaseIndex(key, `quark-release-douban-v1:${category}`, { ...index, items: [...rows.values()] });
+    saveReleaseIndex(key, releaseStorageKey(category), { ...index, items: [...rows.values()] });
   }
 
   function releaseIndex(values, warm, scopeSort = 'release-score') {
     const { category, genre, year } = values;
     const country = doubanCountryTag(values.country);
     const key = JSON.stringify([category, genre, year, country, ...(scopeSort === 'score' ? [scopeSort] : [])]);
-    const storageKey = !genre && !year && !country && `quark-release-douban-v1:${category}`;
-    let previous = releaseIndexes.get(key);
-    if (!previous && storageKey) {
-      const raw = store.meta(storageKey);
-      try {
-        const saved = typeof raw === 'string' && Buffer.byteLength(raw) <= RELEASE_INDEX_BYTES ? JSON.parse(raw) : null;
-        if (Number.isFinite(saved?.at) && saved.at <= now() && Array.isArray(saved.items) && saved.items.length <= RELEASE_INDEX_ROWS) {
-          const items = saved.items.map(item => restoreItem(item, now(), 13)).filter(item => item && matchesQuarkCategory(item, category));
-          const errors = Array.isArray(saved.errors) ? saved.errors.slice(0, 8).map(error => text(error, 200)).filter(Boolean) : [];
-          previous = { at: saved.at, items, errors, facets: { years: [...new Set(items.map(item => item.year).filter(Boolean))].sort().reverse() } };
-        }
-      } catch { console.warn('夸克影院上映时间目录缓存无法读取'); }
-    }
+    const storageKey = !genre && !year && !country && releaseStorageKey(category);
+    let previous = releaseIndexes.get(key) || (storageKey ? readStoredReleaseIndex(category) : undefined);
     if (previous) retain(releaseIndexes, key, previous, 20);
     if (previous && warm?.items.length) {
       const rows = new Map(previous.items.map(item => [item.id, item]));
@@ -666,6 +710,31 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
   }
 
   const catalog = {
+    status() {
+      const at = now(), categories = Object.keys(CATEGORY_NAME);
+      const rows = Object.fromEntries(categories.map(category => [category, []]));
+      const doubanCategories = {};
+      const { items: netflixRows = [], ...netflixStatus } = netflix?.status?.() || { configured: false, syncing: false };
+      function collect(item, category) {
+        if (matchesQuarkCategory(item, category) && isQuarkReleased(item, at)
+          && (category !== 'anime' || !comicIds.has(item.id) && !learnedComicFamilies.has(motionComicSeriesKey(item.title)))) rows[category].push(item);
+      }
+      for (const category of categories) {
+        const key = releaseCategoryKey(category);
+        const index = releaseIndexes.get(key) || readStoredReleaseIndex(category);
+        const state = releaseJobs.has(key) ? 'indexing' : index?.retryAt ? 'retrying' : index ? 'ready' : 'waiting';
+        doubanCategories[category] = { state, ...(index && !index.partial ? { updatedAt: index.at } : {}) };
+        for (const item of index?.items || []) {
+          const current = subjects.get(item.id)?.item;
+          collect(current ? mergeReleaseItem(item, current) : item, category);
+        }
+      }
+      for (const item of netflixRows) if (Object.hasOwn(rows, item.category)) collect(item, item.category);
+      const counts = Object.fromEntries(categories.map(category => [category, countReleaseCards(rows[category], category)]));
+      return { total: Object.values(counts).reduce((sum, count) => sum + count, 0), counts,
+        douban: { syncing: !!warmJob || releaseJobs.size > 0, categories: doubanCategories, ...(warmNextAt !== undefined ? { nextAt: warmNextAt } : {}) }, netflix: netflixStatus };
+    },
+
     poster(value) {
       if (stopped) return undefined;
       if (isNetflixId(value)) return netflix?.poster?.(value);
@@ -983,6 +1052,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
 
     start() {
       if (stopped || warmTimer || warmJob) return warmJob;
+      warmNextAt = undefined;
       warmJob = (async () => {
         const categories = new Set(Object.keys(CATEGORY_NAME));
         const warmed = new Map();
@@ -1008,6 +1078,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       }).finally(() => {
         warmJob = undefined;
         if (stopped) return;
+        warmNextAt = now() + WARM_INTERVAL;
         warmTimer = setTimeout(() => { warmTimer = undefined; catalog.start(); }, WARM_INTERVAL);
         warmTimer.unref?.();
       });
@@ -1017,6 +1088,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     async stop() {
       stopped = true;
       clearTimeout(warmTimer);
+      warmNextAt = undefined;
       for (const controller of controllers) controller.abort(failure('夸克影院已停止', 503));
       await Promise.allSettled([...flights.values(), ...releaseJobs.values(), netflix?.stop?.(), warmJob]);
     },

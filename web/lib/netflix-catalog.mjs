@@ -348,6 +348,14 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
   }
 
   return {
+    status() {
+      const stage = checkpoint && (job || now() - checkpoint.startedAt <= CHECKPOINT_AGE) ? checkpoint : undefined;
+      const current = snapshot || stage?.view;
+      const syncProgress = progress || (stage && { completed: stage.coverageRegions.length, total: stage.targetRegions.length })
+        || (snapshot && { completed: snapshot.coverageRegions.length, total: snapshot.coverageRegions.length });
+      return { configured: !!accessToken, syncing: !!job, ...(syncProgress?.total ? syncProgress : {}),
+        ...(snapshot ? { updatedAt: snapshot.at } : {}), ...(warning ? { error: warning } : {}), items: current?.items.values() };
+    },
     browse(values, { whole = false } = {}) {
       shutdown.signal.throwIfAborted();
       const at = snapshot?.at;

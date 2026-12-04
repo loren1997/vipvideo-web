@@ -234,6 +234,21 @@ test('explicit public webpage discovery is a validated option on the authenticat
   assert.equal(options.length, 3);
 });
 
+test('Quark library status requires a session and returns the local catalogue counts', async t => {
+  let reads = 0;
+  const status = { total: 12, counts: { movie: 12, tv: 0, anime: 0, variety: 0, 'motion-comic': 0 },
+    douban: { syncing: false, categories: { movie: { state: 'ready' } } }, netflix: { configured: false, syncing: false } };
+  const { call, login } = await running(t, { quarkCatalog: { status: () => { reads++; return status; } } });
+  const path = '/api/quark/library/status';
+  assert.equal((await call(path)).status, 401);
+  assert.equal(reads, 0);
+  const response = await call(path, undefined, await login());
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await response.json(), status);
+  assert.equal(reads, 1);
+});
+
 test('standalone Quark library uses trusted public metadata without a VOD source and permits only explicit single-file transfers', async t => {
   const film = { ...detail, key: 'quark-library:12345', source: 'quark-library', id: '12345', title: '独立影片', year: '2026', category: 'movie', douban: { id: '12345', score: 8.5 }, lines: [{ name: '夸克网盘', episodes: [{ name: '正片' }] }] };
   const calls = [], browseCalls = [];

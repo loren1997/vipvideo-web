@@ -6,6 +6,8 @@ let lastSearch = { q: '', groups: [] };
 let browseGroups = [];
 let quarkLibraryHash = '#quark';
 let quarkLibraryPage;
+let quarkCatalogWatch;
+const quarkCategories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺', 'motion-comic': '动态漫 / AI 漫剧' };
 let openingItem = null;
 let detail = null;
 let detailTarget = null;
@@ -207,6 +209,37 @@ async function api(path, options = {}) {
     }
     return data;
   } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
+}
+
+const validCatalogCount = count => Number.isSafeInteger(count) && count >= 0;
+const catalogCount = count => count.toLocaleString('zh-CN');
+const quarkCatalogCountLabel = data => `已收录 ${catalogCount(data.counts.movie)} 部电影 · 共 ${catalogCount(data.total)} 部`;
+
+function watchQuarkCatalogStatus(valid, draw) {
+  if (!valid()) return;
+  quarkCatalogWatch?.abort();
+  const controller = new AbortController();
+  quarkCatalogWatch = controller;
+  const current = () => !controller.signal.aborted && valid();
+  let last, previous, timer;
+  controller.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  async function refresh() {
+    if (!current()) return;
+    let available = false;
+    try {
+      const data = await api('/api/quark/library/status', { signal: controller.signal, timeoutMs: 10000 });
+      if (validCatalogCount(data?.total) && validCatalogCount(data?.counts?.movie)) {
+        last = data;
+        available = true;
+      }
+    } catch { /* Keep the most recent successful observation visible during temporary failures. */ }
+    if (!current()) return;
+    const signature = JSON.stringify([last, available]);
+    if (signature !== previous) { previous = signature; draw(last, !available); }
+    const active = available && (last.douban?.syncing || last.netflix?.syncing);
+    timer = setTimeout(refresh, active ? 15000 : 60000);
+  }
+  void refresh();
 }
 
 function goto(view, params = {}) {
@@ -716,7 +749,7 @@ function groupQuarkTitles(rows) {
 async function renderQuarkLibrary(params, stamp) {
   const hash = location.hash;
   quarkLibraryHash = hash;
-  const categories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺', 'motion-comic': '动态漫 / AI 漫剧' };
+  const categories = quarkCategories;
   const category = Object.hasOwn(categories, params.get('category')) ? params.get('category') : 'movie';
   const dedupeTitles = category === 'anime' || category === 'motion-comic';
   const filters = { genre: params.get('genre') || '', year: params.get('year') || '', country: params.get('country') || '', sort: ['release', 'score', 'release-score'].includes(params.get('sort')) ? params.get('sort') : '' };
@@ -3130,6 +3163,47 @@ function settingsSection(title, overview, className = '') {
   return panel;
 }
 
+function quarkCatalogStatusPanel() {
+  const panel = settingsSection('夸克片库收录进度', '正在读取收录进度…');
+  panel.id = 'quark-catalog-status';
+  const summary = $('.settings-summary-info', panel);
+  const status = node('div', '正在读取收录进度…', 'maintenance-status');
+  status.setAttribute('aria-live', 'polite');
+  panel.append(status);
+  const states = { waiting: '等待收录', indexing: '正在收录', ready: '已就绪', retrying: '等待重试' };
+  function draw(data, failed) {
+    summary.textContent = data ? quarkCatalogCountLabel(data) : '收录进度暂不可用';
+    status.replaceChildren();
+    if (failed) status.append(node('p', data ? '收录进度暂未更新，显示上次读取的数据。' : '收录进度暂不可用，稍后会自动重试。', 'maintenance-error'));
+    if (!data) return;
+    const douban = data.douban || {}, netflix = data.netflix || {};
+    const categories = Object.entries(quarkCategories);
+    const ready = categories.filter(([key]) => douban.categories?.[key]?.state === 'ready' || douban.categories?.[key]?.updatedAt).length;
+    const schedule = [douban.syncing && '正在收录', `已就绪 ${ready}/${categories.length} 个分类`, douban.nextAt && `下次检查 ${formatDate(douban.nextAt)}`];
+    status.append(node('h3', '豆瓣目录'), node('p', schedule.filter(Boolean).join(' · '), 'maintenance-summary'),
+      node('p', '分类数量包含豆瓣和奈飞片库，状态与检查时间对应豆瓣目录。', 'maintenance-summary'));
+    const list = node('ul', undefined, 'maintenance-list quark-status-list');
+    for (const [key, title] of categories) {
+      const { state, updatedAt } = douban.categories?.[key] || {};
+      const count = data.counts[key];
+      const row = node('li', undefined, 'maintenance-row');
+      const color = state === 'ready' ? ' state-ok' : state === 'retrying' ? ' state-quarantined' : '';
+      row.append(node('strong', `${title} · ${validCatalogCount(count) ? catalogCount(count) : '—'} 部`),
+        node('span', states[state] || '等待收录', `maintenance-state${color}`),
+        node('small', updatedAt ? `上次检查 ${formatDate(updatedAt)}` : '尚未完成首次检查', 'muted'));
+      list.append(row);
+    }
+    status.append(list, node('h3', '奈飞片库（TMDB / JustWatch）'));
+    const netflixState = !netflix.configured ? '尚未配置 TMDB' : netflix.syncing ? '正在同步' : netflix.error ? '等待重试' : netflix.updatedAt ? '已同步' : '等待首次同步';
+    const regions = netflix.configured && validCatalogCount(netflix.completed) && netflix.total > 0 && validCatalogCount(netflix.total)
+      && `已完成 ${netflix.completed}/${netflix.total} 个地区`;
+    const progress = [netflixState, regions, netflix.updatedAt && `上次完成同步 ${formatDate(netflix.updatedAt)}`];
+    status.append(node('p', progress.filter(Boolean).join(' · '), 'maintenance-summary'));
+    if (netflix.error) status.append(node('p', netflix.error, 'maintenance-error'));
+  }
+  return { panel, draw };
+}
+
 function maintenancePanel(stamp) {
   const panel = settingsSection('影视源维护', '检测接口、更新订阅与发现新源'); panel.append(node('p', '服务端根据后台模式定期检测影视接口、刷新直播列表并分批探测线路，更新订阅和发现公开的新订阅。检测通过不代表所有内容都能播放，播放器只展示当前已验证可用的选项。修改配置后请先保存，再手动更新或发现订阅。', 'muted'));
   panel.append(node('p', '发现的新源通过验证后自动加入。影视源连续失败 3 次且距首次失败至少 1 小时后会自动隔离，暂停参与搜索；后台重试成功后自动恢复。隔离保留配置，不会硬删除你添加的影视源。', 'muted'));
@@ -3272,6 +3346,7 @@ function quarkSettingsPanel(stamp) {
 }
 
 function renderSettings() {
+  const stamp = routeVersion;
   const draft = structuredClone({ subscriptions: [], liveSources: [], ...config });
   const page = document.createDocumentFragment();
   const tools = node('div', undefined, 'settings-actions');
@@ -3328,6 +3403,8 @@ function renderSettings() {
     importer.append(warnings);
   }
   sections.append(importer);
+  const catalogStatus = quarkCatalogStatusPanel();
+  sections.append(catalogStatus.panel);
   sections.append(maintenancePanel(routeVersion));
   sections.append(quarkSettingsPanel(routeVersion));
   const descriptions = { sources: ['影视源', '填写 AppleCMS JSON 接口；搜索时只查询启用的源。', 'api'], subscriptions: ['影视源订阅', '填写 api_site JSON 配置订阅地址，按源标识合并。启用后服务端定期更新，也可立即手动更新。', 'url'], liveSources: ['电视直播源', '填写 M3U / M3U8 频道列表地址；频道及线路由服务端读取，播放时可手动切换。', 'url'], platforms: ['平台入口', '首页展示的视频平台链接，不作为聚合搜索源。', 'url'], parsers: ['解析线路', '填写带 ?url= 等参数的视频解析地址前缀，也支持 {url} 占位符。', 'url'] };
@@ -3363,6 +3440,7 @@ function renderSettings() {
     externalLink('JustWatch', 'https://www.justwatch.com/', 'rating-search'), node('span', ' 提供。'));
   page.append(credits);
   content.replaceChildren(page);
+  watchQuarkCatalogStatus(() => stamp === routeVersion && location.hash.split('?')[0] === '#settings' && content.contains(catalogStatus.panel), catalogStatus.draw);
 }
 
 function updateSourceStatus() {
@@ -3371,7 +3449,9 @@ function updateSourceStatus() {
 
 async function renderRoute() {
   if ($('#app-view').hidden) return;
-  const [view, rawQuery = ''] = location.hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
+  quarkCatalogWatch?.abort();
+  const hash = location.hash;
+  const [view, rawQuery = ''] = hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
   const cachedQuark = quarkLibraryPage;
   const returningToQuark = view === 'quark' && cachedQuark?.returnFrom && cachedQuark.hash === location.hash && cachedQuark.resourceVersion === resourceVersion;
   if (!returningToQuark && (view !== 'quark-detail' || cachedQuark?.returnFrom !== params.get('id'))) quarkLibraryPage = undefined;
@@ -3384,6 +3464,15 @@ async function renderRoute() {
   const stamp = ++routeVersion; void stopPlayer(); detail = null; detailTarget = null;
   const titles = { home: '首页', search: '搜索影片', favorites: '我的收藏', quark: '夸克影院', 'quark-detail': '夸克影片', history: '观看记录', settings: '资源设置', detail: '影片详情', link: '链接播放', live: '电视直播' };
   const selectedView = titles[view] ? view : 'home'; $('#page-title').textContent = titles[selectedView]; document.title = `${titles[selectedView]} · 映家`;
+  const categoryCount = $('#quark-catalog-count');
+  categoryCount.hidden = selectedView !== 'quark';
+  if (selectedView === 'quark') {
+    categoryCount.textContent = '正在读取收录数量…';
+    watchQuarkCatalogStatus(() => stamp === routeVersion && hash === location.hash, (data, failed) => {
+      const label = data ? `${quarkCatalogCountLabel(data)}${failed ? ' · 暂未更新' : ''}` : '收录数量暂不可用';
+      if (categoryCount.textContent !== label) categoryCount.textContent = label;
+    });
+  }
   document.querySelectorAll('nav a').forEach(link => { const active = link.dataset.view === (selectedView === 'live' ? 'home' : selectedView === 'quark-detail' ? 'quark' : selectedView); link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); });
   content.setAttribute('aria-busy', 'true');
   content.replaceChildren(node('div', '正在加载…', 'loading'));
@@ -3422,6 +3511,7 @@ async function renderRoute() {
 }
 
 function showLogin() {
+  quarkCatalogWatch?.abort();
   resourceSnapshots.clear();
   quarkLibraryPage = undefined;
   routeVersion++; void stopPlayer(); $('#app-view').hidden = true; $('#login-view').hidden = false; $('#password').focus({ preventScroll: true });

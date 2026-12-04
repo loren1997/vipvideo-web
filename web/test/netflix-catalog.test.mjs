@@ -233,6 +233,8 @@ test('Netflix exposes the staged first load and resumes only failed markets acro
   let now = NOW;
   const catalog = createNetflixCatalog({ token: TOKEN, request: first.request, dataDir, now: () => now });
   t.after(() => catalog.stop());
+  assert.deepEqual(catalog.status(), { configured: true, syncing: false, items: undefined });
+  assert.equal(first.calls.length, 0);
   const partial = await settled(catalog);
   assert.ok(partial.provisional);
   assert.equal(partial.unavailable, false);
@@ -247,6 +249,10 @@ test('Netflix exposes the staged first load and resumes only failed markets acro
   assert.equal(catalog.browse(query({ page: 3 })).items.length, 5);
   assert.equal(catalog.poster('tmdb:movie:62'), 'https://image.tmdb.org/t/p/w342/title.jpg');
   const before = first.calls.length;
+  const { items: partialRows, ...partialStatus } = catalog.status();
+  assert.deepEqual(partialStatus, { configured: true, syncing: false, completed: 2, total: 3, error: partial.errors[0] });
+  assert.equal([...partialRows].length, 65);
+  assert.equal(first.calls.length, before);
   assert.equal(catalog.browse(query()).syncing, false);
   assert.equal(first.calls.length, before);
   now += 11 * 60000;
@@ -269,6 +275,9 @@ test('Netflix exposes the staged first load and resumes only failed markets acro
   assert.deepEqual(complete.coverageRegions, ['DE', 'JP', 'US']);
   assert.equal(complete.total, 66);
   assert.deepEqual(complete.errors, []);
+  const { items: completedRows, ...completedStatus } = resumed.status();
+  assert.deepEqual(completedStatus, { configured: true, syncing: false, completed: 3, total: 3, updatedAt: now });
+  assert.equal([...completedRows].length, 66);
   assert.deepEqual(restart.calls.map(url => url.searchParams.get('watch_region')).filter(Boolean), ['JP', 'JP']);
   await assert.rejects(access(join(dataDir, 'netflix-tmdb-v1.pending.json')), { code: 'ENOENT' });
 });

@@ -266,6 +266,10 @@ try {
       if (parsed.origin === base && parsed.pathname.startsWith('/api/quark/')) {
         const method = route.request().method(), body = method === 'POST' || method === 'PUT' ? route.request().postDataJSON() : null;
         quarkRequests.push({ path: parsed.pathname, method, body, query: Object.fromEntries(parsed.searchParams) });
+        if (parsed.pathname === '/api/quark/library/status') return route.fulfill({ json: {
+          total: 0, counts: { movie: 0, tv: 0, anime: 0, variety: 0, 'motion-comic': 0 },
+          douban: { syncing: false, categories: {} }, netflix: { configured: false, syncing: false },
+        } });
         if (parsed.pathname === '/api/quark/library') {
           const category = parsed.searchParams.get('category') || 'movie', page = Number(parsed.searchParams.get('page')), sort = parsed.searchParams.get('sort');
           const newer = { ...cloudMovie, id: '7654322', title: '夸克新片样例', year: '2026', netflix: true, subtitleStatus: 'zh', douban: { ...cloudMovie.douban, id: '7654322', score: 9.1 } };
@@ -1332,6 +1336,87 @@ try {
       assert.equal(cloudPosterDirectReads.length, directPosters); assert.ok(cloudPosterReads.includes(cloudFilm.id));
       console.log('PASS 独立夸克影院四分类/筛选/热门年份与评分排序/分页、列表和详情同源海报实际解码/普通外源海报直连、中文缺失说明与折叠原文、收藏回跳/手机/TV；无普通源可浏览且不自动转存播放');
     });
+  }
+
+  async function verifyQuarkCatalogStatus() {
+    await withCloudFixture(async open => {
+      const { page: p } = await open({ hash: '#home', clock: true, viewport: { width: 1200, height: 900 } });
+      const counts = { movie: 1234, tv: 800, anime: 200, variety: 100, 'motion-comic': 11 };
+      const catalogLabel = '已收录 1,234 部电影 · 共 2,345 部';
+      const updatedAt = Date.UTC(2026, 10, 28);
+      const status = {
+        total: 2345, counts,
+        douban: { syncing: true, categories: {
+          movie: { state: 'ready', updatedAt }, tv: { state: 'indexing' }, anime: { state: 'waiting' },
+          variety: { state: 'retrying' }, 'motion-comic': { state: 'ready', updatedAt },
+        } },
+        netflix: { configured: true, syncing: true, completed: 3, total: 17 },
+      };
+      let statusReads = 0, failed = false;
+      await p.route('**/api/quark/library/status', route => {
+        assert.equal(route.request().method(), 'GET');
+        statusReads++;
+        return route.fulfill(failed ? { status: 503, json: { error: '模拟片库状态暂不可读取' } } : { json: status });
+      });
+      const films = Array.from({ length: 101 }, (_, i) => {
+        const id = String(9600000 + i);
+        return { ...cloudMovie, id, key: `quark-library:${id}`, title: `片库数量样例 ${i + 1}` };
+      });
+      await p.route('**/api/quark/library?*', route => {
+        const query = new URL(route.request().url()).searchParams, page = Number(query.get('page')), country = query.get('country') || '';
+        const rows = country === '日本' ? films.slice(0, 1) : films;
+        return route.fulfill({ json: { country, items: rows.slice((page - 1) * 100, page * 100), hasMore: page * 100 < rows.length,
+          facets: { genres: quarkMovieGenres, years: ['2025'], countries: quarkCountries }, errors: [] } });
+      });
+      const count = p.locator('#quark-catalog-count[role="status"]');
+      const results = p.locator('#quark-library-results'), cards = results.locator('.media-card');
+      const poster = number => results.getByRole('button', { name: `查看 片库数量样例 ${number}`, exact: true });
+      await p.locator('nav a[href="#quark"]').click();
+      await poster(100).waitFor();
+      await until(() => count.textContent().then(text => text === catalogLabel), '影院标题显示汇总片库数量');
+      assert.equal(await count.evaluate(el => el.previousElementSibling?.textContent), '夸克影院');
+      await p.getByRole('navigation', { name: '夸克影院顶部分页', exact: true }).getByRole('button', { name: '下一页', exact: true }).click();
+      await poster(101).waitFor();
+      assert.equal(await count.textContent(), catalogLabel, '翻页不改变片库总数');
+      await filterTag(quarkFilter(p, '制片国家/地区'), '日本').click();
+      await poster(1).waitFor();
+      assert.equal(await cards.count(), 1);
+      await until(() => count.textContent().then(text => text === catalogLabel), '筛选结果数不替代片库总数');
+
+      await p.locator('nav a[href="#settings"]').click();
+      const panel = await openSettingsSection(p, '夸克片库收录进度');
+      assert.equal(await panel.getAttribute('id'), 'quark-catalog-status');
+      await until(() => panel.locator('.settings-summary-info').textContent().then(text => text === catalogLabel), '资源设置显示同一片库总数');
+      await panel.getByRole('heading', { name: '豆瓣目录', exact: true }).waitFor();
+      await panel.getByRole('heading', { name: '奈飞片库（TMDB / JustWatch）', exact: true }).waitFor();
+      await panel.getByText(/已完成 3\/17 个地区/).waitFor();
+      const category = name => panel.getByRole('listitem').filter({ hasText: name });
+      assert.match(await category('电影').innerText(), /1,234 部\s+已就绪/);
+      assert.match(await category('电视剧').innerText(), /正在收录/);
+      assert.match(await category('动漫').innerText(), /等待收录/);
+      assert.match(await category('综艺').innerText(), /等待重试/);
+      assert.match(await category('漫剧').innerText(), /已就绪/);
+      status.douban.syncing = false;
+      status.douban.categories.tv = { state: 'ready', updatedAt };
+      Object.assign(status.netflix, { syncing: false, completed: 17, updatedAt });
+      await p.clock.fastForward(15000);
+      await until(() => category('电视剧').innerText().then(value => value.includes('已就绪')), '资源设置轮询后显示豆瓣完成状态');
+      await panel.getByText(/已完成 17\/17 个地区.*上次完成同步/).waitFor();
+      assert.match(await category('电视剧').innerText(), /上次检查/);
+
+      await p.locator('nav a[href="#home"]').click();
+      await p.locator('#browse-results').waitFor();
+      const readsBeforeLeaving = statusReads;
+      await p.clock.fastForward(60000);
+      assert.equal(statusReads, readsBeforeLeaving, '离开片库及设置后停止状态轮询');
+      failed = true;
+      const failure = p.waitForResponse(response => response.url().endsWith('/api/quark/library/status') && response.status() === 503);
+      await p.locator('nav a[href="#quark"]').click();
+      await poster(100).waitFor();
+      await failure;
+      await until(() => count.textContent().then(text => text === '收录数量暂不可用'), '状态接口故障时仍可浏览影片，不显示假零');
+    });
+    console.log('PASS 夸克影院片库总数、资源设置豆瓣与奈飞进度、轮询及状态接口故障');
   }
 
   async function verifyQuarkReturnState() {
@@ -3237,7 +3322,7 @@ try {
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
   if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
-  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
+  else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkCatalogStatus(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
   else if (process.argv.includes('--quark-web-fallback-only')) await verifyQuarkAutomaticWebFallback();
@@ -4224,6 +4309,7 @@ try {
   await verifyQuarkProgressReadiness();
   await verifyQuarkPictureReadiness();
   await verifyQuarkPublicSearch();
+  await verifyQuarkCatalogStatus();
   await verifyQuarkReturnState();
   await verifyQuarkChronology();
   await verifyQuarkIndexWait();
