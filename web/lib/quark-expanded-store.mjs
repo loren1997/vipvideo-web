@@ -1,10 +1,11 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isQuarkReleased, matchesQuarkCategory, normalizeQuarkCountry, quarkItemOrder, quarkMovieProductionCountries } from './catalog-filters.mjs';
+import { isQuarkReleased, matchesQuarkCategory, normalizeQuarkCountry, quarkItemOrder, quarkMovieProductionCountries, quarkTitleNames } from './catalog-filters.mjs';
 
 const PAGE_SIZE = 100, SCOPED_SORT_LIMIT = 4000;
 const COUNTRY_POLICY = 'tmdb-mixed-movie-production-country-v2';
+const SEARCH_CURSOR = 'title-search-rowid-v1';
 const sameId = 'legacy.tmdb_id=movies.movie_id';
 const sameTitle = `legacy.title_key<>'' AND legacy.title_key=movies.title_key AND legacy.hot_year=movies.hot_year
   AND (legacy.original_key='' OR movies.original_key='' OR legacy.original_key=movies.original_key)`;
@@ -18,12 +19,17 @@ const orders = {
 const scopeKey = (genre, country) => JSON.stringify([genre, country]);
 const validId = id => Number.isSafeInteger(id) && id > 0 && id <= 2147483647;
 const tmdbId = item => {
+  if (item.type !== 'movie') return null;
   const match = /^tmdb:movie:([1-9]\d{0,9})$/.exec(item.id);
   const id = match ? Number(match[1]) : item.tmdb?.id;
   return validId(id) ? id : null;
 };
 const validYear = year => typeof year === 'string' && /^[1-9]\d{3}$/.test(year);
 const folded = value => (value || '').normalize('NFKC').toLowerCase().replace(/\s+/gu, '');
+function searchTerms(value, size) {
+  const characters = Array.from(value);
+  return characters.slice(size - 1).map((character, i) => size === 1 ? character : characters[i] + character);
+}
 function legacyIdentity(item, year) {
   const title = year && /^[1-9]\d{0,15}$/.test(item.id) && item.type === 'movie' ? folded(item.title) : '';
   return [tmdbId(item), title, title ? folded(item.originalTitle) : ''];
@@ -65,6 +71,7 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
     ) STRICT;
     CREATE UNIQUE INDEX IF NOT EXISTS current_movie ON movies (movie_id) WHERE hidden_from IS NULL;
     CREATE INDEX IF NOT EXISTS current_movie_title ON movies (title_key, hot_year, original_key, movie_id) WHERE hidden_from IS NULL;
+    CREATE VIRTUAL TABLE IF NOT EXISTS movie_search USING fts5(terms, names UNINDEXED, detail=none, columnsize=0);
     CREATE TABLE IF NOT EXISTS movie_years (year TEXT PRIMARY KEY) STRICT;
     CREATE TABLE IF NOT EXISTS movie_facets (
       scope TEXT NOT NULL, year TEXT NOT NULL, movie_id INTEGER NOT NULL, visible_from INTEGER NOT NULL,
@@ -97,6 +104,8 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
   const current = db.prepare('SELECT payload FROM movies WHERE movie_id=? AND hidden_from IS NULL');
   const retire = db.prepare('UPDATE movies SET hidden_from=? WHERE movie_id=? AND hidden_from IS NULL');
   const insertMovie = db.prepare('INSERT INTO movies VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const indexTitle = db.prepare('INSERT OR REPLACE INTO movie_search(rowid, terms, names) VALUES (?, ?, ?)');
+  const allYears = db.prepare('SELECT year FROM movie_years ORDER BY year DESC');
   const insertYear = db.prepare('INSERT OR IGNORE INTO movie_years VALUES (?)');
   const insertFacet = db.prepare('INSERT INTO movie_facets VALUES (?, ?, ?, ?)');
   const countScope = db.prepare('SELECT COUNT(*) AS count FROM (SELECT 1 FROM movie_facets WHERE scope=? LIMIT ?)');
@@ -143,6 +152,28 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
     }
     writeMeta.run(COUNTRY_POLICY, '1');
   });
+
+  function indexNames(rowid, item) {
+    const names = quarkTitleNames(item);
+    const terms = new Set(names.flatMap(name => [...searchTerms(name, 1), ...searchTerms(name, 2)]));
+    indexTitle.run(rowid, [...terms].join(' '), names.join('\u001f'));
+  }
+
+  let searchCursor = JSON.parse(readMeta.get(SEARCH_CURSOR)?.value || '0');
+  const upgradeThrough = db.prepare('SELECT COALESCE(MAX(rowid), 0) AS rowid FROM movies').get().rowid;
+  const backfill = db.prepare('SELECT rowid, payload FROM movies WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT 500');
+  let searchUpgrade;
+  function upgradeTitleSearch() {
+    const batch = backfill.all(searchCursor, upgradeThrough);
+    const through = batch.at(-1)?.rowid ?? upgradeThrough;
+    transaction(() => {
+      for (const row of batch) indexNames(row.rowid, JSON.parse(row.payload));
+      writeMeta.run(SEARCH_CURSOR, JSON.stringify(through));
+    });
+    searchCursor = through;
+    if (searchCursor < upgradeThrough) searchUpgrade = setImmediate(upgradeTitleSearch).unref();
+  }
+  if (searchCursor < upgradeThrough) searchUpgrade = setImmediate(upgradeTitleSearch).unref();
 
   function loadOverlay(items) {
     if (items === overlay) return;
@@ -213,7 +244,9 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
             const countries = [...new Set((item.countries || []).map(normalizeQuarkCountry).filter(Boolean))];
             const genres = [...new Set(item.genres || [])];
             if (genres.includes('惊悚') && !genres.includes('悬疑')) genres.push('悬疑');
-            insertMovie.run(id, next, item.id, ...order, folded(item.title), folded(item.originalTitle), JSON.stringify(countries), JSON.stringify(genres), payload);
+            const { lastInsertRowid } = insertMovie.run(id, next, item.id, ...order, folded(item.title), folded(item.originalTitle), JSON.stringify(countries), JSON.stringify(genres), payload);
+            indexNames(lastInsertRowid, item);
+            if (searchCursor >= upgradeThrough) writeMeta.run(SEARCH_CURSOR, JSON.stringify(lastInsertRowid));
             if (order[0]) insertYear.run(order[0]);
             for (const country of ['', ...countries]) for (const genre of ['', ...genres]) {
               if (country || genre) insertFacet.run(scopeKey(genre, country), order[0], id, next);
@@ -245,6 +278,7 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       return value;
     },
     watermark() { return progress.get().generation; },
+    searchReady() { return searchCursor >= upgradeThrough; },
     additionalCount(items) {
       const identities = [];
       for (const item of items) {
@@ -255,7 +289,7 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       return progress.get().eligible - (identities.length ? overlap.get(JSON.stringify(identities)).count : 0);
     },
     page({ items, values, watermark }) {
-      const { genre = '', year = '', country = '', sort = 'release', page = 1 } = values;
+      const { genre = '', year = '', country = '', sort = 'release', page = 1, search = '' } = values;
       const { generation, total } = progress.get();
       if (watermark === undefined) watermark = generation;
       if (!Object.hasOwn(orders, sort) || !Number.isSafeInteger(page) || page < 1 || page > Math.floor(Number.MAX_SAFE_INTEGER / PAGE_SIZE)
@@ -267,7 +301,7 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       const facetClause = 'movie_facets.scope=?';
       const params = [watermark, watermark];
       const yearKey = JSON.stringify([watermark, scope]);
-      if (!yearCache.has(yearKey)) {
+      if (!search && !yearCache.has(yearKey)) {
         const yearStatement = scope
           ? query('years:scoped', `SELECT year FROM movie_years WHERE EXISTS (
               SELECT 1 FROM ${facetSource} WHERE ${facetClause} AND movie_facets.year=movie_years.year AND ${window}
@@ -278,11 +312,16 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
         yearCache.set(yearKey, yearStatement.all(...(scope ? [scope] : []), ...params).map(row => row.year));
         if (yearCache.size > 32) yearCache.delete(yearCache.keys().next().value);
       }
-      const years = [...new Set([...overlayYears, ...yearCache.get(yearKey)])].sort().reverse();
+      const years = [...new Set([...overlayYears, ...(search ? allYears.all().map(row => row.year) : yearCache.get(yearKey))])].sort().reverse();
       const offset = (page - 1) * PAGE_SIZE;
       if (offset >= total + items.length) return { items: [], hasMore: false, years };
-      const narrowed = scope && (year ? countScopeYear.get(scope, year, SCOPED_SORT_LIMIT + 1) : countScope.get(scope, SCOPED_SORT_LIMIT + 1)).count <= SCOPED_SORT_LIMIT;
+      const narrowed = !search && scope && (year ? countScopeYear.get(scope, year, SCOPED_SORT_LIMIT + 1) : countScope.get(scope, SCOPED_SORT_LIMIT + 1)).count <= SCOPED_SORT_LIMIT;
       const conditions = [window];
+      if (search) {
+        const terms = searchTerms(search, Array.from(search).length === 1 ? 1 : 2).slice(0, 8);
+        conditions.push('movie_search MATCH ?', 'instr(names, ?)>0');
+        params.push([...new Set(terms)].map(term => `"${term}"`).join(' AND '), search);
+      }
       if (narrowed) {
         conditions.push(facetClause);
         params.push(scope);
@@ -296,14 +335,15 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       }
       let cursors = pageCursors.get(items);
       if (!cursors) pageCursors.set(items, cursors = new Map());
-      const cursorKey = JSON.stringify([watermark, scope, year, sort]);
+      const cursorKey = JSON.stringify([watermark, scope, year, sort, search]);
       const cursor = cursors.get(`${cursorKey}:${page}`);
       const columns = 'public_id, hot_year, heat, score, premiere, recent_year';
       const order = orders[sort];
       const after = cursor ? `(${order})>(${order.map(() => '?')})` : '';
       if (after) conditions.push(after);
-      const statementKey = JSON.stringify([Boolean(narrowed), Boolean(genre), Boolean(country), Boolean(year), Boolean(cursor), sort]);
-      const statement = query(statementKey, `SELECT NULL AS row_index, payload, ${columns} FROM ${narrowed ? facetSource : 'movies'}
+      const statementKey = JSON.stringify([Boolean(narrowed), Boolean(genre), Boolean(country), Boolean(year), Boolean(cursor), sort, Boolean(search)]);
+      const source = search ? 'movie_search CROSS JOIN movies ON movies.rowid=movie_search.rowid' : narrowed ? facetSource : 'movies';
+      const statement = query(statementKey, `SELECT NULL AS row_index, payload, ${columns} FROM ${source}
         WHERE ${conditions.join(' AND ')}
         UNION ALL SELECT row_index, NULL AS payload, ${columns} FROM legacy_movies ${after ? `WHERE ${after}` : ''}
         ORDER BY ${order} LIMIT ? OFFSET ?`);
@@ -315,6 +355,6 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       return { items: rows.slice(0, PAGE_SIZE).map(row => row.row_index === null ? JSON.parse(row.payload) : items[row.row_index]),
         hasMore: rows.length > PAGE_SIZE, years };
     },
-    close() { db.close(); },
+    close() { clearImmediate(searchUpgrade); db.close(); },
   };
 }

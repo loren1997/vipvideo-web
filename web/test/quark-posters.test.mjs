@@ -116,16 +116,16 @@ test('duplicate subscribers share one image and cancelling one does not interrup
   } finally { finish?.(); await service.stop(); }
 });
 
-test('two active requests and 32 queued requests are bounded and stop aborts and drains them', async () => {
+test('a full catalogue page can queue images with four active reads and bounded total work', async () => {
   let active = 0, maximum = 0, calls = 0;
   const service = createQuarkPosters({ catalog: registered, request: async (_url, { signal }) => {
     calls++; active++; maximum = Math.max(maximum, active);
     try { await new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })); return image(); }
     finally { active--; }
   } });
-  const jobs = Array.from({ length: 34 }, (_, i) => service.get(String(i + 1)).catch(error => error));
-  await tick(); assert.equal(calls, 2); assert.equal(maximum, 2); await assert.rejects(service.get('35'), error => error.status === 503);
-  await service.stop(); const errors = await Promise.all(jobs); assert.ok(errors.every(error => error.status === 503)); assert.equal(active, 0); assert.equal(calls, 2); await assert.rejects(service.get('1'), error => error.status === 503);
+  const jobs = Array.from({ length: 104 }, (_, i) => service.get(String(i + 1)).catch(error => error));
+  await tick(); assert.equal(calls, 4); assert.equal(maximum, 4); await assert.rejects(service.get('105'), error => error.status === 503);
+  await service.stop(); const errors = await Promise.all(jobs); assert.ok(errors.every(error => error.status === 503)); assert.equal(active, 0); assert.equal(calls, 4); await assert.rejects(service.get('1'), error => error.status === 503);
 });
 
 test('body timeout cancels the stream and releases capacity for a later image', async () => {

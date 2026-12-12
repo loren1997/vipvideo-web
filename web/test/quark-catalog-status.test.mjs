@@ -65,9 +65,29 @@ test('catalogue status reports waiting, indexing, ready and retrying with the la
   assert.deepEqual(catalog.status().douban.categories.movie, { state: 'indexing', updatedAt: NOW });
   retry.resolve();
   for (let attempt = 0; catalog.status().douban.syncing && attempt < 100; attempt++) await setImmediate();
-  assert.deepEqual(catalog.status().douban.categories.movie, { state: 'retrying', updatedAt: NOW });
+  assert.deepEqual(catalog.status().douban.categories.movie, { state: 'retrying', updatedAt: NOW, error: '豆瓣目录返回 HTTP 503' });
   assert.equal(catalog.status().total, 1);
   assert.equal(requests, 2);
+});
+
+test('title search reads cached titles and aliases across categories while providers are offline', async t => {
+  const film = raw(1, { title: '火遮眼', originalTitle: 'The Furious' });
+  const show = raw(2, { title: '海外剧集', type: 'series', category: 'tv', aliases: ['Furious World'] });
+  const pending = raw(3, { title: 'Furious 未上映', releaseStatus: 'upcoming' });
+  const meta = new Map([['quark-release-douban-v1:movie', JSON.stringify({ at: NOW, items: [film, pending] })]]);
+  const catalog = createQuarkCatalog({ now: () => NOW,
+    store: { meta: key => meta.get(key), setMeta: () => assert.fail('title search does not update the catalogue') },
+    request: () => assert.fail('title search must only use local metadata'),
+    netflix: { status: () => ({ items: [show] }), browse: () => assert.fail('title search must not start a remote sync') } });
+  t.after(() => catalog.stop());
+  const results = await catalog.browseCombined({ q: 'ＦＵＲＩＯＵＳ' });
+  assert.deepEqual(results.items.map(item => item.id).sort(), ['1', '2']);
+  assert.ok(results.catalogRevision);
+  assert.deepEqual((await catalog.browseCombined({ category: 'tv', q: 'furious-world', country: '加拿大' })).items.map(item => item.id), ['2']);
+  assert.deepEqual((await catalog.browseCombined({ q: '遮眼', year: '2025' })).items.map(item => item.id), ['1']);
+  assert.deepEqual((await catalog.browseCombined({ q: 'Furious', year: '2024' })).items, []);
+  await assert.rejects(catalog.browseCombined({ q: 'another title', catalogRevision: results.catalogRevision }), { status: 409 });
+  await assert.rejects(catalog.browseCombined({ q: 'a'.repeat(121) }), { status: 400 });
 });
 
 test('expanded movies share the existing browse revision, detail and status routes', async t => {

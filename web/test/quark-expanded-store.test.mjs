@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { compareQuarkItems } from '../lib/catalog-filters.mjs';
 import { createQuarkExpandedStore } from '../lib/quark-expanded-store.mjs';
@@ -92,6 +93,31 @@ test('upgraded movie index rechecks mixed old China credits while retaining the 
   const finallyReopened = open();
   assert.deepEqual(finallyReopened.get(4), coproduction);
   assert.equal(finallyReopened.page({ items: [], values: { country: '中国' } }).items.length, 2);
+});
+
+test('existing movies acquire a title index and keep searchable snapshots during refresh', async t => {
+  const open = fixture(t), store = open();
+  store.finish(1, movie(1, { title: '火遮眼', originalTitle: 'The Furious', aliases: ['夜幕之光'] }));
+  store.finish(2, movie(2, { title: '光明之夜', countries: ['日本'], genres: ['动画'] }));
+  const existing = open(directory => {
+    const db = new DatabaseSync(join(directory, 'quark-expanded.sqlite'));
+    try { db.exec("DELETE FROM movie_search; DELETE FROM metadata WHERE key='title-search-rowid-v1'"); }
+    finally { db.close(); }
+  });
+  assert.equal(existing.searchReady(), false);
+  existing.finish(3, movie(3, { title: '火遮远空遮眼' }));
+  for (let i = 0; i < 20 && !existing.searchReady(); i++) await setImmediate();
+  assert.equal(existing.searchReady(), true);
+  const watermark = existing.watermark();
+  const find = (search, values = {}, through = watermark) => existing.page({ items: [], values: { search, ...values }, watermark: through }).items.map(item => item.id);
+  assert.deepEqual(find('火遮眼'), ['tmdb:movie:1']);
+  assert.deepEqual(find('遮眼').sort(), ['tmdb:movie:1', 'tmdb:movie:3']);
+  assert.deepEqual(find('夜幕'), ['tmdb:movie:1']);
+  assert.deepEqual(find('furious', { country: '美国', genre: '动作', year: '2024' }), ['tmdb:movie:1']);
+  assert.deepEqual(find('furious', { country: '日本' }), []);
+  existing.finish(1, movie(1, { title: '别名已修正' }), now + 1);
+  assert.deepEqual(find('furious'), ['tmdb:movie:1']);
+  assert.deepEqual(find('furious', {}, existing.watermark()), []);
 });
 
 test('mixed movie pages use existing sort and filters and suppress verified legacy overlaps', t => {

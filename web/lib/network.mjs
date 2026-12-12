@@ -9,6 +9,13 @@ function failure(message, status = 502, cause) {
 }
 const sourceTimeout = (stage, transportStage = stage, connectionAttempts = 0) => Object.assign(failure(stage === 'body' ? '影视源读取超时' : '影视源请求超时'), { code: 'MEDIA_SOURCE_TIMEOUT', stage, transportStage, connectionAttempts });
 
+export function catalogTransportIssue(error) {
+  if (error.code === 'MEDIA_SOURCE_TIMEOUT') {
+    return ({ dns: 'DNS 查询超时', connect: '连接超时', tls: 'TLS 握手超时', queued: '连接排队超时', headers: '等待响应超时', body: '读取响应超时' })[error.transportStage] || '请求超时';
+  }
+  return ({ ENOTFOUND: 'DNS 查询失败', EAI_AGAIN: 'DNS 暂未返回结果', ECONNREFUSED: '连接被拒绝', ECONNRESET: '连接被断开', ETIMEDOUT: '连接超时', TimeoutError: '请求超时' })[error.cause?.code || error.code || error.name] || '';
+}
+
 export function isPublicAddress(value) {
   const address = String(value).replace(/^\[|\]$/g, '').toLowerCase();
   const family = isIP(address);

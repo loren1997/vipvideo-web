@@ -284,6 +284,28 @@ function posterFor(item) {
   const id = String(item.id ?? '');
   return /^(?:tmdb:(?:movie|tv):)?[1-9]\d{0,15}$/.test(id) && Number.isSafeInteger(Number(id.split(':').at(-1))) ? new URL(`/api/quark/library/poster?${new URLSearchParams({ id })}`, location.origin).href : null;
 }
+
+function fallbackQuarkPoster(item) {
+  const address = item.source === 'quark-library' && httpUrl(item.poster);
+  if (!address) return;
+  const url = new URL(address);
+  if (url.protocol !== 'https:' || url.port || url.hash) return;
+  if (String(item.id).startsWith('tmdb:')) {
+    if (url.hostname === 'image.tmdb.org' && !url.search && /^\/t\/p\/w342\/[a-z0-9_-]+\.(?:jpg|jpeg|png|webp)$/iu.test(url.pathname)) return url.href;
+  } else if (/^img[12359]\.doubanio\.com$/u.test(url.hostname) && url.pathname.startsWith('/view/photo/')) return url.href;
+}
+
+function posterImage(item, src, eager, className) {
+  const image = node('img', undefined, className);
+  image.alt = ''; image.loading = eager ? 'eager' : 'lazy'; image.decoding = 'async'; image.fetchPriority = eager ? 'high' : 'low'; image.referrerPolicy = 'no-referrer';
+  const fallback = fallbackQuarkPoster(item);
+  image.addEventListener('error', () => {
+    if (fallback && image.src !== fallback) image.src = fallback;
+    else image.remove();
+  });
+  image.src = src;
+  return image;
+}
 function fieldsOf(item) {
   return { key: item.key, title: item.title, year: item.year || '', type: item.type || 'movie', poster: item.poster || '', source: item.source || '', id: String(item.id ?? ''), ...(item.category ? { category: item.category } : {}) };
 }
@@ -352,12 +374,7 @@ function card(item, options = {}) {
   const cover = button('', event => openItem(item, options.resume, event.currentTarget), 'poster-link');
   cover.setAttribute('aria-label', `${options.resume ? '继续观看' : item.source === 'quark-library' ? '查看' : '播放'} ${item.title}`);
   const poster = posterFor(item);
-  if (poster) {
-    const image = node('img');
-    image.src = poster; image.alt = ''; image.loading = options.priority ? 'eager' : 'lazy'; image.decoding = 'async'; image.fetchPriority = options.priority ? 'high' : 'low'; image.referrerPolicy = 'no-referrer';
-    image.addEventListener('error', () => image.remove(), { once: true });
-    cover.append(image);
-  }
+  if (poster) cover.append(posterImage(item, poster, options.priority));
   cover.append(node('span', item.title, 'poster-fallback'));
   if (item.source === 'quark-library' && item.netflix === true) cover.append(node('span', '奈飞', 'netflix-badge'));
   const hasDoubanRating = Number.isFinite(item.douban?.score);
@@ -749,16 +766,35 @@ function groupQuarkTitles(rows) {
 async function renderQuarkLibrary(params, stamp) {
   const hash = location.hash;
   quarkLibraryHash = hash;
-  const categories = quarkCategories;
-  const category = Object.hasOwn(categories, params.get('category')) ? params.get('category') : 'movie';
+  const query = (params.get('q') || '').trim().slice(0, 120);
+  const categories = query ? { all: '全部片目', ...quarkCategories } : quarkCategories;
+  const category = Object.hasOwn(categories, params.get('category')) ? params.get('category') : query ? 'all' : 'movie';
   const dedupeTitles = category === 'anime' || category === 'motion-comic';
   const filters = { genre: params.get('genre') || '', year: params.get('year') || '', country: params.get('country') || '', sort: ['release', 'score', 'release-score'].includes(params.get('sort')) ? params.get('sort') : '' };
   const sort = filters.sort || 'latest-hot';
-  const page = section('夸克影院', '发现影片，自动准备当前影片或剧集，选择版本后播放');
+  const searchArgs = query ? { q: query } : {};
+  const clearSearch = () => goto('quark', { category: category === 'all' ? 'movie' : category });
+  const form = node('form', undefined, 'search-form quark-search-form');
+  form.setAttribute('role', 'search');
+  form.setAttribute('aria-label', '搜索夸克片库');
+  const search = node('input');
+  search.type = 'search'; search.name = 'q'; search.maxLength = 120; search.value = query;
+  search.placeholder = '搜索片名或别名'; search.setAttribute('aria-label', '夸克影院片名');
+  const submit = node('button', '搜索', 'button primary'); submit.type = 'submit';
+  form.append(search, submit);
+  if (query) form.append(button('清除搜索', clearSearch, 'button subtle'));
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const q = search.value.trim();
+    if (q) goto('quark', q === query ? { category, ...filters, q } : { q });
+    else if (query) clearSearch();
+  });
+  const page = section('夸克影院', '发现影片，自动准备当前影片或剧集，选择版本后播放', form);
+  page.classList.add('quark-library-section');
   const tabs = node('div', undefined, 'category-tabs');
-  for (const [id, title] of Object.entries(categories)) { const tab = button(title, () => goto('quark', { category: id, ...filters, genre: '' }), `button${category === id ? ' selected' : ''}`); tab.setAttribute('aria-pressed', String(category === id)); tabs.append(tab); }
+  for (const [id, title] of Object.entries(categories)) { const tab = button(title, () => goto('quark', { category: id, ...filters, genre: '', ...searchArgs }), `button${category === id ? ' selected' : ''}`); tab.setAttribute('aria-pressed', String(category === id)); tabs.append(tab); }
   const controls = node('div', undefined, 'browse-controls quark-browse-controls'); controls.append(tabs); page.append(controls);
-  const filterBar = quarkFilterTags(filters, next => goto('quark', { category, ...next }));
+  const filterBar = quarkFilterTags(filters, next => goto('quark', { category, ...next, ...searchArgs }));
   page.append(filterBar.row);
   const sortNote = node('p', undefined, 'filter-note muted'); page.append(sortNote);
   const scopeNotice = node('div', undefined, 'filter-note muted');
@@ -886,7 +922,8 @@ async function renderQuarkLibrary(params, stamp) {
     const openSeasons = new Set([...listing.querySelectorAll('.card-seasons[open]')].map(seasons => seasons.dataset.seriesKey));
     const content = displayed.length ? grid(displayed, { priorityCount: 6, openSeasons })
       : loadError ? empty('夸克影院暂时不可用', loadError, revisionExpired ? reload() : button('重新加载', () => void load(index)))
-        : emptyCatalogPage(filters, canAdvance(), warnings.length, reload());
+        : query && !canAdvance() && !warnings.length ? empty('没有找到匹配的片目', '试试更短的片名、别名，或调整筛选条件。')
+          : emptyCatalogPage(filters, canAdvance(), warnings.length, reload());
     if (displayed.length) displayed.forEach((item, i) => { content.children[i].dataset.quarkCardKey = cardKey(item); });
     listing.replaceChildren(content);
     if (warnings.length) listing.append(node('p', warnings.join('；'), 'muted'));
@@ -900,7 +937,7 @@ async function renderQuarkLibrary(params, stamp) {
   function libraryPath(sourcePage, extra = {}) {
     return `/api/quark/library?${new URLSearchParams({
       category, ...filters, sort, platform: 'all', snapshot: '1', page: sourcePage, netflixPage, netflixRevision,
-      ...(catalogRevision ? { catalogRevision } : {}), ...extra,
+      ...(catalogRevision ? { catalogRevision } : {}), ...searchArgs, ...extra,
     })}`;
   }
   async function watchScope() {
@@ -936,7 +973,7 @@ async function renderQuarkLibrary(params, stamp) {
     const current = () => stamp === requestStamp && valid();
     let scanUntil = performance.now() + 10000;
     let indexing = false, scopePending = false;
-    if (!pages.length) listing.replaceChildren(node('p', '正在加载夸克影院…', 'loading'));
+    if (!pages.length) listing.replaceChildren(node('p', query ? '正在搜索夸克片库…' : '正在加载夸克影院…', 'loading'));
     loadError = '';
     try {
       while (sourceHasMore && pending().length < pageSize) {
@@ -1463,7 +1500,7 @@ function mountQuarkStub(data, state = { resources: [], files: [], version: 0 }, 
 function renderDetail(data, candidates) {
   const summary = node('section', undefined, 'detail-summary');
   const posterUrl = posterFor(data);
-  if (posterUrl) { const image = node('img', undefined, 'detail-poster'); image.src = posterUrl; image.alt = ''; image.decoding = 'async'; image.fetchPriority = 'high'; image.referrerPolicy = 'no-referrer'; image.addEventListener('error', () => image.remove(), { once: true }); summary.append(image); }
+  if (posterUrl) summary.append(posterImage(data, posterUrl, true, 'detail-poster'));
   const info = node('div', undefined, 'detail-info');
   info.append(node('h2', data.title), node('p', `${data.year || '年份未知'} · ${data.typeName || typeLabel(data.type)} · ${sourceName(data.source)}`, 'meta'));
   const ratings = node('div', '正在读取评分…', 'film-ratings'); ratings.setAttribute('aria-live', 'polite'); info.append(ratings);
@@ -3390,13 +3427,13 @@ function quarkCatalogStatusPanel() {
       node('p', '分类数量包含本地所有来源，状态与检查时间对应豆瓣目录。', 'maintenance-summary'));
     const list = node('ul', undefined, 'maintenance-list quark-status-list');
     for (const [key, title] of categories) {
-      const { state, updatedAt } = douban.categories?.[key] || {};
+      const { state, updatedAt, error } = douban.categories?.[key] || {};
       const count = data.counts[key];
       const row = node('li', undefined, 'maintenance-row');
       const color = state === 'ready' ? ' state-ok' : state === 'retrying' ? ' state-quarantined' : '';
       row.append(node('strong', `${title} · ${validCatalogCount(count) ? catalogCount(count) : '—'} 部`),
         node('span', states[state] || '等待收录', `maintenance-state${color}`),
-        node('small', updatedAt ? `上次检查 ${formatDate(updatedAt)}` : '尚未完成首次检查', 'muted'));
+        node('small', [updatedAt ? `上次成功检查 ${formatDate(updatedAt)}` : '尚未完成首次检查', error].filter(Boolean).join(' · '), 'muted'));
       list.append(row);
     }
     status.append(list, node('h3', '奈飞片库（TMDB / JustWatch）'));

@@ -1544,12 +1544,59 @@ try {
       await p.setViewportSize({ width: 390, height: 844 }); assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1); await p.screenshot({ path: join(output, 'mobile-quark-library-detail.png'), fullPage: true });
       const tv = await open({ tv: true, viewport: { width: 1920, height: 1080 }, hash: '#quark' }); await tv.page.locator('nav a[href="#favorites"]').focus(); await tv.page.keyboard.press('ArrowDown'); assert.equal(await tv.page.evaluate(() => document.activeElement.getAttribute('href')), '#quark'); await tv.page.keyboard.press('Enter');
       await tv.page.getByRole('button', { name: '查看 夸克电影样例', exact: true }).waitFor(); await tv.page.screenshot({ path: join(output, 'tv-quark-library.png') });
+      const searchRequests = [];
+      await p.route(url => url.origin === base && url.pathname === '/api/quark/library' && url.searchParams.has('q'), async route => {
+        const { q, category, year } = Object.fromEntries(new URL(route.request().url()).searchParams);
+        searchRequests.push({ q, category, year });
+        const items = q === 'World' && (!year || year === '2025')
+          ? [cloudMovie, { ...cloudFilm, category: 'tv' }].filter(item => category === 'all' || item.category === category) : [];
+        return route.fulfill({ json: { items, hasMore: false, facets: { years: ['2025'] }, errors: [] } });
+      });
+      await p.locator('nav a[href="#quark"]').click();
+      const search = p.getByRole('searchbox', { name: '夸克影院片名' });
+      const results = p.locator('#quark-library-results');
+      const searchForm = p.getByRole('search', { name: '搜索夸克片库' });
+      await search.fill('World'); await search.press('Enter');
+      await results.getByRole('button', { name: `查看 ${cloudFilm.title}`, exact: true }).waitFor();
+      assert.equal(await results.locator('.media-card').count(), 2);
+      assert.deepEqual(searchRequests.at(-1), { q: 'World', category: 'all', year: '' });
+      await p.locator('.category-tabs').getByRole('button', { name: '电视剧', exact: true }).click();
+      await filterTag(quarkFilter(p, '上映年份'), '2025').click();
+      await results.getByRole('button', { name: `查看 ${cloudFilm.title}`, exact: true }).click();
+      assert.deepEqual(searchRequests.at(-1), { q: 'World', category: 'tv', year: '2025' });
+      await p.getByRole('button', { name: '返回夸克影院', exact: true }).click();
+      assert.equal(await search.inputValue(), 'World');
+      assert.equal(await results.locator('.media-card').count(), 1);
+      assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, '手机宽度可容纳搜索及清除按钮');
+      await search.fill('无匹配片名'); await searchForm.getByRole('button', { name: '搜索', exact: true }).click();
+      await results.getByText('没有找到匹配的片目', { exact: true }).waitFor();
+      await searchForm.getByRole('button', { name: '清除搜索', exact: true }).click();
+      await results.getByRole('button', { name: `查看 ${cloudMovie.title}`, exact: true }).waitFor();
+      assert.equal(await search.inputValue(), '');
+      const fallback = [
+        { ...cloudMovie, id: '7654399', title: '豆瓣封面回退', poster: 'https://img3.doubanio.com/view/photo/m_ratio_poster/public/p7654399.jpg' },
+        { ...cloudMovie, id: 'tmdb:movie:7654399', title: 'TMDB 封面回退', poster: 'https://image.tmdb.org/t/p/w342/back-up.jpg' },
+      ];
+      const proxyFailures = [], cdnReads = [];
+      await p.route(url => url.origin === base && url.pathname === '/api/quark/library' && url.searchParams.get('q') === '封面回退', route => route.fulfill({ json: { items: fallback, hasMore: false, errors: [] } }));
+      await p.route(url => url.origin === base && url.pathname === '/api/quark/library/poster' && fallback.some(item => item.id === url.searchParams.get('id')), route => {
+        proxyFailures.push(new URL(route.request().url()).searchParams.get('id'));
+        return route.fulfill({ status: 504, body: 'proxy timed out' });
+      });
+      for (const item of fallback) await p.route(item.poster, route => {
+        assert.equal(route.request().headers().referer, undefined);
+        cdnReads.push(item.id);
+        return route.fulfill({ contentType: 'image/png', body: cloudPosterPng });
+      });
+      await search.fill('封面回退'); await search.press('Enter');
+      await until(() => results.locator('.poster-link img').evaluateAll(images => images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0)), '代理超时后两家 CDN 的海报实际解码');
+      assert.deepEqual(proxyFailures.sort(), cdnReads.sort());
       app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map(id => ({ id, name: id, api: `https://api.example.com/${id}`, enabled: true })) });
       const normal = await open({ hash: '#detail?source=first&id=movie' }); await until(() => normal.page.locator('.detail-poster').evaluate(image => image.complete && image.naturalWidth > 0).catch(() => false), '普通外源海报仍直连并实际解码'); assert.equal(await normal.page.locator('.detail-poster').getAttribute('src'), movie.poster); assert.equal(await normal.page.locator('#quark-resources').count(), 0);
       await normal.page.locator('#source-row').getByRole('button', { name: 'second', exact: true }).waitFor(); await normal.page.getByText('正在验证可播放来源…', { exact: true }).waitFor({ state: 'hidden' });
       await until(() => normal.page.locator('video').evaluate(video => video.readyState >= 2).catch(() => false), '普通页面后台请求完成后恢复测试配置');
       assert.equal(cloudPosterDirectReads.length, directPosters); assert.ok(cloudPosterReads.includes(cloudFilm.id));
-      console.log('PASS 独立夸克影院四分类/筛选/热门年份与评分排序/分页、列表和详情同源海报实际解码/普通外源海报直连、中文缺失说明与折叠原文、收藏回跳/手机/TV；无普通源可浏览且不自动转存播放');
+      console.log('PASS 夸克影院筛选、排序、分页、跨分类片名搜索、返回搜索列表、双来源封面恢复、手机与 TV 布局');
     });
   }
 
@@ -1622,7 +1669,7 @@ try {
       await until(() => category('电视剧').innerText().then(value => value.includes('已就绪')), '资源设置轮询后显示豆瓣完成状态');
       await panel.getByText(/已完成 17\/17 个地区.*上次完成同步/).waitFor();
       await panel.getByText(/已检查 1,234\/1,282,207 条候选.*资料齐全 912 部/).waitFor();
-      assert.match(await category('电视剧').innerText(), /上次检查/);
+      assert.match(await category('电视剧').innerText(), /上次成功检查/);
 
       await p.locator('nav a[href="#home"]').click();
       await p.locator('#browse-results').waitFor();

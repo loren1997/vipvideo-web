@@ -4,7 +4,7 @@ import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkMovieProductionCountries } from './catalog-filters.mjs';
-import { request as networkRequest, readText } from './network.mjs';
+import { catalogTransportIssue, request as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
 const ATTRIBUTION = 'TMDB · JustWatch';
@@ -207,7 +207,7 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       if (wait > 0) await delay(wait, undefined, { signal });
       let response, abort;
       try {
-        response = await request(url.href, { timeout: 8000, signal, followRedirects: false, headers: {
+        response = await request(url.href, { timeout: 8000, signal, followRedirects: false, addressFallback: true, headers: {
           accept: 'application/json', 'accept-encoding': 'gzip, br', authorization: `Bearer ${accessToken}` } });
         response.on('error', () => {});
         if (response.finalUrl && response.finalUrl !== url.href) throw failure('TMDB 请求地址异常。');
@@ -238,7 +238,8 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         if ([404, 429, 503].includes(error.status)) throw error;
         if (attempt === 3) {
           if (error.responseStatus) throw error;
-          throw failure(error.code === 'MEDIA_SOURCE_TIMEOUT' ? 'TMDB 连接或读取超时。' : 'TMDB 连接或响应失败，请稍后重试。');
+          const issue = catalogTransportIssue(error);
+          throw failure(issue ? `TMDB ${issue}，请稍后重试。` : 'TMDB 连接或响应失败，请稍后重试。');
         }
       } finally {
         if (abort) signal.removeEventListener('abort', abort);

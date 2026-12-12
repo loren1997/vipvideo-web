@@ -1,7 +1,7 @@
 import { pipeline } from 'node:stream/promises';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
-import { request as networkRequest, readText } from './network.mjs';
+import { catalogTransportIssue, request as networkRequest, readText } from './network.mjs';
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -43,7 +43,7 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     const [year, month, date] = day.split('-');
     const url = 'https://files.tmdb.org/p/exports/movie_ids_' + month + '_' + date + '_' + year + '.json.gz';
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(240000)]);
-    const response = await request(url, { signal, timeout: 20000, followRedirects: false });
+    const response = await request(url, { signal, timeout: 20000, followRedirects: false, addressFallback: true });
     response.on('error', () => {});
     try {
       if (response.finalUrl && response.finalUrl !== url) throw new Error('地址异常');
@@ -104,7 +104,8 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     } catch (error) {
       shutdown.signal.throwIfAborted();
       if (error.importRetry) exportAt = Math.max(exportAt, now() + error.importRetry);
-      exportError = error.importRetry ? error.message : 'TMDB 电影索引暂时无法更新，稍后自动重试。';
+      const issue = catalogTransportIssue(error);
+      exportError = error.importRetry ? error.message : issue ? `TMDB 电影索引${issue}，稍后自动重试。` : 'TMDB 电影索引暂时无法更新，稍后自动重试。';
     }
   }
 
@@ -113,14 +114,18 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(15000)]);
     let response;
     try {
-      response = await request(url, { signal, timeout: 10000, followRedirects: false,
+      response = await request(url, { signal, timeout: 10000, followRedirects: false, addressFallback: true,
         headers: { accept: 'application/json', authorization: 'Bearer ' + accessToken } });
       response.on('error', () => {});
       if (response.finalUrl && response.finalUrl !== url) throw new Error('地址异常');
       if (response.statusCode === 404) return null;
       if ([401, 403].includes(response.statusCode)) throw failure('TMDB API Read Access Token 无效或没有访问权限。', HOUR, 401);
       if (response.statusCode === 429) throw failure('TMDB 请求受限，稍后自动继续导入。', retryDelay(response.headers?.['retry-after'], now()), 429);
-      if (response.statusCode !== 200) throw new Error('读取失败');
+      if (response.statusCode !== 200) {
+        const status = response.statusCode;
+        if (Number.isInteger(status) && status >= 100 && status <= 599) throw failure(`TMDB 电影资料返回 HTTP ${status}，稍后自动重试。`);
+        throw new Error('读取失败');
+      }
       const raw = JSON.parse(await readText(response, 1024 * 1024));
       signal.throwIfAborted();
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('格式异常');
@@ -128,7 +133,8 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     } catch (error) {
       shutdown.signal.throwIfAborted();
       if (error.importRetry) throw error;
-      throw failure('TMDB 电影数据暂时无法读取，稍后自动重试。');
+      const issue = catalogTransportIssue(error);
+      throw failure(issue ? `TMDB 电影资料${issue}，稍后自动重试。` : 'TMDB 电影数据暂时无法读取，稍后自动重试。');
     } finally { response?.destroy(); }
   }
 

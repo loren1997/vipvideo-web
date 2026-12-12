@@ -5,6 +5,7 @@ import { validQuarkTitleId } from './quark-catalog.mjs';
 
 const HOSTS = new Set(['img1.doubanio.com', 'img2.doubanio.com', 'img3.doubanio.com', 'img5.doubanio.com', 'img9.doubanio.com']);
 const MAX_IMAGE = 2 * 1024 * 1024, MAX_CACHE = 16 * 1024 * 1024, CACHE_TTL = 6 * 60 * 60 * 1000;
+const MAX_READS = 4, MAX_FLIGHTS = 104;
 const failure = (message, status = 502) => Object.assign(new Error(message), { status });
 function posterUrl(value, id) {
   let url;
@@ -34,8 +35,7 @@ export function createQuarkPosters({ catalog, request = networkRequest, now = Da
   }
   async function acquire(signal) {
     signal.throwIfAborted();
-    if (active < 2) { active++; return; }
-    if (waiting.length >= 32) throw failure('海报读取较多，请稍后重试', 503);
+    if (active < MAX_READS) { active++; return; }
     await new Promise((resolve, reject) => {
       const entry = { signal, resolve, abort: () => { const index = waiting.indexOf(entry); if (index >= 0) waiting.splice(index, 1); reject(signal.reason); } };
       waiting.push(entry); signal.addEventListener('abort', entry.abort, { once: true });
@@ -46,7 +46,7 @@ export function createQuarkPosters({ catalog, request = networkRequest, now = Da
     let response, abort;
     try {
       signal.throwIfAborted();
-      response = await request(url, { followRedirects: false, timeout: Math.max(1, deadline - now()), signal,
+      response = await request(url, { followRedirects: false, addressFallback: true, timeout: Math.max(1, deadline - now()), signal,
         headers: { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
          ...(new URL(url).hostname === 'image.tmdb.org' ? {} : { referer: 'https://movie.douban.com/' }),
          accept: 'image/webp,image/png,image/jpeg;q=0.9,image/*;q=0.8', 'accept-encoding': 'identity' } });
@@ -111,10 +111,10 @@ export function createQuarkPosters({ catalog, request = networkRequest, now = Da
       const key = url || `id:${id}`;
       let job = flights.get(key);
       if (!job) {
-        if (flights.size >= 34) throw failure('海报读取较多，请稍后重试', 503);
+        if (flights.size >= MAX_FLIGHTS) throw failure('海报读取较多，请稍后重试', 503);
         const controller = new AbortController(), deadline = now() + timeout;
         job = { controller, users: 0, done: false };
-        const timer = setTimeout(() => controller.abort(failure('豆瓣海报读取超时', 504)), timeout);
+        const timer = setTimeout(() => controller.abort(failure('海报读取超时', 504)), timeout);
         job.promise = (async () => {
           const target = url || await restore(id, controller.signal), cached = remembered(target);
           if (cached) return cached;

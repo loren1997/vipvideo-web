@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { request as networkRequest, readText } from './network.mjs';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkItemOrder, shortDramaGenre } from './catalog-filters.mjs';
+import { catalogTransportIssue, request as networkRequest, readText } from './network.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkItemOrder, quarkTitleKey, quarkTitleNames, shortDramaGenre } from './catalog-filters.mjs';
 import { isNetflixId, NETFLIX_GENRES } from './netflix-catalog.mjs';
 
 const ORIGIN = 'https://m.douban.com';
@@ -275,7 +275,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     return limited(async () => {
       let response;
       try {
-        response = await request(new URL(path, API).href, { timeout: 8000, followRedirects: false, signal,
+        response = await request(new URL(path, API).href, { timeout: 8000, followRedirects: false, addressFallback: true, signal,
           headers: { accept: 'application/json', 'accept-encoding': 'gzip, br', referer: `${ORIGIN}/`, 'user-agent': 'Mozilla/5.0 VipVideoWeb/1.0' } });
         response.on('error', () => {});
         signal.throwIfAborted();
@@ -300,6 +300,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       } catch (error) {
         // 安全传输会先拒绝 301；只允许下一步查询同 ID 的固定电视剧接口。
         if (/^movie\/[1-9]\d*$/.test(path) && error.message === '此请求不允许重定向') throw failure('该豆瓣条目可能属于电视剧', 404);
+        const issue = catalogTransportIssue(error);
+        if (issue) throw failure(`豆瓣目录${issue}，请稍后再试`);
         throw error.status ? error : failure('豆瓣目录连接失败，请稍后再试');
       }
       finally { response?.destroy(); }
@@ -426,7 +428,7 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     while (comicDiscoveryUntil.size > 6) comicDiscoveryUntil.delete(comicDiscoveryUntil.keys().next().value);
   }
 
-  function filters(options) {
+  function filters(options, titleSearch = false) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw failure('夸克影院筛选条件无效', 400);
     const category = options.category || 'movie', year = String(options.year || ''), sort = options.sort || 'release', page = Number(options.page ?? 1);
     const requestedGenre = options.genre || '';
@@ -437,8 +439,9 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     const language = selectedLanguage === 'all' ? 'all' : catalogLanguage(selectedLanguage);
     if (country === undefined || !['', 'netflix', 'all'].includes(platform) || !language) throw failure('夸克影院国家、平台或语言筛选条件无效', 400);
     const validGenre = !genre || (category === 'movie' ? quarkGenreAvailable(category, genre) : platform !== 'netflix' && GENRES.includes(genre) || platform && NETFLIX_GENRES.has(genre));
-    const maxPage = platform ? Math.floor(Number.MAX_SAFE_INTEGER / 30) : 25;
-    if (typeof category !== 'string' || !Object.hasOwn(CATEGORY_NAME, category) || !validGenre || year && !validYear(year, now()) || typeof sort !== 'string' || !Object.hasOwn(SORTS, sort) || !Number.isSafeInteger(page) || page < 1 || page > maxPage) throw failure('夸克影院筛选条件无效', 400);
+    const maxPage = titleSearch ? Math.floor(Number.MAX_SAFE_INTEGER / RELEASE_PAGE_SIZE) : platform ? Math.floor(Number.MAX_SAFE_INTEGER / 30) : 25;
+    const validCategory = Object.hasOwn(CATEGORY_NAME, category) || titleSearch && category === 'all';
+    if (typeof category !== 'string' || !validCategory || !validGenre || year && !validYear(year, now()) || typeof sort !== 'string' || !Object.hasOwn(SORTS, sort) || !Number.isSafeInteger(page) || page < 1 || page > maxPage) throw failure('夸克影院筛选条件无效', 400);
     return { category, genre, year, country, platform, sort, page, language };
   }
 
@@ -644,15 +647,29 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
       unavailable: missed > 0 && missed === ids.length, errors: missed ? ['部分已核实字幕的影片目录暂不可读取，可稍后重新加载。'] : [] };
   }
 
+  function cachedTitleRows(category) {
+    const categories = category === 'all' ? Object.keys(CATEGORY_NAME) : [category];
+    const items = new Map();
+    for (const key of categories) {
+      const base = releaseIndexes.get(releaseCategoryKey(key)) || readStoredReleaseIndex(key);
+      collectReleaseRows(items, base?.items || []);
+    }
+    for (const index of releaseIndexes.values()) collectReleaseRows(items, index.items);
+    for (const entry of pages.values()) collectReleaseRows(items, entry.items);
+    collectReleaseRows(items, [...subjects.values()].map(entry => entry.item));
+    return [...items.values(), ...(netflix?.status?.().items || [])];
+  }
+
   async function browseRelease(values, coverage, subtitles, revision, snapshot = false, statusOnly = false) {
     if (revision && !/^[0-9a-f-]{36}$/u.test(revision)) throw failure('上映时间目录版本无效', 400);
-    const { category, genre, year, country, page, sort } = values;
+    const { category, genre, year, country, page, sort, search } = values;
     const ids = subtitles === 'all' ? [] : subtitleIds(coverage, subtitles);
-    const key = JSON.stringify([category, genre, year, country, subtitles, ids, sort, snapshot]);
+    const key = JSON.stringify([category, genre, year, country, subtitles, ids, sort, snapshot, search]);
     let view = releaseViews.get(revision);
     if (revision && view?.key !== key) throw failure('上映时间目录已刷新，请重新打开列表。', 409);
-    const expandedThrough = view ? view.expandedThrough : snapshot && category === 'movie' && subtitles === 'all' ? expanded?.index.watermark() : undefined;
-    const douban = subtitles === 'all' && supportsDoubanGenre(genre);
+    const expandedThrough = view ? view.expandedThrough : snapshot && (category === 'movie' || category === 'all') && subtitles === 'all' ? expanded?.index.watermark() : undefined;
+    if (search && expandedThrough && expanded.index.searchReady?.() === false) return { indexing: true, items: [], hasMore: false };
+    const douban = !search && subtitles === 'all' && supportsDoubanGenre(genre);
     const source = !view && douban ? releaseIndex(snapshot ? { category, genre: '', year: '', country: '' } : values) : undefined;
     if (source && !source.index && !expandedThrough) return { ...values, subtitles, indexing: true, ...(!source.job ? { queued: true } : {}), items: [], hasMore: false,
       facets: { genres: quarkGenreFacets(category), countries: [...QUARK_COUNTRIES] } };
@@ -662,7 +679,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     if (!view) {
       const at = now();
       const feeds = [];
-      if (subtitles !== 'all') feeds.push(await confirmedSubtitles(ids, values));
+      if (search) feeds.push({ items: cachedTitleRows(category) });
+      else if (subtitles !== 'all') feeds.push(await confirmedSubtitles(ids, values));
       else {
         if (source?.index) {
           const { index } = source;
@@ -688,13 +706,15 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
           const record = current ? mergeReleaseItem(item, current) : item;
           return { ...record, ...(snapshot ? { year: releaseCatalogueYear(record) } : {}) };
         })
-        .filter(item => matchesQuarkCategory(item, category) && isQuarkReleased(item, at) && matchesQuarkGenre(item, genre)
+        .filter(item => matchesQuarkCategory(item, category === 'all' ? item.category : category) && Object.hasOwn(CATEGORY_NAME, item.category)
+          && isQuarkReleased(item, at) && matchesQuarkGenre(item, genre) && (!search || quarkTitleNames(item).some(name => name.includes(search)))
           && (!year || item.year === year) && matchesQuarkCountry(item.countries, country)
-          && (category !== 'anime' || !comicIds.has(item.id) && !learnedComicFamilies.has(motionComicSeriesKey(item.title))))
+          && (item.category !== 'anime' || !comicIds.has(item.id) && !learnedComicFamilies.has(motionComicSeriesKey(item.title))))
         .sort((a, b) => compareQuarkItems(a, b, sort) || a.id.localeCompare(b.id));
       const facet = name => [...new Set(feeds.flatMap(feed => feed.facets?.[name] || []))];
+      const years = search ? [...new Set(items.map(item => item.year).filter(Boolean))] : facet('years');
       view = { key, items, expandedThrough, scopeEnabled, scopeIndex: scope?.index, incomplete: feeds.some(feed => feed.incomplete), unavailable: !items.length && feeds.some(feed => feed.unavailable), errors: [...new Set(feeds.flatMap(feed => feed.errors || []))],
-        facets: { genres: quarkGenreFacets(category, [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])]), years: facet('years').sort().reverse(), countries: [...QUARK_COUNTRIES] } };
+        facets: { genres: quarkGenreFacets(category, [...new Set([...GENRES, ...NETFLIX_GENRES, ...facet('genres')])]), years: years.sort().reverse(), countries: [...QUARK_COUNTRIES] } };
       revision = randomUUID();
     }
     retain(releaseViews, revision, view, 12);
@@ -728,7 +748,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         const key = releaseCategoryKey(category);
         const index = releaseIndexes.get(key) || readStoredReleaseIndex(category);
         const state = releaseJobs.has(key) ? 'indexing' : index?.retryAt ? 'retrying' : index ? 'ready' : 'waiting';
-        doubanCategories[category] = { state, ...(index && !index.partial ? { updatedAt: index.at } : {}) };
+        doubanCategories[category] = { state, ...(index && !index.partial ? { updatedAt: index.at } : {}),
+          ...(state === 'retrying' && index.errors?.length ? { error: index.errors.at(-1) } : {}) };
         for (const item of index?.items || []) {
           const current = subjects.get(item.id)?.item;
           collect(current ? mergeReleaseItem(item, current) : item, category);
@@ -952,6 +973,13 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     },
 
     async browseCombined(options, coverage = new Map(), warm = false) {
+      if (options?.q !== undefined && options.q !== '') {
+        if (typeof options.q !== 'string' || options.q.length > 120 || options.subtitles !== undefined && options.subtitles !== 'all') throw failure('夸克影院搜索条件无效', 400);
+        const values = filters({ ...options, category: options.category || 'all', platform: 'all', language: 'all' }, true);
+        const search = quarkTitleKey(options.q);
+        if (!search) return { ...values, items: [], hasMore: false, errors: [], facets: { genres: quarkGenreFacets(values.category), countries: [...QUARK_COUNTRIES] } };
+        return browseRelease({ ...values, search }, coverage, 'all', options.catalogRevision, true);
+      }
       const values = filters({ ...options, platform: 'all', language: 'all' });
       const subtitles = options.subtitles ?? 'all';
       if (!['all', 'zh', 'foreign'].includes(subtitles)) throw failure('夸克影院字幕筛选条件无效', 400);

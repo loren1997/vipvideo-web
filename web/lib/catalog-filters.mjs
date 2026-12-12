@@ -94,6 +94,12 @@ export function matchesQuarkGenre(item, genre) {
   return !genre || item.genres?.includes(genre) || item.category === 'movie' && genre === '悬疑' && item.genres?.includes('惊悚');
 }
 
+export const quarkTitleKey = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+
+export function quarkTitleNames(item) {
+  return [...new Set([item.title, item.originalTitle, item.englishTitle, ...(item.aliases || [])].map(quarkTitleKey).filter(Boolean))];
+}
+
 export function isQuarkReleased(item, at = Date.now()) {
   if (!['released', 'screened'].includes(item.releaseStatus)) return false;
   const today = new Date(at).toISOString().slice(0, 10);

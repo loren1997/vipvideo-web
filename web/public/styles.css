@@ -59,6 +59,10 @@ main { min-height:calc(100vh - 220px); }
 .search-form,.url-form { display:flex; gap:10px; }
 .search-form input,.url-form input { flex:1; }
 .search-form { margin-bottom:26px; }
+.quark-library-section > .section-heading { flex-wrap:wrap; gap:12px; }
+.quark-search-form { flex:1 1 320px; max-width:430px; margin:0 0 0 auto; }
+.quark-search-form input { min-width:0; }
+.quark-search-form .button { flex-shrink:0; }
 .url-panel { padding:21px 24px; border:1px solid var(--line); background:linear-gradient(110deg,#1d2a37,#18222e); border-radius:12px; margin-bottom:32px; }
 .url-panel h2 { font-size:17px; margin-bottom:4px; }
 .url-panel .muted { margin-bottom:15px; }
