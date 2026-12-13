@@ -146,9 +146,66 @@ test('hardware video can begin with three buffered fragments while live playback
     const playlist = await readFile(f.calls.at(-1).args.at(-1), 'utf8');
     assert.match(playlist, /segment000002\.ts/);
     await f.service.cancel(video.id, 'device-a');
-    const live = await start(f.service, { live: true });
+    const live = await start(f.service, { live: true, quality: 1080 });
     assert.equal(live.acceleration, 'vaapi');
     assert.equal(await readFile(f.calls.at(-1).args.at(-1), 'utf8'), manifest);
+  } finally { await f.close(); }
+});
+
+test('1080p VAAPI startup waits for twelve seconds of distinct, nonempty fragments', { timeout: 2000 }, async t => {
+  let lastFragmentReady = false;
+  const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { now: () => 1000 }, run: async ({ args, child }) => {
+    const playlist = args.at(-1), dir = join(playlist, '..');
+    const fragment = Buffer.alloc(752, 0x47);
+    for (const id of [0, 1, 2]) await writeFile(join(dir, `segment00000${id}.ts`), fragment);
+    await writeFile(join(dir, 'segment000003.ts'), '');
+    const partial = '#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXTINF:3.25,\nsegment000000.ts\n' +
+      '#EXTINF:3.25,\nsegment000001.ts\n#EXTINF:2.25,\nsegment000002.ts\n' +
+      '#EXTINF:3.25,\nsegment000000.ts\n';
+    await writeFile(playlist, partial);
+    await new Promise(done => setTimeout(done, 60));
+    if (child.finished) return;
+    await writeFile(`${playlist}.tmp`, partial + '#EXTINF:3.25,\nsegment000003.ts\n');
+    await rename(`${playlist}.tmp`, playlist);
+    await new Promise(done => setTimeout(done, 60));
+    if (child.finished) return;
+    lastFragmentReady = true;
+    await writeFile(join(dir, 'segment000003.ts'), fragment);
+  } });
+  try {
+    const task = await start(f.service, { quality: 1080, signal: t.signal });
+    assert.equal(task.acceleration, 'vaapi');
+    assert.equal(lastFragmentReady, true);
+  } finally { await f.close(); }
+});
+
+for (const [limit, startupTimeout, waitLimit] of [['startup deadline', 600, 500], ['reserve wait limit', 20_000, 8000]]) {
+  test(`1080p VAAPI startup releases playable video at the ${limit}`, { timeout: 2000 }, async t => {
+    let clock = 1000;
+    const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { startupTimeout, now: () => clock }, run: async ({ write }) => {
+      await write();
+      await new Promise(done => setTimeout(done, 60));
+      clock += waitLimit - 1;
+      await new Promise(done => setTimeout(done, 60));
+      clock += 1;
+    } });
+    try {
+      const task = await start(f.service, { quality: 1080, signal: t.signal });
+      assert.equal(task.acceleration, 'vaapi');
+      assert.equal(clock, 1000 + waitLimit);
+    } finally { await f.close(); }
+  });
+}
+
+test('1080p VAAPI startup releases a short finished video', { timeout: 2000 }, async t => {
+  const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { now: () => 1000 }, run: async ({ args }) => {
+    const playlist = args.at(-1);
+    await writeFile(join(playlist, '..', 'segment000000.ts'), Buffer.alloc(752, 0x47));
+    await writeFile(playlist, manifest + '#EXT-X-ENDLIST\n');
+  } });
+  try {
+    const task = await start(f.service, { quality: 1080, signal: t.signal });
+    assert.equal(task.acceleration, 'vaapi');
   } finally { await f.close(); }
 });
 

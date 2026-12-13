@@ -28,6 +28,23 @@ const failure = (message, status = 502, cause) => Object.assign(new Error(messag
 const wait = milliseconds => new Promise(done => setTimeout(done, milliseconds));
 const diagnostics = value => String(value).replace(/https?:\/\/[^\s'"<>]+/gi, '[媒体链接]').replace(/[\x00-\x08\x0b-\x1f]/g, '').slice(-4096);
 const notSeekable = () => Object.assign(failure('原文件暂不支持定位续播，请从头播放或换官方在线线路', 409), { code: 'TRANSCODE_INPUT_NOT_SEEKABLE' });
+function segmentsForReserve(lines, seconds) {
+  const segments = new Set();
+  let duration = 0, total = 0;
+  for (const line of lines) {
+    if (line.startsWith('#EXTINF:')) duration = Number(line.slice(8).split(',', 1)[0]);
+    else if (line && !line.startsWith('#')) {
+      if (!Number.isFinite(duration) || duration <= 0) return [];
+      if (!segments.has(line)) {
+        segments.add(line);
+        total += duration;
+        if (total >= seconds) return [...segments];
+      }
+      duration = 0;
+    }
+  }
+  return [];
+}
 function matchingRange(status, header, start, end) {
   const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(header('content-range') || ''));
   if (status !== 206 || !match) return false;
@@ -510,6 +527,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   }
   async function ready(task, deadline, acceleration) {
     const bufferHardwareVideo = acceleration === 'vaapi' && !task.live;
+    const bufferFullHd = bufferHardwareVideo && task.quality === 1080;
     let bufferUntil;
     while (now() < deadline) {
       assertValid(task);
@@ -523,10 +541,12 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         const required = task.colorSpace === 'dolby-vision' && !(buffered.length === 1 && ended) ? 2 : 1;
         if (buffered.length >= required && (await Promise.all(buffered.slice(0, required).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) {
           task.produced = true;
-          // Build a small playback reserve without increasing the sustained input rate or delaying live TV.
-          bufferUntil ??= Math.min(now() + 2500, deadline - Math.max(100, pollInterval));
-          if (!bufferHardwareVideo || ended || now() >= bufferUntil || buffered.length >= 3 &&
-              (await Promise.all(buffered.slice(0, 3).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) return;
+          if (!bufferHardwareVideo || ended) return;
+          // Build a reserve for 1080p read stalls while keeping it within the existing startup deadline.
+          bufferUntil ??= Math.min(now() + (bufferFullHd ? 8000 : 2500), deadline - Math.max(100, pollInterval));
+          if (now() >= bufferUntil) return;
+          const reserve = bufferFullHd ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
+          if (reserve.length && (await Promise.all(reserve.map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) return;
         }
       } catch (error) { if (!['ENOENT'].includes(error.code)) throw error; }
       assertValid(task);
