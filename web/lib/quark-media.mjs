@@ -87,7 +87,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
     finally { clearTimeout(timer); }
   }
   const service = {
-    async playback(assetId, { valid: authorized = () => true, owner, quality, deferOriginalColor = false, signal, officialSdrFallback = false } = {}) {
+    async playback(assetId, { valid: authorized = () => true, owner, quality, deferOriginalColor = false, signal, officialSdrFallback = false, originalFile = false } = {}) {
       if (quality !== undefined && ![720, 1080, 2160].includes(quality)) throw failure('兼容播放清晰度不正确', 400);
       if (!authorized()) throw failure('登录会话已结束，请重新登录', 401);
       const before = generation;
@@ -95,6 +95,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
       const descriptor = await quark.playback(assetId, {
         valid: () => authorized() && !signal?.aborted && before === generation,
         ...(officialSdrFallback ? { officialSdrFallback: true } : {}),
+        ...(originalFile ? { originalFile: true } : {}),
       });
       if (signal?.aborted) throw failure('播放准备已取消', 499);
       if (!authorized()) throw failure('登录会话已结束，请重新登录', 401);
@@ -155,6 +156,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
       const id = randomBytes(16).toString('hex'), proxyPath = `/api/quark/media/${id}`;
       const metadata = descriptor.metadata || {}, version = String(metadata.version || assetId).slice(0, 300), sourceColorSpace = metadata.sourceColorSpace ?? 'unknown';
       if (!colors.has(sourceColorSpace) || sourceColorSpace === 'browser-default') throw failure('夸克原文件色彩信息无效', 502);
+      if (originalFile && metadata.mode !== 'download') throw failure('内嵌字幕需要读取夸克原文件', 409);
       if (officialSdrFallback && (metadata.mode !== 'official' || sourceColorSpace !== 'dolby-vision')) throw failure('夸克未提供可验证的官方 SDR 线路', 409);
       const dolbyRisk = sourceColorSpace === 'dolby-vision' || [...candidates.values(), ...variants.values(), ...qualities.values()].some(row => row.colorSpace === 'dolby-vision');
       const lease = { id, assetId, episode, sourceColorSpace, dolbyRisk, originalDolby: metadata.mode === 'download' && sourceColorSpace === 'dolby-vision', proxyPath, category: metadata.category, generation, authorized, owner, expires: now() + 2 * 60 * 60_000, streams: new Set(), controller: new AbortController() };
@@ -209,7 +211,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
       } catch (error) {
         close(lease);
         leases.delete(id);
-        if (!officialSdrFallback && lease.originalDolby && !signal?.aborted && authorized() && before === generation &&
+        if (!officialSdrFallback && !originalFile && lease.originalDolby && !signal?.aborted && authorized() && before === generation &&
             ['QUARK_COLOR_SOURCE_FAILED', 'QUARK_COLOR_SOURCE_TIMEOUT'].includes(error.code) &&
             error.upstreamStage === 'headers' && error.upstreamStatus == null && error.sourceReadRequests === 1 && error.sourceReadBytes === 0) {
           // Keep the original failure if a fresh official lease cannot confirm an SDR stream.

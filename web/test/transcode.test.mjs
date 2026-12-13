@@ -106,6 +106,52 @@ function probeRangeMedia(mode = 'valid', size = 4 * 1024 * 1024 + 17) {
 const rawDolby = { url: 'https://movies.example/original.mkv', type: 'mkv', colorSpace: 'dolby-vision' };
 const trustedDolbyProof = { colorSpace: 'dolby-vision', codec: 'hevc', dolbyVisionProfile: 5, dolbyVisionCompatibilityId: 0, rpuPresent: true, rpuSeen: true, blPresent: true, elPresent: false };
 
+test('only verified image subtitles are burned and VAAPI video decode and encode stay enabled', async () => {
+  const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi', TRANSCODE_ALLOW_SOFTWARE: 'false' }, colorProbe: { streams: [
+    { index: 3, codec_type: 'subtitle', codec_name: 'ass' },
+    { index: 4, codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle', tags: { title: '中文 PGS' } },
+    { index: 5, codec_type: 'subtitle', codec_name: 'dvd_subtitle' },
+    { index: 6, codec_type: 'video', codec_name: 'hdmv_pgs_subtitle' },
+  ] } });
+  const input = { episode: { ...rawDolby, sourceColorSpace: 'dolby-vision' }, owner: 'device-a', valid: () => true };
+  try {
+    const tracks = await f.service.bitmapSubtitles(input);
+    assert.deepEqual(tracks.map(track => [track.index, track.format]), [[4, 'PGS'], [5, 'VobSub']]);
+    await assert.rejects(start(f.service, { ...input, bitmapSubtitle: 3 }), statusError(409));
+    assert.equal(f.calls.some(call => call.args.includes('h264_vaapi')), false);
+    const task = await start(f.service, { ...input, bitmapSubtitle: 4, trustedColorProbe: trustedDolbyProof });
+    assert.equal(task.bitmapSubtitle, 4);
+    assert.equal(task.acceleration, 'vaapi');
+    const args = f.calls.find(call => call.args.includes('h264_vaapi')).args;
+    assert.equal(args[args.indexOf('-hwaccel') + 1], 'vaapi');
+    const filter = args[args.indexOf('-filter_complex') + 1];
+    assert.match(filter, /libplacebo=.*apply_dolbyvision=1.*hwdownload.*\[0:4\]\[picture\]scale2ref.*overlay=.*hwupload/);
+    assert.doesNotMatch(filter, /\[0:3\]/);
+  } finally { await f.close(); }
+});
+
+test('hardware video can begin with three buffered fragments while live playback can start with one', async () => {
+  let starts = 0;
+  const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, run: async ({ args, write }) => {
+    await write();
+    if (++starts === 2) return;
+    const dir = join(args.at(-1), '..');
+    await new Promise(done => setTimeout(done, 40));
+    for (const id of [1, 2]) await writeFile(join(dir, `segment00000${id}.ts`), Buffer.alloc(752, 0x47));
+    await writeFile(args.at(-1), manifest + '#EXTINF:2,\nsegment000001.ts\n#EXTINF:2,\nsegment000002.ts\n');
+  } });
+  try {
+    const video = await start(f.service);
+    assert.equal(video.acceleration, 'vaapi');
+    const playlist = await readFile(f.calls.at(-1).args.at(-1), 'utf8');
+    assert.match(playlist, /segment000002\.ts/);
+    await f.service.cancel(video.id, 'device-a');
+    const live = await start(f.service, { live: true });
+    assert.equal(live.acceleration, 'vaapi');
+    assert.equal(await readFile(f.calls.at(-1).args.at(-1), 'utf8'), manifest);
+  } finally { await f.close(); }
+});
+
 test('trusted original Dolby proof avoids duplicate inspection and keeps encoder range limits', async () => {
   const source = probeRangeMedia('valid', 9 * 1024 * 1024);
   const f = await fixture({ media: source.media, hungColorProbe: true, run: async ({ input, args, write }) => {

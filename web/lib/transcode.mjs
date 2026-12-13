@@ -12,6 +12,8 @@ const speeds = new Set([0.5, 0.75, 1, 1.25, 1.5, 2, 3]);
 const qualities = new Map([[720, { width: 1280, bitrate: 2500, maxrate: 3500 }], [1080, { width: 1920, bitrate: 5000, maxrate: 7000 }], [2160, { width: 3840, bitrate: 14000, maxrate: 18000 }]]);
 const inputFormats = { hls: 'hls', mp4: 'mov', mkv: 'matroska', webm: 'matroska', avi: 'avi', mpegts: 'mpegts' };
 const rawInputFormats = 'mov,matroska,webm,mpegts,avi';
+const bitmapFormats = new Map([['hdmv_pgs_subtitle', 'PGS'], ['dvd_subtitle', 'VobSub'], ['dvb_subtitle', 'DVB']]);
+const validBitmapIndex = index => Number.isSafeInteger(index) && index >= 0 && index <= 1023;
 const colorSpaces = new Set(['sdr', 'pq', 'hlg', 'dolby-vision', 'hdr', 'unknown', 'browser-default']);
 const sourceTransportHints = new Map([
   ['ECONNRESET', '媒体连接被断开'], ['ECONNREFUSED', '媒体连接被拒绝'], ['ETIMEDOUT', '媒体连接超时'],
@@ -438,28 +440,74 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (task.probeAttempt === attempt) delete task.probeAttempt;
     }
   }
+  async function bitmapSubtitles({ episode, owner, valid: isValid, mediaOverride, proxyPath = '/api/media', signal } = {}) {
+    const selectedMedia = mediaOverride ?? media;
+    if (!enabled || closed) throw failure('兼容播放已关闭', 503);
+    if (!selectedMedia?.playback || !selectedMedia?.serve || typeof owner !== 'string' || !owner || owner.length > 256 || typeof isValid !== 'function' ||
+        !Object.hasOwn(inputFormats, episode?.type) || typeof episode.url !== 'string' || episode.url.length > 8192 || !/^\/api\/[a-z0-9/_-]{1,120}$/.test(proxyPath)) throw failure('字幕轨道查询参数无效', 400);
+    if (episode.type === 'hls') return [];
+    if (inspection && !inspection.stopped) throw failure('媒体检查繁忙，请稍后查询内嵌字幕', 409);
+    const url = validateUrl(episode.url).href;
+    const task = inspection = { owner, valid: () => !signal?.aborted && isValid(), stopped: false, type: episode.type, inspectOnly: true, position: 0, media: selectedMedia, proxyPath };
+    const scope = task.probeReads = { bytes: 0, reserved: 0, requests: 0, responses: new Set() };
+    const failed = new Promise(done => { scope.failed = done; });
+    const abort = () => { void cleanup(task).catch(error => logger.error('停止内嵌字幕检查失败', diagnostics(error.message))); };
+    let timer;
+    try {
+      if (signal?.aborted) throw failure('字幕轨道查询已取消', 499);
+      signal?.addEventListener('abort', abort, { once: true });
+      assertValid(task);
+      task.playback = selectedMedia.playback({ lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
+      task.input = await bridge(task); assertValid(task);
+      const attempt = task.probeAttempt = runProcess(['-v', 'error', '-threads', '1', '-protocol_whitelist', 'http,tcp,crypto', '-format_whitelist', rawInputFormats,
+        '-analyzeduration', '1000000', '-probesize', '1048576', '-reconnect', '1', '-reconnect_delay_max', '0',
+        ...(task.type === 'mp4' ? ['-ignore_chapters', '1'] : []), '-i', task.input, '-select_streams', 's', '-show_entries', 'stream=index,codec_name,codec_type:stream_tags=title,language', '-of', 'json'], undefined, { command: probeExecutable, capture: true });
+      await Promise.race([attempt.promise, failed, new Promise(done => { timer = setTimeout(done, 15000); })]);
+      assertValid(task);
+      if (scope.error) throw failure('原文件读取失败，无法检查内嵌字幕', scope.error.status);
+      if (!attempt.done) throw failure('检查内嵌字幕超时，请稍后重试', 504);
+      if (attempt.error || attempt.code !== 0 || attempt.oversized) throw failure('无法读取原文件的字幕轨道');
+      let result;
+      try { result = JSON.parse(attempt.stdout); } catch { throw failure('原文件的字幕轨道信息无效'); }
+      if (!Array.isArray(result?.streams)) throw failure('原文件的字幕轨道信息无效');
+      return result.streams.filter(track => track?.codec_type === 'subtitle' && bitmapFormats.has(track.codec_name) && validBitmapIndex(track.index)).slice(0, 32).map(track => {
+        const format = bitmapFormats.get(track.codec_name);
+        const label = [track.tags?.title, track.tags?.language].find(value => typeof value === 'string' && value.trim() && value !== 'und');
+        const name = label?.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) || `轨道 ${track.index} · ${format}`;
+        return { index: track.index, name, format };
+      });
+    } finally {
+      clearTimeout(timer); signal?.removeEventListener('abort', abort); await cleanup(task);
+    }
+  }
   function argumentsFor(task, acceleration) {
     const { width, bitrate, maxrate } = qualities.get(task.quality);
     const size = `w='min(${width},iw)':h='min(${task.quality},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2`;
     const scale = `scale=${size}`;
-    const dolby = task.colorSpace === 'dolby-vision', hardware = acceleration === 'vaapi';
+    const dolby = task.colorSpace === 'dolby-vision', hardware = acceleration === 'vaapi', burn = task.bitmapSubtitle !== undefined;
     const toneMapped = dolby || task.sourceColorSpace === 'dolby-vision' && ['pq', 'hlg'].includes(task.colorSpace);
     const toneMap = `${scale},zscale=transfer=linear:npl=100,format=gbrpf32le,zscale=primaries=bt709,tonemap=tonemap=hable:desat=2,zscale=transfer=bt709:matrix=bt709:range=limited,format=yuv420p,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL`;
     // The original HEVC RPU must reach libplacebo; an already miscoloured AVC stream cannot be repaired here.
-    const dolbyMap = `fps='if(gt(source_fps,0),min(source_fps,30),30)',${hardware ? 'hwmap=derive_device=vulkan,format=vulkan' : 'hwupload'},libplacebo=${size}:format=yuv420p:apply_dolbyvision=1:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=hable:peak_detect=false:upscaler=none:downscaler=none,hwdownload,format=yuv420p${hardware ? ',format=nv12,hwupload' : ''}`;
+    const dolbyMap = `fps='if(gt(source_fps,0),min(source_fps,30),30)',${hardware ? 'hwmap=derive_device=vulkan,format=vulkan' : 'hwupload'},libplacebo=${size}:format=yuv420p:apply_dolbyvision=1:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:tonemapping=hable:peak_detect=false:upscaler=none:downscaler=none,hwdownload,format=yuv420p${hardware && !burn ? ',format=nv12,hwupload' : ''}`;
+    const videoFilter = dolby ? dolbyMap : toneMapped ? toneMap : hardware ? `scale_vaapi=${size}:format=nv12${burn ? ',hwdownload,format=nv12' : ''}` : `${scale},format=yuv420p`;
+    // Compose only after scaling and color conversion, then return the frames to VAAPI for encoding.
+    const captionFilter = `[0:v:0]${videoFilter}[picture];[0:${task.bitmapSubtitle}][picture]scale2ref=w=iw:h=ih[caption][base];[base][caption]overlay=eof_action=pass:repeatlast=0${hardware ? ',format=nv12,hwupload' : ''}[video]`;
     return ['-hide_banner', '-loglevel', 'info', '-nostats', '-nostdin', '-threads', dolby && !hardware ? '4' : '1', '-filter_threads', '1',
-      ...(dolby ? ['-init_hw_device', hardware ? `vaapi=va:${device}` : 'vulkan=vk:0', '-filter_hw_device', hardware ? 'va' : 'vk'] : []),
-      ...(hardware ? ['-hwaccel', 'vaapi', '-hwaccel_device', dolby ? 'va' : device, '-hwaccel_output_format', 'vaapi'] : []),
+      ...(dolby || hardware && burn ? ['-init_hw_device', hardware ? `vaapi=va:${device}` : 'vulkan=vk:0', '-filter_hw_device', hardware ? 'va' : 'vk'] : []),
+      ...(hardware ? ['-hwaccel', 'vaapi', '-hwaccel_device', dolby || burn ? 'va' : device, '-hwaccel_output_format', 'vaapi'] : []),
       '-protocol_whitelist', 'http,tcp,crypto', '-readrate', String(task.speed), ...(task.position > 0 ? ['-ss', String(task.position)] : []),
       ...(task.type === 'hls' ? ['-f', 'hls'] : ['-format_whitelist', rawInputFormats]),
       ...(task.type === 'hls' ? ['-allowed_extensions', 'ALL'] : []), ...(task.encoderReads ? ['-reconnect', '1'] : []), '-i', task.input,
-      '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn', '-vf', dolby ? dolbyMap : toneMapped ? toneMap : hardware ? `scale_vaapi=${size}:format=nv12` : `${scale},format=yuv420p`,
+      ...(burn ? ['-filter_complex_threads', '1', '-filter_complex', captionFilter, '-map', '[video]'] : ['-map', '0:v:0', '-vf', videoFilter]),
+      '-map', '0:a:0?', '-sn', '-dn',
       ...(toneMapped ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
       '-c:v', acceleration === 'vaapi' ? 'h264_vaapi' : 'libx264', ...(acceleration === 'vaapi' ? ['-rc_mode', 'VBR', '-b:v', `${bitrate}k`] : ['-preset', 'veryfast', '-crf', '23']),
       '-maxrate', `${maxrate}k`, '-bufsize', `${maxrate * 2}k`, '-r', '30', '-threads', '1', '-force_key_frames', 'expr:gte(t,n_forced*2)', '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
       '-f', 'hls', '-hls_time', '2', '-hls_list_size', task.quality === 2160 ? '15' : '30', '-hls_flags', 'delete_segments+temp_file', '-hls_segment_filename', join(task.dir, 'segment%06d.ts'), join(task.dir, 'index.m3u8')];
   }
-  async function ready(task, deadline) {
+  async function ready(task, deadline, acceleration) {
+    const bufferHardwareVideo = acceleration === 'vaapi' && !task.live;
+    let bufferUntil;
     while (now() < deadline) {
       assertValid(task);
       if (task.inputError) throw task.inputError;
@@ -468,10 +516,15 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         const lines = body.split(/\r?\n/).map(line => line.trim());
         const segments = lines.filter(line => line && !line.startsWith('#'));
         if (Buffer.byteLength(body) > 128 * 1024 || !body.startsWith('#EXTM3U') || segments.some(file => !/^segment\d{6,12}\.ts$/.test(file))) throw failure('兼容播放输出清单无效');
-        const dolby = task.colorSpace === 'dolby-vision';
-        const buffered = dolby ? [...new Set(segments)] : segments;
-        const required = dolby && !(buffered.length === 1 && lines.includes('#EXT-X-ENDLIST')) ? 2 : 1;
-        if (buffered.length >= required && (await Promise.all(buffered.slice(0, required).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) { task.produced = true; return; }
+        const buffered = [...new Set(segments)], ended = lines.includes('#EXT-X-ENDLIST');
+        const required = task.colorSpace === 'dolby-vision' && !(buffered.length === 1 && ended) ? 2 : 1;
+        if (buffered.length >= required && (await Promise.all(buffered.slice(0, required).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) {
+          task.produced = true;
+          // Build a small playback reserve without increasing the sustained input rate or delaying live TV.
+          bufferUntil ??= Math.min(now() + 2500, deadline - Math.max(100, pollInterval));
+          if (!bufferHardwareVideo || ended || now() >= bufferUntil || buffered.length >= 3 &&
+              (await Promise.all(buffered.slice(0, 3).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) return;
+        }
       } catch (error) { if (!['ENOENT'].includes(error.code)) throw error; }
       assertValid(task);
       if (task.inputError) throw task.inputError;
@@ -485,6 +538,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     throw failure('兼容播放启动超时，请切换线路或稍后重试', 504);
   }
   return {
+    bitmapSubtitles,
     async status() { return { available: enabled && !closed ? await installed() : available === true, enabled: enabled && !closed, acceleration: preference, running: !!current && !current.stopped, ...(lastError ? { error: lastError } : {}) }; },
     async inspectColor({ episode, sourceColorSpace = 'unknown', owner, valid: isValid, mediaOverride, proxyPath = '/api/media', signal, timeout = 3000 } = {}) {
       const selectedMedia = mediaOverride ?? media;
@@ -503,7 +557,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         return { ...task.colorProbe };
       } finally { signal?.removeEventListener('abort', abort); await cleanup(task); }
     },
-    async start({ episode, position = 0, speed = 1, quality = 720, owner, valid: isValid, mediaOverride, proxyPath = '/api/media', trustedColorProbe } = {}) {
+    async start({ episode, position = 0, speed = 1, quality = 720, owner, valid: isValid, mediaOverride, proxyPath = '/api/media', trustedColorProbe, bitmapSubtitle, live = false, signal } = {}) {
       if (!enabled || closed) throw failure('兼容播放已关闭', 503);
       const selectedMedia = mediaOverride ?? media;
       if (!selectedMedia?.playback || !selectedMedia?.serve) throw failure('兼容播放需要签名媒体转发模块', 503);
@@ -513,7 +567,13 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (episode.sourceColorSpace !== undefined && (!colorSpaces.has(episode.sourceColorSpace) || episode.sourceColorSpace === 'browser-default')) throw failure('原文件色彩参数无效', 400);
       const url = validateUrl(episode.url).href;
       if (current && !current.stopped && current.owner !== owner) throw failure('另一台设备正在使用兼容播放，请稍后再试', 409);
-      const previous = current, task = { id: randomBytes(16).toString('hex'), owner, valid: isValid, position, speed, quality, type: episode.type, colorSpace: episode.colorSpace, sourceColorSpace: episode.sourceColorSpace ?? 'unknown', duration: null, stopped: false, media: selectedMedia, proxyPath };
+      if (bitmapSubtitle !== undefined) {
+        if (!validBitmapIndex(bitmapSubtitle)) throw failure('图像字幕轨道无效', 400);
+        const tracks = await bitmapSubtitles({ episode, owner, valid: isValid, mediaOverride, proxyPath, signal });
+        if (!tracks.some(track => track.index === bitmapSubtitle)) throw failure('原文件没有这条图像字幕轨道', 409);
+        if (current && !current.stopped && current.owner !== owner) throw failure('另一台设备正在使用兼容播放，请稍后再试', 409);
+      }
+      const previous = current, task = { id: randomBytes(16).toString('hex'), owner, valid: isValid, position, speed, quality, type: episode.type, colorSpace: episode.colorSpace, sourceColorSpace: episode.sourceColorSpace ?? 'unknown', duration: null, stopped: false, media: selectedMedia, proxyPath, bitmapSubtitle, live };
       current = task;
       try {
         if (previous) await cleanup(previous);
@@ -550,7 +610,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
               if (Number(match[2]) < 60 && Number(match[3]) < 60 && Number.isFinite(duration) && duration <= 604800) task.duration = duration;
             }
           });
-          try { await ready(task, deadline); break; }
+          try { await ready(task, deadline, acceleration); break; }
           catch (error) {
             const files = await readdir(task.dir).catch(() => []);
             if (task.inputError || preference === 'vaapi' || !allowSoftware || acceleration !== 'vaapi' || files.some(file => /^segment\d{6,12}\.ts$/.test(file)) || !valid(task) || now() >= deadline) throw error;
@@ -560,7 +620,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         assertValid(task); lastError = undefined; task.acceleration = acceleration; armIdle(task);
         const attempt = task.attempt;
         void attempt.promise.then(() => observeEncoderExit(task, attempt));
-        return { id: task.id, url: `/api/transcode/${task.id}/index.m3u8`, type: 'hls', transcoded: true, startPosition: position, duration: task.duration, acceleration, quality };
+        return { id: task.id, url: `/api/transcode/${task.id}/index.m3u8`, type: 'hls', transcoded: true, startPosition: position, duration: task.duration, acceleration, quality, ...(bitmapSubtitle !== undefined ? { bitmapSubtitle } : {}) };
       } catch (error) {
         lastError = error.status ? error.message : '兼容播放启动失败，请检查 FFmpeg';
         if (task.attempt?.stderr) logger.error('兼容播放失败', diagnostics(task.attempt.stderr));

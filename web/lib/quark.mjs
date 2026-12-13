@@ -1223,12 +1223,13 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     const sourceColors = [fileColorRisk(asset.sourceName || asset.name), streamColor(file), streamColor(file.video_info || {})];
     const sourceColorSpace = ['dolby-vision', 'pq', 'hlg', 'hdr', 'sdr'].find(value => sourceColors.includes(value)) || 'unknown';
     const officialSdrFallback = options.officialSdrFallback === true;
+    const originalFile = options.originalFile === true;
     if (officialSdrFallback && sourceColorSpace !== 'dolby-vision') throw failure('该文件没有可核验的官方备用流', 409);
     let target, type, mode = 'official', quality, variants, candidates, qualityOptions, officialError, colorSpace, playCookies, downloadCookies;
     const diagnostic = cause => [Number.isInteger(cause?.quarkUpstreamStatus) ? 'HTTP ' + cause.quarkUpstreamStatus : '', Number.isSafeInteger(cause?.quarkUpstreamCode) ? 'API ' + cause.quarkUpstreamCode : ''].filter(Boolean).join('，');
     try {
-      const result = await auth(context, '/file/v2/play', { method: 'POST', userAgent: PLAYBACK_UA, body: { fid: asset.fid, resolutions: 'normal,low,high,super,2k,4k', supports: 'fmp4,m3u8' }, onResponseHeaders: headers => { playCookies = headers?.['set-cookie']; } }); current(context);
-      const list = (Array.isArray(result.data?.video_list) ? result.data.video_list : []).slice(0, 64).filter(row => row?.accessable !== false && row?.accessable !== 0 && !['transcoding', 'fail'].includes(row?.trans_status)).map(row => row?.video_info && { ...row.video_info, resolution: row.resolution ?? row.video_info.resolution }).filter(info => typeof info?.url === 'string' && info.success !== false && info.finish !== false).sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+      const result = originalFile ? null : await auth(context, '/file/v2/play', { method: 'POST', userAgent: PLAYBACK_UA, body: { fid: asset.fid, resolutions: 'normal,low,high,super,2k,4k', supports: 'fmp4,m3u8' }, onResponseHeaders: headers => { playCookies = headers?.['set-cookie']; } }); current(context);
+      const list = (Array.isArray(result?.data?.video_list) ? result.data.video_list : []).slice(0, 64).filter(row => row?.accessable !== false && row?.accessable !== 0 && !['transcoding', 'fail'].includes(row?.trans_status)).map(row => row?.video_info && { ...row.video_info, resolution: row.resolution ?? row.video_info.resolution }).filter(info => typeof info?.url === 'string' && info.success !== false && info.finish !== false).sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
       const streams = [];
       for (const info of list) {
         try {
@@ -1285,6 +1286,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       catch (cause) {
         current(context); if ([401, 429].includes(cause.status)) throw cause;
         const project = diagnostic(officialError), download = diagnostic(cause);
+        if (originalFile) throw failure(`夸克原文件链接获取失败${download ? '（' + download + '）' : ''}，请确认原文件可下载后重试`, [403, 504].includes(cause.status) ? cause.status : 502);
         throw failure(`夸克官方在线播放未提供可用链接${project ? '（' + project + '）' : ''}；原文件链接获取也失败${download ? '（' + download + '）' : ''}。请在夸克官方客户端确认该文件可下载后重试`, [403, 504].includes(cause.status) ? cause.status : 502);
       }
       const row = Array.isArray(result.data) && result.data.length === 1 && result.data.find(row => (!row.fid || row.fid === asset.fid) && typeof row.download_url === 'string');

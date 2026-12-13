@@ -269,7 +269,7 @@ try {
         if (transcodeMode === 'not-seekable') return route.fulfill({ status: 409, json: { error: '原文件暂不支持定位续播，请从头播放或换官方在线线路', code: 'TRANSCODE_INPUT_NOT_SEEKABLE' } });
         assert.ok(body.liveId ? body.position === 0 && body.speed === 1 : body.quarkAsset ? typeof body.quarkAsset === 'string' && body.position >= 0 && body.position <= 86400 : typeof body.id === 'string' && Number.isInteger(body.line) && Number.isInteger(body.episode) && body.position >= 0 && body.position <= 86400);
         const id = `fixture-${transcodeStarts.length}`;
-        return route.fulfill({ json: { id, url: `/api/transcode/${id}/index.m3u8`, type: 'hls', transcoded: true, startPosition: body.position, duration: transcodeDuration, acceleration: transcodeAcceleration, quality: body.quality || 720 } });
+        return route.fulfill({ json: { id, url: `/api/transcode/${id}/index.m3u8`, type: 'hls', transcoded: true, startPosition: body.position, duration: transcodeDuration, acceleration: transcodeAcceleration, quality: body.quality || 720, bitmapSubtitle: body.bitmapSubtitle } });
       }
       // UI flows decode a real H.264/AAC sample; actual FFmpeg HLS has a separate integration test.
       if (parsed.origin === base && /^\/api\/transcode\/fixture-\d+\/index\.(?:m3u8|mp4)$/.test(parsed.pathname)) return route.fulfill({ status: 200, contentType: 'video/mp4', body: videoMedia, headers: { 'Accept-Ranges': 'bytes' } });
@@ -787,6 +787,41 @@ try {
     if (await control.getAttribute('aria-expanded') !== 'true') await control.click();
     await panel.waitFor();
     return panel;
+  }
+
+  async function verifyBitmapSubtitleSelection() {
+    const acceleration = transcodeAcceleration;
+    try {
+      await withCloudFixture(async open => {
+        quarkMode = 'hls'; transcodeMode = 'enabled'; transcodeAcceleration = 'vaapi';
+        const { page: p } = await open(); await prepareCloudFile(p); await playCloudFile(p);
+        const panel = await openPlaybackSubtitles(p), requests = [], starts = transcodeStarts.length;
+        await p.route('**/api/transcode/bitmap-subtitles', route => {
+          requests.push(route.request().postDataJSON());
+          return route.fulfill({ json: { tracks: [{ index: 2, name: '中文字幕', format: 'PGS' }] } });
+        });
+        await subtitleChoice(panel, '查找图像字幕').click();
+        assert.equal(requests.length, 1);
+        const video = p.locator('video');
+        await video.evaluate(v => { v.currentTime = 2; });
+        await subtitleChoice(panel, '中文字幕').click();
+        await panel.getByText('已启用图像字幕刻录。').waitFor();
+        assert.equal(transcodeStarts.length, starts + 1);
+        assert.equal(transcodeStarts.at(-1).bitmapSubtitle, 2);
+        assert.equal(transcodeStarts.at(-1).quarkAsset, requests[0].quarkAsset);
+        assert.ok(transcodeStarts.at(-1).position >= 2);
+        await until(() => p.getByLabel('当前播放方式', { exact: true }).textContent().then(text => /^硬件兼容播放 · \d+×\d+$/.test(text)), '已出画后显示任务实际使用的硬件转码');
+        assert.equal(await video.locator('track').count(), 0, '图像字幕不作为文字字幕叠加');
+        await panel.locator('input[type=file]').setInputFiles({ name: '文字字幕.srt', mimeType: 'text/plain', buffer: Buffer.from('1\n00:00:00,000 --> 00:00:25,000\n测试字幕\n') });
+        await panel.getByText('本机字幕已添加。').waitFor();
+        assert.equal(transcodeStarts.length, starts + 2);
+        assert.equal(transcodeStarts.at(-1).bitmapSubtitle, undefined, '切换文字字幕时撤销刻录');
+        await until(() => video.locator('track').count().then(count => count === 1), '文字字幕由 HTML5 播放器显示');
+        await subtitleChoice(panel, '关闭字幕').click();
+        assert.equal(transcodeStarts.length, starts + 2, '关闭文字字幕无需重新转码');
+      });
+      console.log('PASS 内嵌图像字幕刻录、切换文字字幕、保留播放进度以及硬件转码状态');
+    } finally { transcodeAcceleration = acceleration; }
   }
 
   async function verifyQuarkAutomaticTransfer() {
@@ -2931,7 +2966,7 @@ try {
       const play = p.getByRole('button', { name: '播放', exact: true }); if (tv) { await play.focus(); await p.keyboard.press('Enter'); } else await play.click();
       await until(() => transcodeStarts.length === before + 1 && video.evaluate(v => !v.paused).catch(() => false), '明确恢复后才应用新上限');
       assert.equal(transcodeStarts.at(-1).quality, 2160); assert.equal(transcodeStarts.at(-1).position, 7);
-      await until(() => p.getByLabel('当前播放方式', { exact: true }).textContent().then(text => /兼容转码播放.*\d+×\d+/.test(text)), '兼容播放显示实际尺寸');
+      await until(() => p.getByLabel('当前播放方式', { exact: true }).textContent().then(text => /软件兼容播放.*\d+×\d+/.test(text)), '兼容播放显示实际尺寸');
       assert.doesNotMatch(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /4K/, '低分辨率样例不能冒充4K输出');
       await quality.selectOption('transcode-1080'); await until(() => transcodeStarts.at(-1).quality === 1080, '播放中明确切换1080上限');
     });
@@ -2942,7 +2977,7 @@ try {
       await quality.selectOption('q0'); await until(() => video.evaluate(v => v.currentSrc.includes('token=q0') && !v.paused), '手动官方4K准备');
       await video.evaluate(v => { Object.defineProperty(v, 'error', { configurable: true, value: { code: 4 } }); v.dispatchEvent(new Event('error')); delete v.error; });
       await until(() => transcodeStarts.length === jobs + 1, '官方4K解码失败自动兼容'); assert.equal(transcodeStarts.at(-1).quality, 2160, '自动兼容保留所选4K上限');
-      await until(() => p.getByLabel('当前播放方式', { exact: true }).textContent().then(text => /兼容转码播放/.test(text)), '自动回退明确显示播放方式');
+      await until(() => p.getByLabel('当前播放方式', { exact: true }).textContent().then(text => /软件兼容播放/.test(text)), '自动回退明确显示播放方式');
       await p.clock.fastForward(30000); assert.equal(transcodeStarts.length, jobs + 1, '自动兼容不循环启动');
     });
     await withCloudFixture(async open => {
@@ -3234,7 +3269,7 @@ try {
       const video = p.locator('video');
       await until(() => video.evaluate(v => v.readyState >= 2 && !v.paused).catch(() => false), '超过35秒后兼容响应仍能开始真实播放');
       await assertVideoFrames(video, '延迟色彩检查后的兼容视频');
-      assert.match(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /^兼容转码播放 · \d+×\d+$/);
+      assert.match(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /^软件兼容播放 · \d+×\d+$/);
       await panel.getByRole('button', { name: '正在夸克播放', exact: true }).waitFor();
       assert.equal(transcodeStarts.length, jobs + 1);
       assert.equal(quarkRequests.filter(request => request.path.startsWith('/api/quark/media/')).length, mediaReads, '需要兼容的原片MP4不能被浏览器直接读取播放');
@@ -3319,7 +3354,7 @@ try {
       assert.equal(await panel.getByRole('button', { name: '返回夸克资源', exact: true }).isEnabled(), true); assert.equal(quarkProgress.length, progress);
       transcodeMode = 'enabled'; await panel.getByRole('button', { name: '重试夸克播放', exact: true }).click(); const video = p.locator('video'); await until(() => video.evaluate(video => video.readyState >= 2 && !video.paused).catch(() => false), '明确重试只新增一次启动且真实playing'); await panel.getByRole('button', { name: '正在夸克播放', exact: true }).waitFor(); assert.equal(transcodeStarts.length, jobs + 3);
       await assertVideoFrames(video, '夸克兼容重试');
-      assert.match(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /^兼容转码播放 · \d+×\d+$/);
+      assert.match(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /^软件兼容播放 · \d+×\d+$/);
       await video.evaluate(video => { video.currentTime = 2; video.pause(); video.dispatchEvent(new Event('pause')); }); await until(() => quarkProgress.slice(progress).some(body => body.position === 283 && body.duration === 1200), '281秒续播本地2秒只加一次偏移');
       await video.evaluate(video => { video.currentTime = 0; }); await p.locator('.player-toolbar').getByRole('button', { name: '返回夸克资源', exact: true }).click(); assert.equal(await p.locator('video').count(), 0); await panel.getByRole('button', { name: '夸克播放', exact: true }).waitFor();
       assert.equal(app.store.get('history', cloudFilm.key).position, 283, '暂停释放后旧媒体回零不能倒退真实进度');
@@ -3697,7 +3732,8 @@ try {
     app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map((id, index) => ({ id, name: ['第一源', '第二源'][index], api: `https://api.example.com/${id}`, enabled: true })) });
     for (const verify of [verifyQuarkPublicSearch, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkAutoplay]) { app.store.remove('history', cloudFilm.key); await verify(); }
   }
-  else if (process.argv.includes('--quark-startup-only')) { await verifyQuarkPlaybackRecovery(); await verifyQuarkPictureReadiness(); await verifyQuarkStartupFailure(); }
+  else if (process.argv.includes('--bitmap-subtitles-only')) await verifyBitmapSubtitleSelection();
+  else if (process.argv.includes('--quark-startup-only')) { await verifyQuarkPlaybackRecovery(); await verifyQuarkPictureReadiness(); await verifyQuarkStartupFailure(); await verifyBitmapSubtitleSelection(); }
   else if (process.argv.includes('--quark-tail-only')) { for (const verify of [verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyNativeFullscreenControls, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
   else if (process.argv.includes('--quark-subtitles-only')) { await verifyQuarkSubtitles(); await verifyAutomaticQuarkSubtitles(); }
   else if (process.argv.includes('--playback-fixes-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyQuarkSubtitles, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
@@ -4358,7 +4394,7 @@ try {
   await cp.getByRole('button', { name: '兼容播放', exact: true }).click(); await until(decodedCompat, '手动硬件兼容播放');
   assert.ok(transcodeStarts.at(-1).position >= 8 && transcodeStarts.at(-1).position < 10);
   assert.match(await cp.locator('.player-clock').textContent(), /总时长未知/);
-  assert.match(await cp.locator('.playback-mode').textContent(), /兼容转码播放/);
+  assert.match(await cp.locator('.playback-mode').textContent(), /硬件兼容播放/);
   assert.equal(await cp.getByLabel('原片进度', { exact: true }).isVisible(), false);
   await cp.getByLabel('自动下一集', { exact: true }).check(); await cp.getByLabel('跳过片尾（秒）', { exact: true }).fill('10');
   const unknownEpisode = transcodeStarts.at(-1).episode;

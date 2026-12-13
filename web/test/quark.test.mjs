@@ -2410,6 +2410,18 @@ test('the official Dolby fallback only offers streams eligible for SDR verificat
   assert.equal(state.calls.filter(call => call.path === '/file/download').length, 0);
 });
 
+test('embedded subtitle lookup requests the verified Quark original instead of the official adaptive stream', async t => {
+  const { service, state, connect, save } = await fixture(t); await connect();
+  const saved = await save();
+  const result = await service.playback(saved.assetId, { originalFile: true });
+  assert.equal(result.metadata.mode, 'download');
+  assert.equal(result.episode.url, state.downloadUrl);
+  assert.equal(state.calls.filter(call => call.path === '/file/v2/play').length, 0);
+  const downloads = state.calls.filter(call => call.path === '/file/download');
+  assert.equal(downloads.length, 1);
+  assert.ok(state.files.some(file => file.fid === downloads[0].body.fids[0] && file.file_name === saved.name));
+});
+
 test('verified original file color risk stays separate from unmarked cloud candidates and invalidates their version', async t => {
   const { service, state, connect, save } = await fixture(t); await connect(); const saved = await save();
   const first = await service.playback(saved.assetId); assert.equal(first.metadata.sourceColorSpace, 'unknown'); assert.equal(first.episode.colorSpace, 'unknown');

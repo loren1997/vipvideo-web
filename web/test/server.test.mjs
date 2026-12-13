@@ -694,6 +694,40 @@ test('explicit official fallback requires an authenticated, decoded SDR stream',
   assert.deepEqual(probes, ['mp4', 'mp4']);
 });
 
+test('bitmap subtitle discovery and compatibility use the same authorized Quark original', async t => {
+  const path = '/api/transcode/bitmap-subtitles', selections = [], starts = [];
+  const track = { index: 4, name: '中文字幕', format: 'PGS' };
+  const quark = { async playback(assetId, options) {
+    assert.equal(options.valid(), true);
+    selections.push([assetId, options.originalFile]);
+    return { episode: { type: 'mkv', url: 'https://video.quark.cn/original.mkv?sign=private', colorSpace: 'unknown' }, metadata: { mode: 'download' } };
+  } };
+  const cloud = createQuarkMedia({ quark });
+  const transcoder = {
+    async bitmapSubtitles(input) {
+      assert.equal(input.valid(), true);
+      assert.ok(input.mediaOverride);
+      assert.equal(input.episode.type, 'mkv');
+      assert.equal(input.signal.aborted, false);
+      return [track];
+    },
+    async start(input) { starts.push(input); return { id: 'test', bitmapSubtitle: input.bitmapSubtitle }; },
+  };
+  const { call, login } = await running(t, { quark, quarkMedia: cloud, transcoder });
+  const body = { quarkAsset: 'asset' };
+  assert.equal((await call(path, body)).status, 401);
+  const cookie = await login();
+  assert.equal((await call(path, { ...body, bitmapSubtitle: 4 }, cookie)).status, 400);
+  for (const bitmapSubtitle of ['4', -1, 1024, '/tmp/subtitle']) assert.equal((await call('/api/transcode/start', { ...body, bitmapSubtitle }, cookie)).status, 400);
+  const response = await call(path, body, cookie);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { tracks: [track] });
+  assert.equal((await call('/api/transcode/start', { ...body, bitmapSubtitle: 4 }, cookie)).status, 200);
+  assert.equal(starts[0].bitmapSubtitle, 4);
+  assert.equal(starts[0].valid(), true);
+  assert.deepEqual(selections, [['asset', true], ['asset', true]]);
+});
+
 test('disconnecting either Quark startup route cancels only its pending inspection', { timeout: 10000 }, async t => {
   for (const path of ['/api/quark/playback', '/api/transcode/start']) {
     let entered, cancelled, signal, pendingValid, stableLease;

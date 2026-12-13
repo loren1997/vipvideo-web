@@ -384,20 +384,24 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         }
         const transcodeAsset = /^\/api\/transcode\/([^/]+)\/([^/]+)$/.exec(path);
         if (transcodeAsset && ['GET', 'HEAD'].includes(method)) return await transcodeService.serve(req, res, transcodeAsset[1], transcodeAsset[2]);
-        if (path === '/api/transcode/start' && method === 'POST') {
+        if (['/api/transcode/start', '/api/transcode/bitmap-subtitles'].includes(path) && method === 'POST') {
           const body = await readBody(req);
+          const inspectSubtitles = path === '/api/transcode/bitmap-subtitles', bitmapSubtitle = body?.bitmapSubtitle;
           const line = body?.line === undefined ? 0 : body.line, episode = body?.episode === undefined ? 0 : body.episode;
           const position = body?.position === undefined ? 0 : body.position, speed = body?.speed === undefined ? 1 : body.speed;
           const quality = body?.quality === undefined ? 720 : body.quality;
           if (!Number.isSafeInteger(line) || !Number.isSafeInteger(episode) || line < 0 || episode < 0 ||
               typeof position !== 'number' || !Number.isFinite(position) || position < 0 || position > 86400 ||
               ![0.5, 0.75, 1, 1.25, 1.5, 2, 3].includes(speed) || ![720, 1080, 2160].includes(quality)) throw badRequest('转码线路、进度、倍速或清晰度不正确');
+          if (bitmapSubtitle !== undefined && (!Number.isSafeInteger(bitmapSubtitle) || bitmapSubtitle < 0 || bitmapSubtitle > 1023 || inspectSubtitles)) throw badRequest('图像字幕轨道无效');
+          if (body?.liveId !== undefined && (inspectSubtitles || bitmapSubtitle !== undefined)) throw badRequest('直播线路不支持刻录内嵌字幕');
           const snapshot = store.config(), owner = hashToken(token);
           const controller = new AbortController(), cancel = () => { if (!res.writableEnded) controller.abort(Object.assign(new Error('播放请求已取消'), { status: 499 })); };
           res.once('close', cancel); res.once('finish', () => res.removeListener('close', cancel));
           let selected, category, unchanged, mediaOverride, proxyPath, trustedColorProbe;
           if (body?.quarkAsset !== undefined) {
-            const lease = await cloudMedia.playback(text(body.quarkAsset, '夸克影片标识', 200), { owner, quality, signal: controller.signal, valid: () => !controller.signal.aborted && store.authenticated(owner) });
+            const lease = await cloudMedia.playback(text(body.quarkAsset, '夸克影片标识', 200), { owner, quality, signal: controller.signal, valid: () => !controller.signal.aborted && store.authenticated(owner),
+              ...(inspectSubtitles || bitmapSubtitle !== undefined ? { originalFile: true } : {}), ...(inspectSubtitles ? { deferOriginalColor: true } : {}) });
             selected = lease.episode; category = lease.category; ensureVisible(category);
             mediaOverride = lease.media; proxyPath = lease.proxyPath; unchanged = lease.valid;
             if (lease.originalDolby && selected.type !== 'hls' && selected.colorSpace === 'dolby-vision' && selected.sourceColorSpace === 'dolby-vision' &&
@@ -420,7 +424,15 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           if (!selected || !['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts'].includes(selected.type)) throw badRequest('请选择有效的媒体');
           if (!unchanged()) throw Object.assign(new Error('播放源已修改，请刷新后重试'), { status: 409 });
           const valid = () => !controller.signal.aborted && store.authenticated(owner) && unchanged() && (category !== 'adult' || store.config().showAdult === true);
-          const result = await transcodeService.start({ episode: selected, position, speed, quality, owner, valid, ...(mediaOverride ? { mediaOverride, proxyPath } : {}), ...(trustedColorProbe ? { trustedColorProbe } : {}) });
+          const input = { episode: selected, owner, valid, ...(mediaOverride ? { mediaOverride, proxyPath } : {}) };
+          if (inspectSubtitles) {
+            const tracks = await transcodeService.bitmapSubtitles({ ...input, signal: controller.signal });
+            if (controller.signal.aborted) return;
+            requireSession(owner); ensureVisible(category);
+            if (!unchanged()) throw Object.assign(new Error('播放源已修改，请刷新后重试'), { status: 409 });
+            return json(res, 200, { tracks });
+          }
+          const result = await transcodeService.start({ ...input, position, speed, quality, signal: controller.signal, live: body?.liveId !== undefined, ...(trustedColorProbe ? { trustedColorProbe } : {}), ...(bitmapSubtitle !== undefined ? { bitmapSubtitle } : {}) });
           if (!valid()) {
             await transcodeService.cancel(result.id, owner);
             ensureVisible(category);

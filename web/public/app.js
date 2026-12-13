@@ -1336,6 +1336,7 @@ async function startCompatibility(current, position = current.seekPreview?.posit
         }
         const body = current.live ? { liveId: current.channel.id, line: current.line, position: 0, speed: 1 } : current.quarkAsset ? { quarkAsset: current.quarkAsset, position: requested, speed: current.preferences.speed } : { ...playbackSelection(current.detail, current.line, current.episode), id: String(current.detail.id), position: requested, speed: current.preferences.speed };
         if (current.transcodeQuality) body.quality = current.transcodeQuality;
+        if (current.bitmapSubtitle !== undefined) body.bitmapSubtitle = current.bitmapSubtitle;
         let job;
         try { job = await api('/api/transcode/start', { method: 'POST', body, timeoutMs: 90000, signal: controller.signal }); }
         catch (error) {
@@ -1347,10 +1348,11 @@ async function startCompatibility(current, position = current.seekPreview?.posit
           job = await api('/api/transcode/start', { method: 'POST', body, timeoutMs: 90000, signal: controller.signal });
         }
         if (!valid()) { await stopTranscode(job.id, true); return; }
-        if (!job.id || !mediaUrl(job.url) || job.type !== 'hls') { await stopTranscode(job.id, true); throw new Error('兼容播放服务返回了无效的播放任务。'); }
+        if (!job.id || !mediaUrl(job.url) || job.type !== 'hls' || job.bitmapSubtitle !== body.bitmapSubtitle) { await stopTranscode(job.id, true); throw new Error('兼容播放服务返回了无效的播放任务。'); }
         current.originalUrl ||= current.url; current.originalType ||= current.type;
         const pausedPosition = current.seekPreview?.from ?? current.position;
         Object.assign(current, { transcodeId: job.id, transcoded: true, transcodeReady: false, startPosition: Number(job.startPosition) || 0, originalDuration: Number.isFinite(job.duration) && job.duration > 0 ? job.duration : 0, acceleration: job.acceleration, url: job.url, type: 'hls', usedProxy: false, started: true, position: Number(job.startPosition) || 0, introHandled: true, failed: false, recovering: false });
+        current.burnedBitmapSubtitle = job.bitmapSubtitle;
         current.transcodeLoading = false;
         delete current.compatibilityPhase;
         if (current.transcodeResumeCancelled) { delete current.pendingTranscodePosition; pauseCompatibility(current, { id: job.id, position: pausedPosition }); return; }
@@ -1992,7 +1994,7 @@ function clearSubtitleTrack(current) {
 function applySubtitleTrack(current) {
   clearSubtitleTrack(current);
   const state = current.subtitleState, entry = state?.documents.get(state.selected);
-  if (player !== current || !current.video || !entry) return;
+  if (player !== current || !current.video || !entry || current.burnedBitmapSubtitle !== undefined) return;
   if (hls) hls.subtitleTrack = -1;
   const offset = current.transcoded ? current.startPosition || 0 : 0;
   const timestamp = value => { const ms = Math.round(value * 1000); return `${String(Math.floor(ms / 3600000)).padStart(2, '0')}:${String(Math.floor(ms / 60000) % 60).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}.${String(ms % 1000).padStart(3, '0')}`; };
@@ -2010,6 +2012,8 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
   const saved = current.quarkState?.subtitle || current.subtitleState;
   const state = saved && saved.assetId === assetId ? saved : { assetId, items: [], selected: '', documents: new Map(), loaded: !assetId };
   state.candidates ??= [];
+  state.bitmapTracks ??= [];
+  if (state.selected.startsWith('bitmap:') && current.bitmapSubtitle === undefined) state.selected = '';
   const providers = { assrt: 'ASSRT', subdl: 'SubDL', opensubtitles: 'OpenSubtitles' };
   const languages = { 'zh-Hans': '简体', 'zh-Hant': '繁体', zh: '中文' };
   current.subtitleState = state; if (current.quarkState && assetId) current.quarkState.subtitle = state;
@@ -2046,7 +2050,11 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
   const actions = node('div', undefined, 'subtitle-actions');
   const input = node('input'); input.type = 'file'; input.accept = '.srt,.vtt,.ass'; input.hidden = true; input.setAttribute('aria-label', '添加字幕文件');
   const importFile = button('本机文件', () => input.click(), 'button small'); importFile.title = '添加 SRT、VTT 或 ASS 字幕文件';
-  let autoRequest, choiceVersion = 0, pendingChoice;
+  const bitmapSource = !current.video ? null : assetId ? { quarkAsset: assetId } : current.catalog && (current.originalType || current.type) === 'mp4' && current.detail.source
+    ? { ...playbackSelection(current.detail, current.line, current.episode), id: String(current.detail.id) } : null;
+  const bitmapSearch = button('查找图像字幕', () => void loadBitmapTracks(), 'button small'); bitmapSearch.hidden = !bitmapSource;
+  bitmapSearch.title = '选中的内嵌图像字幕会刻录到画面';
+  let autoRequest, choiceVersion = 0, pendingChoice, changingBitmap = false;
   const refresh = button('刷新夸克目录字幕', () => {
     autoRequest?.abort(); autoRequest = null; state.autoStatus = '';
     drawAutomatic(); void loadAssociatedSubtitles();
@@ -2064,7 +2072,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
   directoryStatus.textContent = state.directoryMessage || (assetId ? '正在检查夸克目录字幕…' : '');
   const status = node('p', undefined, 'subtitle-status'); current.subtitleStatus = status;
   status.setAttribute('aria-live', 'polite');
-  actions.append(automatic, refresh, importFile, input); panel.append(choices, directoryStatus, status, actions); host.insertBefore(panel, transport || null);
+  actions.append(automatic, refresh, bitmapSearch, importFile, input); panel.append(choices, directoryStatus, status, actions); host.insertBefore(panel, transport || null);
   current.alignSubtitleMenu?.();
   const active = () => player === current && current.subtitleState === state;
   function drawAutomatic() {
@@ -2086,6 +2094,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       option.setAttribute('aria-pressed', String(id === state.selected));
       option.setAttribute('aria-label', accessibleName);
       option.title = accessibleName;
+      option.disabled = changingBitmap;
       if (id === pendingChoice) option.setAttribute('aria-busy', 'true');
       const label = node('span', undefined, 'subtitle-choice-label'); label.append(node('strong', title));
       if (detail) label.append(node('small', detail));
@@ -2097,7 +2106,12 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       const heading = node('p', name, 'subtitle-group-heading'); heading.setAttribute('aria-hidden', 'true'); container.append(heading);
       return container;
     };
-    choices.replaceChildren(row('', '关闭外挂字幕'));
+    choices.replaceChildren(row('', state.bitmapTracks.length ? '关闭字幕' : '关闭外挂字幕'));
+    if (state.bitmapTracks.length) {
+      const bitmap = group('内嵌图像字幕');
+      for (const track of state.bitmapTracks) bitmap.append(row(`bitmap:${track.index}`, track.name, `${track.format} · 刻录到画面`));
+      choices.append(bitmap);
+    }
     if (state.items.length) {
       const directory = group('夸克目录字幕');
       for (const item of state.items) directory.append(row(item.id, item.name));
@@ -2156,7 +2170,35 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       .map(item => [item.id, { id: item.id, label: item.label.trim().slice(0, 240), provider: providers[item.provider], language: languages[item.language] }])).values()] : [];
   const lookupOnline = options => request('/api/quark/subtitles/auto', { ...options, json: true, body: { assetId } });
   const chooseOnline = candidateId => request('/api/quark/subtitles/choose', { json: true, body: { assetId, candidateId }, selecting: true });
+  async function loadBitmapTracks() {
+    const version = choiceVersion;
+    bitmapSearch.disabled = true; status.textContent = '正在检查原文件的内嵌字幕…';
+    try {
+      const data = await request('/api/transcode/bitmap-subtitles', { json: true, body: bitmapSource });
+      if (!active() || version !== choiceVersion) return;
+      state.bitmapTracks = (Array.isArray(data.tracks) ? data.tracks : []).slice(0, 32).filter(track => track && Number.isSafeInteger(track.index) && track.index >= 0 && track.index <= 1023 && typeof track.name === 'string' && typeof track.format === 'string');
+      bitmapSearch.textContent = '刷新图像字幕';
+      status.textContent = state.bitmapTracks.length ? '选择图像字幕后会从当前位置重新开始兼容播放。' : '原文件没有可刻录的内嵌图像字幕。';
+      draw();
+    } catch (error) {
+      if (active() && version === choiceVersion) status.textContent = error.name === 'AbortError' ? '检查内嵌字幕超时，可重试。' : '暂时无法检查内嵌字幕，可重试。';
+    } finally { if (active()) bitmapSearch.disabled = false; }
+  }
+  async function changeBurnedSubtitle(index) {
+    if (current.bitmapSubtitle === index && current.burnedBitmapSubtitle === index && !current.failed) return;
+    const previous = current.burnedBitmapSubtitle;
+    changingBitmap = true; importFile.disabled = true; current.bitmapSubtitle = index;
+    status.textContent = index === undefined ? '正在关闭图像字幕…' : '正在准备刻录图像字幕…'; draw();
+    try {
+      await startCompatibility(current, playPosition(current));
+      if (active() && (current.failed || current.burnedBitmapSubtitle !== index)) {
+        current.bitmapSubtitle = previous;
+        throw new Error('图像字幕切换未完成，请查看播放器提示。');
+      }
+    } finally { changingBitmap = false; importFile.disabled = false; }
+  }
   const selectSubtitle = async initial => {
+    if (changingBitmap) return;
     const version = ++choiceVersion;
     current.subtitleRead?.abort(); overrideAutomatic(); status.textContent = '';
     let selected = initial;
@@ -2164,6 +2206,12 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
     draw();
     const stillSelected = () => active() && version === choiceVersion;
     try {
+      const bitmap = state.bitmapTracks.find(track => selected === `bitmap:${track.index}`);
+      if (bitmap) {
+        await changeBurnedSubtitle(bitmap.index);
+        if (stillSelected()) { state.selected = selected; status.textContent = '已启用图像字幕刻录。'; }
+        return;
+      }
       if (selected && !state.documents.has(selected)) {
         status.textContent = '正在读取字幕…';
         const candidate = state.candidates.find(item => `online:${item.id}` === selected);
@@ -2197,6 +2245,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
         if (!stillSelected()) return;
         state.documents.set(selected, entry);
       }
+      if (stillSelected() && (current.bitmapSubtitle !== undefined || current.burnedBitmapSubtitle !== undefined)) await changeBurnedSubtitle(undefined);
       if (stillSelected()) { state.selected = selected; status.textContent = selected ? '字幕已加载。' : ''; applySubtitleTrack(current); }
     } catch (error) {
       if (!stillSelected()) return;
@@ -2218,6 +2267,8 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
         else { try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { text = new TextDecoder('gb18030', { fatal: true }).decode(bytes); } }
       } catch { throw new Error('无法识别字幕编码，请另存为 UTF-8 后重试。'); }
       const cues = subtitleCues(text, type); if (!active() || version !== choiceVersion) return;
+      if (current.bitmapSubtitle !== undefined || current.burnedBitmapSubtitle !== undefined) await changeBurnedSubtitle(undefined);
+      if (!active() || version !== choiceVersion) return;
       ++choiceVersion; current.subtitleRead?.abort(); pendingChoice = undefined; overrideAutomatic();
       state.documents.set('manual', { name: file.name, cues }); state.selected = 'manual'; draw(); status.textContent = '本机字幕已添加。'; applySubtitleTrack(current);
     } catch (error) { if (active() && version === choiceVersion) status.textContent = error.message; }
@@ -2390,11 +2441,14 @@ async function playQuark(current, assetId, valid = () => true, flow, compatibili
     if (compatibilityFailure && (data.colorSpace !== 'sdr' || data.requiresCompatibility !== false || !['hls', 'mp4'].includes(data.type) || !url.pathname.startsWith('/api/quark/media/'))) throw new Error('夸克未返回可直接播放的已核验 SDR 线路。');
     const ready = current.quarkState?.ready, saved = library.history.find(record => record.source === 'quark-library' && record.quarkAsset === assetId);
     const audio = compatibilityFailure && current.video ? { muted: current.video.muted, volume: current.video.volume } : undefined;
+    const bitmapSubtitle = !changingAsset && !compatibilityFailure ? current.bitmapSubtitle : undefined;
     const position = current.quarkOnly && current.quarkAsset !== assetId ? ready?.assetId === assetId && Number.isFinite(ready.position) ? ready.position : Number.isFinite(saved?.position) ? saved.position : 0 : playPosition(current), request = ++playVersion; void stopPlayer(false);
     player = { detail: current.detail, line: current.line, episode: current.episode, episodeName: current.quarkOnly ? ready?.name || current.episodeName : current.episodeName, position, started: true, catalog: true, quarkOnly: current.quarkOnly === true, flow: flow || { tried: new Set() }, request, stamp, mode: 'direct', preferences: normalizePreferences(preferences), quarkAsset: assetId, quarkPlaybackStatus: 'loading', quarkVersion: typeof data.version === 'string' ? data.version : JSON.stringify(data.quality ?? 'default'), requiresCompatibility: data.requiresCompatibility === true, quarkState: current.quarkState, quarkUrl: url.href, originalUrl: current.originalUrl || current.url, url: url.href, type: data.type, introHandled: current.introHandled };
     player.quarkQualities = qualities; player.manualOfficialQuality = Boolean(manualQuality);
     player.quarkColorSpace = data.colorSpace;
     player.quarkOfficialFallback = !!compatibilityFailure;
+    player.bitmapSubtitle = bitmapSubtitle;
+    if (bitmapSubtitle !== undefined) player.requiresCompatibility = true;
     player.quarkDefault = defaultQuality;
     player.quarkQuality = player.quarkQualities.find(option => option.url === url.href)?.id || '-1';
     mountPlayer(player, audio);
@@ -3079,7 +3133,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     const phase = current.transcodeLoading && current.transcodeResumeCancelled ? 'paused' : current.compatibilityPhase;
     const status = { preparing: '正在准备兼容播放', retrying: '正在重试兼容播放', failed: '兼容播放未启动', paused: '兼容播放已暂停' }[phase];
     const dimensions = !status && (!current.transcoded || current.transcodeReady) && video.videoWidth > 0 && video.videoHeight > 0 ? ` · ${video.videoWidth}×${video.videoHeight}` : '';
-    const label = status || `${current.transcoded ? '兼容转码播放' : current.quarkAsset ? '夸克官方播放' : '直接播放'}${dimensions}`;
+    const label = status || `${current.transcoded ? dimensions ? compatibilityLabel(current) : '兼容转码播放' : current.quarkAsset ? '夸克官方播放' : '直接播放'}${dimensions}`;
     if (playbackMode.textContent !== label) playbackMode.textContent = label;
   };
   qualityBar.append(playbackMode, qualitySelect);
@@ -3307,7 +3361,7 @@ function playbackError(current, hlsError) {
     current.position = playPosition(current); current.failed = true;
     delete current.seekPreview; current.updateClock?.();
     void stopTranscode(current.transcodeId); current.transcodeId = null;
-    if (current.quarkAsset && current.quarkColorSpace === 'dolby-vision' && !current.transcodeReady && !current.quarkPaused && !current.flow.officialSdrFallbackTried) {
+    if (current.quarkAsset && current.quarkColorSpace === 'dolby-vision' && current.bitmapSubtitle === undefined && !current.transcodeReady && !current.quarkPaused && !current.flow.officialSdrFallbackTried) {
       current.flow.officialSdrFallbackTried = true;
       current.quarkRefreshing = true; current.quarkRefreshCancelled = false;
       hls?.stopLoad?.();
