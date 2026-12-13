@@ -49,6 +49,30 @@ test('saved inventory recognizes legacy renamed film records but does not guess 
   assert.deepEqual((await restored.savedFiles({ ...detail, title: '影' })).files, []);
 });
 
+test('saved inventory finds a registered 21.4 GiB film when its catalogue title punctuation changes', async t => {
+  const { service, state, metadata, connect, save } = await fixture(t);
+  const fileName = '我,许可 (2026).mkv', size = Math.round(21.4 * GIB);
+  const film = { ...detail, source: 'quark-library', id: '12345', title: '我,许可', type: 'movie' };
+  state.source = [sourceVideo('existing', fileName, size)];
+  await connect();
+  const saved = await save(film);
+  assert.equal(saved.status, 'ready');
+  state.files.push({ ...state.files[0], fid: 'unregistered-copy' });
+  const refreshed = { ...film, title: '我，许可' };
+  const before = state.calls.length, registry = metadata.get('quark-registry-v1');
+  const result = await service.savedFiles(refreshed);
+  assert.deepEqual(result.files.map(file => [file.name, file.size, file.available]), [[fileName, size, true]]);
+  assert.ok(state.calls.slice(before).every(call => call.path === '/file/sort' && call.options.method === 'GET'));
+  assert.deepEqual((await service.savedFiles({ ...refreshed, id: '12346' })).files, []);
+  assert.equal(metadata.get('quark-registry-v1'), registry);
+  assert.equal(state.saved, 1);
+  state.beforeRequest = call => {
+    if (call.path === '/file/sort') throw Object.assign(new Error(COOKIE), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE' });
+  };
+  await assert.rejects(service.savedFiles(refreshed), error => error.status === 502 &&
+    error.message === '夸克接口连接失败（域名未能通过系统或备用 DNS 解析到公网地址），请稍后重试');
+});
+
 test('subtitle coverage uses explicit evidence on active ready editions without requests or writes', async t => {
   const { service, options, state, metadata, connect, save } = await fixture(t); await connect();
   const film = { ...detail, source: 'quark-library', id: '12345', type: 'movie' };

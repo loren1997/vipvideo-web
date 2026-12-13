@@ -471,12 +471,12 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         return !original || !candidateOriginal || original === candidateOriginal;
       });
     },
-    async detail(id) {
+    async detail(id, { refresh = false } = {}) {
       shutdown.signal.throwIfAborted();
       if (!isNetflixId(id)) throw failure('TMDB 影片标识无效。', 400);
       if (!accessToken) throw failure('请先在 NAS 配置 TMDB API Read Access Token。', 503);
       const cached = details.get(id);
-      if (cached && now() - cached.at < DAY) return structuredClone(cached.item);
+      if (!refresh && cached && now() - cached.at < DAY) return structuredClone(cached.item);
       if (detailJobs.has(id)) return structuredClone(await detailJobs.get(id));
       if (detailJobs.size >= 8) throw failure('TMDB 影片详情正在排队，请稍后重试。', 503);
       const [, kind, externalId] = ID.exec(id);

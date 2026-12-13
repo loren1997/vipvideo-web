@@ -1591,6 +1591,32 @@ try {
       await search.fill('封面回退'); await search.press('Enter');
       await until(() => results.locator('.poster-link img').evaluateAll(images => images.length === 2 && images.every(image => image.complete && image.naturalWidth > 0)), '代理超时后两家 CDN 的海报实际解码');
       assert.deepEqual(proxyFailures.sort(), cdnReads.sort());
+      const slowPoster = { ...cloudFilm, id: '7654400', title: '海报暂缓的电视剧', poster: '', category: 'tv' };
+      const posterReply = Promise.withResolvers();
+      let posterReads = 0;
+      await p.route(url => url.origin === base && url.pathname === '/api/quark/library' && url.searchParams.get('q') === slowPoster.title, route => route.fulfill({ json: { items: [slowPoster], hasMore: false, errors: [] } }));
+      await p.route(url => url.origin === base && url.pathname === '/api/quark/library/poster' && url.searchParams.get('id') === slowPoster.id, async route => {
+        if (++posterReads === 1) {
+          await posterReply.promise;
+          return route.fulfill({ status: 503, body: 'temporary image backlog', headers: { 'Cache-Control': 'no-store' } });
+        }
+        return route.fulfill({ contentType: 'image/png', body: cloudPosterPng });
+      });
+      try {
+        await search.fill(slowPoster.title); await search.press('Enter');
+        const card = results.getByRole('button', { name: `查看 ${slowPoster.title}`, exact: true });
+        await card.scrollIntoViewIfNeeded();
+        await until(() => posterReads === 1, '首个海报代理请求仍在处理');
+        const placeholder = card.locator('.poster-fallback');
+        assert.ok(await placeholder.evaluate(element => {
+          const { left, top, width, height } = element.getBoundingClientRect();
+          return element.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+        }), '海报请求未完成时，片名占位仍显示在卡片上');
+        posterReply.resolve();
+        await until(() => card.locator('img').evaluate(image => image.complete && image.naturalWidth > 0), '当前视口的海报代理暂时失败后重试一次并解码');
+        assert.equal(posterReads, 2);
+        assert.ok(await placeholder.isHidden(), '海报加载完成后才隐藏片名占位');
+      } finally { posterReply.resolve(); }
       app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map(id => ({ id, name: id, api: `https://api.example.com/${id}`, enabled: true })) });
       const normal = await open({ hash: '#detail?source=first&id=movie' }); await until(() => normal.page.locator('.detail-poster').evaluate(image => image.complete && image.naturalWidth > 0).catch(() => false), '普通外源海报仍直连并实际解码'); assert.equal(await normal.page.locator('.detail-poster').getAttribute('src'), movie.poster); assert.equal(await normal.page.locator('#quark-resources').count(), 0);
       await normal.page.locator('#source-row').getByRole('button', { name: 'second', exact: true }).waitFor(); await normal.page.getByText('正在验证可播放来源…', { exact: true }).waitFor({ state: 'hidden' });

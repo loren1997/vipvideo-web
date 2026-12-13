@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import http from 'node:http';
-import { catalogTransportIssue, createCatalogSourceRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
+import { catalogTransportIssue, createCatalogSourceRequest, createQuarkDriveRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
 
 function response(body = '', statusCode = 200, headers = {}) {
   return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers });
@@ -94,6 +94,39 @@ test('catalog DNS retries missing answers only for fixed providers and leaves ot
   code = 'EACCES';
   await assert.rejects(request(url), error => error.cause?.code === code);
   assert.equal(resolutions, 3);
+});
+
+test('Quark Drive reads recover a public API address without sending credentials to DNS or following redirects', async () => {
+  const list = 'https://drive.quark.cn/1/clouddrive/file/sort?pdir_fid=private-folder';
+  const save = 'https://drive-h.quark.cn/1/clouddrive/share/sharepage/save';
+  const cookie = '__kp=fixture-only';
+  const resolutions = [], connections = [];
+  let redirect = false;
+  const request = createQuarkDriveRequest({
+    lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    dohRequest: async (uri, options) => {
+      resolutions.push(uri);
+      assert.deepEqual(options.headers, { accept: 'application/dns-json' });
+      assert.equal(options.body, undefined);
+      return response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '10.1.0.9' }, { type: 1, data: '8.8.4.4' }, { type: 1, data: '8.8.8.8' }] }));
+    },
+    httpsRequest: transport({
+      [list]: () => redirect ? response('', 302, { location: 'https://elsewhere.example/' }) : response('ok'),
+      [save]: () => response('ok'),
+    }, connections),
+  });
+  assert.equal(await readText(await request(list, { headers: { cookie } })), 'ok');
+  assert.deepEqual(connections[0].addresses, [{ address: '8.8.4.4', family: 4 }, { address: '8.8.8.8', family: 4 }]);
+  assert.equal(connections[0].options.headers.cookie, cookie);
+  redirect = true;
+  await assert.rejects(request(list, { headers: { cookie }, followRedirects: true }), /不允许重定向/);
+  for (const target of ['http://drive.quark.cn/1/clouddrive/file/sort', 'https://drive.quark.cn.example/1/clouddrive/file/sort', 'https://drive.quark.cn/other', 'https://drive.quark.cn:8000/1/clouddrive/file/sort']) {
+    await assert.rejects(request(target, { headers: { cookie } }), { status: 400 });
+  }
+  await readText(await request(save, { method: 'POST', body: '{}', headers: { cookie } }));
+  assert.deepEqual(connections.at(-1).addresses, [{ address: '8.8.4.4', family: 4 }]);
+  assert.equal(connections.length, 3);
+  assert.deepEqual(resolutions, ['https://1.1.1.1/dns-query?name=drive.quark.cn&type=A', 'https://1.1.1.1/dns-query?name=drive-h.quark.cn&type=A']);
 });
 
 test('address fallback uses at most two distinct public candidates and isolates changed DNS sets', async () => {

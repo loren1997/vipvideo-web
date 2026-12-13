@@ -37,10 +37,18 @@ const validYear = (year, now) => /^(?:18|19|20)\d{2}$/.test(year) && Number(year
 
 function posterOf(value) {
   try {
+    if (typeof value !== 'string' || value.length > 2048) return '';
     const url = new URL(value);
     return url.protocol === 'https:' && !url.username && !url.password && !url.port && POSTER_HOSTS.has(url.hostname.toLowerCase()) ? url.href : '';
   } catch { return ''; }
 }
+
+function posterFields(...values) {
+  const [poster = '', ...posterAlternatives] = [...new Set(values.map(posterOf).filter(Boolean))].slice(0, 3);
+  return { poster, ...(posterAlternatives.length ? { posterAlternatives } : {}) };
+}
+
+const postersOf = item => item ? [item.poster, ...(Array.isArray(item.posterAlternatives) ? item.posterAlternatives.slice(0, 2) : [])].filter(Boolean) : [];
 
 function dateOf(values) {
   const dates = (Array.isArray(values) ? values : [values]).slice(0, 30).map(value => {
@@ -104,7 +112,7 @@ function metadata(raw, detailed = false, now = Date.now(), confirmedComic = fals
   const episodes = type === 'movie' ? [{ name: '正片' }] : Array.from({ length: count || 1 }, (_, index) => ({ name: `第${index + 1}集` }));
   return { source: 'quark-library', id, key: `quark-library:${id}`, title, year, type, category, countries, ...(languages ? { languages } : {}),
     ...(type === 'series' ? catalogSeason(title, id) : undefined),
-    poster: [raw.pic?.large, raw.pic?.normal, raw.cover].map(posterOf).find(Boolean) || '', genres, releaseDate, aliases, originalTitle: text(raw.original_title),
+    ...posterFields(raw.pic?.large, raw.pic?.normal, raw.cover), genres, releaseDate, aliases, originalTitle: text(raw.original_title),
     description, descriptionLanguage: chineseSynopsis ? 'zh' : 'unavailable', ...(synopsis && !chineseSynopsis ? { originalDescription: synopsis } : {}), typeName, releaseStatus,
     episodeCount: type === 'movie' ? 1 : count || null,
     douban: { id, score, ...(votes === undefined ? {} : { votes }), url: `https://movie.douban.com/subject/${id}/`, attribution: detailed ? '豆瓣公开条目' : '豆瓣公开列表' },
@@ -117,13 +125,16 @@ function restoreItem(item, now, version) {
     year: item.year, countries: item.countries, genres: item.genres, languages: item.languages, pubdate: item.releaseDate, aka: item.aliases, original_title: item.originalTitle, intro: item.originalDescription || (item.descriptionLanguage === 'unavailable' ? '' : item.description),
     is_released: item.releaseStatus === 'released' ? true : item.releaseStatus === 'upcoming' ? false : undefined, is_show: version >= 9 && item.category === 'variety',
     pic: { large: item.poster }, rating: { value: item.douban?.score, count: item.douban?.votes }, episodes_count: item.episodeCount }, item.douban?.attribution === '豆瓣公开条目', now, version >= 10 && item.category === 'motion-comic');
-  if (normalized && typeof item.catalogPopularity === 'number' && item.catalogPopularity >= 0 && item.catalogPopularity <= 10) normalized.catalogPopularity = item.catalogPopularity;
+  if (normalized) {
+    Object.assign(normalized, posterFields(...postersOf(item)));
+    if (typeof item.catalogPopularity === 'number' && item.catalogPopularity >= 0 && item.catalogPopularity <= 10) normalized.catalogPopularity = item.catalogPopularity;
+  }
   return normalized;
 }
 
 function mergeReleaseItem(previous, item) {
   if (!previous || previous.type !== item.type || previous.category !== item.category) return item;
-  return { ...item, year: item.year || previous.year,
+  return { ...item, ...(idOf(item.id) ? posterFields(...postersOf(item), ...postersOf(previous)) : { poster: item.poster || previous.poster }), year: item.year || previous.year,
     releaseDate: item.releaseDate || (!item.year || item.year === previous.year ? previous.releaseDate : ''),
     countries: [...new Set([...item.countries, ...previous.countries])], genres: [...new Set([...item.genres, ...previous.genres])],
     douban: item.douban?.score === null && previous.douban?.score != null ? previous.douban : item.douban,
@@ -221,7 +232,8 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
 
   function register(item, detailed, comicDiscovery = false) {
     const old = subjects.get(item.id);
-    const merged = !detailed && old?.detailed ? { ...old.item, poster: item.poster || old.item.poster, douban: item.douban.score === null ? old.item.douban : item.douban } : item;
+    const merged = !detailed && old?.detailed ? { ...old.item, douban: item.douban.score === null ? old.item.douban : item.douban } : item;
+    if (old) Object.assign(merged, posterFields(...postersOf(item), ...postersOf(old.item)));
     if (item.category === 'motion-comic' && merged.type === 'series') markComic(merged);
     if (merged.type === 'movie' && !merged.genres.includes('青春') && (item.genres.includes('青春') || old?.item.genres.includes('青春'))) merged.genres = [...merged.genres, '青春'];
     if (old && old.at + 6 * HOUR > now()) {
@@ -764,11 +776,21 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
     },
 
     poster(value) {
-      if (stopped) return undefined;
-      if (isNetflixId(value)) return netflix?.poster?.(value) || expandedItem(value)?.poster;
+      return catalog.posterCandidates(value)[0];
+    },
+
+    posterCandidates(value) {
+      if (stopped) return [];
+      if (isNetflixId(value)) return [...new Set([netflix?.poster?.(value), expandedItem(value)?.poster].filter(Boolean))];
       const id = idOf(value);
-      if (!id) return undefined;
-      return cachedSubject(id)?.item.poster || undefined;
+      return id ? postersOf(cachedSubject(id)?.item) : [];
+    },
+
+    async refreshPoster(value, { signal } = {}) {
+      signal?.throwIfAborted();
+      const item = await catalog.detail(value, { refreshPoster: true });
+      signal?.throwIfAborted();
+      return { id: item.id, posters: postersOf(item) };
     },
 
     async browse(options = {}, warm = false, keepPage = true) {
@@ -1041,20 +1063,20 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         sortLabel: { score: '豆瓣高分优先，未收录豆瓣评分的影片排在后面', release: '按上映时间从新到旧', 'release-score': '按片库热度排序' }[sort] };
     },
 
-    async detail(value) {
+    async detail(value, { refreshPoster = false } = {}) {
       if (stopped) throw failure('夸克影院已停止', 503);
       if (isNetflixId(value)) {
         const item = expandedItem(value);
-        if (item) return { ...item, netflix: netflix?.matchesTitle?.(item) === true || netflix?.item?.(value)?.netflix === true, errors: [], stale: false };
+        if (item && (!refreshPoster || typeof netflix?.detail !== 'function')) return { ...item, netflix: netflix?.matchesTitle?.(item) === true || netflix?.item?.(value)?.netflix === true, errors: [], stale: false };
         if (!netflix) throw failure('奈飞片库未配置', 503);
-        return netflix.detail(value);
+        return netflix.detail(value, { refresh: refreshPoster });
       }
       const id = idOf(value);
       if (!id) throw failure('豆瓣条目标识无效', 400);
       const key = `detail:${id}`;
       const cached = cachedSubject(id);
       if (cached?.item.type === 'series' && (comicIds.has(id) || cached.item.category === 'anime' && learnedComicFamilies.has(motionComicSeriesKey(cached.item.title)))) markComic(cached.item);
-      if (cached?.detailed && cached.at + 6 * HOUR > now()) return clone({ ...cached.item, errors: [], stale: false });
+      if (!refreshPoster && cached?.detailed && cached.at + 6 * HOUR > now()) return clone({ ...cached.item, errors: [], stale: false });
       if (cached && failures.get(key)?.until > now()) return clone({ ...cached.item, errors: [STALE_DETAIL], stale: true });
       return load(key, async signal => {
         const kinds = cached ? [cached.item.type === 'movie' ? 'movie' : 'tv'] : ['movie', 'tv'];
@@ -1067,10 +1089,10 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
             if (!item) throw Object.assign(failure('此豆瓣条目不在夸克影院展示范围', 404), { excluded: true });
             if (item.category === 'anime' && learnedComicFamilies.has(motionComicSeriesKey(item.title))) markComic(item);
             item.languages ??= [];
-            register(item, true);
+            const registered = register(item, true);
             failures.delete(key);
             persist();
-            return { ...item, errors: [], stale: false };
+            return { ...registered, errors: [], stale: false };
           } catch (error) {
             last = error;
             if (error.excluded) throw error;

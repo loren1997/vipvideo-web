@@ -1,7 +1,7 @@
 import { randomBytes, createHash, createCipheriv, createDecipheriv } from 'node:crypto';
 import { mkdir, open, readFile, chmod, lstat } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { request as networkRequest, readText, readBuffer, validateUrl } from './network.mjs';
+import { catalogTransportIssue, request as networkRequest, requestQuarkDrive, readText, readBuffer, validateUrl } from './network.mjs';
 import { classifyQuarkCandidate } from './quark-google-search.mjs';
 import { createQuarkShareValidator } from './quark-share-validation.mjs';
 import { validQuarkTitleId } from './quark-catalog.mjs';
@@ -270,9 +270,10 @@ function subtitleSearchInfo(asset) {
     ...(subtitleSearchTmdbId(tmdbId) ? { tmdbId } : {}), ...(imdbId ? { imdbId } : {}), ...(releaseName ? { releaseName } : {}) };
 }
 
-export function createQuark({ store, dataDir, request = networkRequest, searchRequest = networkRequest, defaultSearchApi = '',
+export function createQuark({ store, dataDir, request, searchRequest = networkRequest, defaultSearchApi = '',
   onlineSubtitleLookup, assrtSubtitleLookup, openSubtitlesLookup, subtitleMetadata, now = Date.now } = {}) {
   if (!store?.meta || !store?.setMeta || typeof dataDir !== 'string') throw new TypeError('Quark requires store and dataDir');
+  const driveRequest = request ?? requestQuarkDrive, mediaRequest = request ?? networkRequest;
   const parse = (key, fallback) => { try { const text = store.meta(key); return text && text.length <= 2 * 1024 * 1024 ? JSON.parse(text) : fallback; } catch { return fallback; } };
   const initial = parse('quark-settings-v1', {}), config = { ...defaults, installId: /^[a-f0-9]{32}$/.test(initial.installId || '') ? initial.installId : id() };
   for (const field of ['enabled', 'autoSave', 'cleanupEnabled']) if (typeof initial[field] === 'boolean') config[field] = initial[field];
@@ -367,7 +368,7 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       const timeoutMs = Math.max(1, Math.min(8000, budget));
       try {
         const task = (async () => {
-          response = await request(target.href, { method, body: body === undefined ? undefined : JSON.stringify(body), followRedirects: false, timeout: timeoutMs, signal, headers: { accept: 'application/json', 'content-type': 'application/json', referer: REFERER, 'user-agent': userAgent, ...(credentials ? { cookie: credentials } : {}) } });
+          response = await driveRequest(target.href, { method, body: body === undefined ? undefined : JSON.stringify(body), followRedirects: false, timeout: timeoutMs, signal, headers: { accept: 'application/json', 'content-type': 'application/json', referer: REFERER, 'user-agent': userAgent, ...(credentials ? { cookie: credentials } : {}) } });
           response.on('error', () => {});
           if (expired) { response.destroy(); throw failure('夸克接口请求超过8秒', 504); }
           if (response.finalUrl && new URL(response.finalUrl).origin !== target.origin) throw failure('夸克接口返回了非官方目标，已停止请求');
@@ -391,7 +392,11 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
           if (signal?.aborted) { onAbort(); return; }
           timeout = setTimeout(() => { expired = true; response?.destroy(); reject(failure('夸克接口请求超时（最多8秒）', 504)); }, timeoutMs);
         })]);
-      } catch (cause) { if (cause.quarkSafe) throw cause; throw failure('夸克接口连接失败，请稍后重试'); }
+      } catch (cause) {
+        if (cause?.quarkSafe) throw cause;
+        const issue = cause && catalogTransportIssue(cause);
+        throw failure(issue ? `夸克接口连接失败（${issue}），请稍后重试` : '夸克接口连接失败，请稍后重试');
+      }
       finally { expired = true; clearTimeout(timeout); if (onAbort) signal?.removeEventListener('abort', onAbort); response?.destroy(); }
     });
     function responseFailure(status, code, httpStatus = status) {
@@ -1076,7 +1081,7 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       current(context); let response, timer, expired = false;
       try {
         const operation = (async () => {
-          response = await request(target.href, { followRedirects: false, timeout: 8000, headers: { accept: 'text/plain', referer: REFERER, 'user-agent': PLAYBACK_UA, ...(official ? { cookie: mediaCookie } : {}) } });
+          response = await mediaRequest(target.href, { followRedirects: false, timeout: 8000, headers: { accept: 'text/plain', referer: REFERER, 'user-agent': PLAYBACK_UA, ...(official ? { cookie: mediaCookie } : {}) } });
           response.on('error', () => {}); current(context);
           if (expired) throw failure('字幕下载超时', 504);
           if (response.statusCode !== 200 || response.finalUrl && new URL(response.finalUrl).origin !== target.origin || /(?:text\/html|application\/json)/i.test(response.headers?.['content-type'] || '')) throw failure('字幕下载不可用或返回了网页');
@@ -1158,8 +1163,13 @@ export function createQuark({ store, dataDir, request = networkRequest, searchRe
       try { folder = await ownedFolder(context); }
       catch (error) { current(context); if (error.status !== 409) throw error; }
     }
-    const rows = registry.assets.filter(asset => asset.account === context.account && asset.managed === true && asset.parent === registry.folders[context.account]?.fid && ['ready', 'saving', 'queued'].includes(asset.status) &&
-      (asset.detailKey === info.key || !asset.detailKey && asset.renameBase && asset.renameBase === videoRename(info, { name: asset.sourceName || asset.name, path: [] })));
+    const sameTitle = asset => {
+      if (info.catalogId && validQuarkTitleId(asset.catalogId)) return asset.catalogId === info.catalogId;
+      if (asset.detailKey) return asset.detailKey === info.key;
+      return asset.renameBase && asset.renameBase === videoRename(info, { name: asset.sourceName || asset.name, path: [] });
+    };
+    const rows = registry.assets.filter(asset => asset.account === context.account && asset.managed === true && asset.parent === registry.folders[context.account]?.fid &&
+      ['ready', 'saving', 'queued'].includes(asset.status) && sameTitle(asset));
     for (const asset of rows) { options.visible?.(asset.category); current(context); }
     if (!rows.length) return { files: [] };
     folder ||= await ownedFolder(context);

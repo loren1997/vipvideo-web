@@ -295,13 +295,41 @@ function fallbackQuarkPoster(item) {
   } else if (/^img[12359]\.doubanio\.com$/u.test(url.hostname) && url.pathname.startsWith('/view/photo/')) return url.href;
 }
 
+let nextPosterRetry = 0;
+
+function retryVisibleQuarkPoster(image, src) {
+  const onScreen = () => {
+    const { width, height, left, top, right, bottom } = image.getBoundingClientRect();
+    return image.isConnected && width > 0 && height > 0 && right > 0 && bottom > 0 && left < innerWidth && top < innerHeight;
+  };
+  const now = performance.now();
+  const retryAt = Math.max(nextPosterRetry, now + 600);
+  if (!onScreen() || retryAt > now + 3500) return false;
+  // Spread retries when the same proxy burst leaves several cards without covers.
+  nextPosterRetry = retryAt + 350;
+  image.removeAttribute('src');
+  setTimeout(() => {
+    if (onScreen()) image.src = src;
+    else image.remove();
+  }, retryAt - now);
+  return true;
+}
+
 function posterImage(item, src, eager, className) {
   const image = node('img', undefined, className);
   image.alt = ''; image.loading = eager ? 'eager' : 'lazy'; image.decoding = 'async'; image.fetchPriority = eager ? 'high' : 'low'; image.referrerPolicy = 'no-referrer';
   const fallback = fallbackQuarkPoster(item);
+  let retried = false;
   image.addEventListener('error', () => {
-    if (fallback && image.src !== fallback) image.src = fallback;
-    else image.remove();
+    if (!retried && fallback && image.src === src) {
+      image.src = fallback;
+      return;
+    }
+    if (!retried && item.source === 'quark-library') {
+      retried = true;
+      if (retryVisibleQuarkPoster(image, src)) return;
+    }
+    image.remove();
   });
   image.src = src;
   return image;
@@ -374,8 +402,13 @@ function card(item, options = {}) {
   const cover = button('', event => openItem(item, options.resume, event.currentTarget), 'poster-link');
   cover.setAttribute('aria-label', `${options.resume ? '继续观看' : item.source === 'quark-library' ? '查看' : '播放'} ${item.title}`);
   const poster = posterFor(item);
-  if (poster) cover.append(posterImage(item, poster, options.priority));
-  cover.append(node('span', item.title, 'poster-fallback'));
+  const placeholder = node('span', item.title, 'poster-fallback');
+  if (poster) {
+    const image = posterImage(item, poster, options.priority);
+    image.addEventListener('load', () => { placeholder.hidden = true; }, { once: true });
+    cover.append(image);
+  }
+  cover.append(placeholder);
   if (item.source === 'quark-library' && item.netflix === true) cover.append(node('span', '奈飞', 'netflix-badge'));
   const hasDoubanRating = Number.isFinite(item.douban?.score);
   const rating = hasDoubanRating ? item.douban : item.tmdb || item.douban;

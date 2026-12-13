@@ -171,9 +171,10 @@ const CATALOG_DNS_HOSTS = new Set([
   'm.douban.com', 'img1.doubanio.com', 'img2.doubanio.com', 'img3.doubanio.com', 'img5.doubanio.com', 'img9.doubanio.com',
   'api.themoviedb.org', 'files.tmdb.org', 'image.tmdb.org',
 ]);
+const QUARK_DRIVE_HOSTS = new Set(['drive.quark.cn', 'drive-h.quark.cn']);
 const EMPTY_DNS_ERRORS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']);
 
-export function createCatalogSourceRequest({ lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}) {
+function createPublicDnsRequest(hosts, { lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}) {
   const cache = new Map(), flights = new Map();
 
   async function resolvePublic(hostname) {
@@ -208,7 +209,7 @@ export function createCatalogSourceRequest({ lookup = dnsLookup, dohRequest = re
   }
 
   return createRequest({ httpRequest, httpsRequest, async lookup(hostname, options) {
-    const known = CATALOG_DNS_HOSTS.has(hostname);
+    const known = hosts.has(hostname);
     let records;
     try { records = await lookup(hostname, options); }
     catch (error) {
@@ -222,7 +223,24 @@ export function createCatalogSourceRequest({ lookup = dnsLookup, dohRequest = re
   } });
 }
 
+export function createCatalogSourceRequest(options) {
+  return createPublicDnsRequest(CATALOG_DNS_HOSTS, options);
+}
+
 export const requestCatalogSource = createCatalogSourceRequest();
+
+export function createQuarkDriveRequest(options) {
+  const request = createPublicDnsRequest(QUARK_DRIVE_HOSTS, options);
+  return async (value, settings) => {
+    const url = validateUrl(value);
+    if (url.protocol !== 'https:' || url.port || !QUARK_DRIVE_HOSTS.has(url.hostname) || !url.pathname.startsWith('/1/clouddrive/')) {
+      throw failure('夸克接口请求目标无效', 400);
+    }
+    return request(url.href, { ...settings, followRedirects: false, addressFallback: true });
+  };
+}
+
+export const requestQuarkDrive = createQuarkDriveRequest();
 
 export async function readBuffer(response, maxBytes = 4 * 1024 * 1024) {
   const encoding = String(response.headers?.['content-encoding'] || 'identity').toLowerCase();

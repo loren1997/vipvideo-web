@@ -88,10 +88,90 @@ test('418 CDN text, disguised HTML/SVG, wrong magic, compression and oversize bo
     Object.assign(Readable.from([png, Buffer.alloc(2 * 1024 * 1024)]), { statusCode: 200, headers: { 'content-type': 'image/png' } }),
   ]) {
     let calls = 0;
-    const service = createQuarkPosters({ catalog: registered, request: async () => ++calls === 1 ? response : image() });
+    const service = createQuarkPosters({ catalog: { poster: () => 'https://img3.doubanio.com/registered-test-image.png' }, request: async () => ++calls === 1 ? response : image() });
     try { await assert.rejects(service.get('1'), error => error.status === 502); assert.equal(response.destroyed, true); assert.deepEqual((await service.get('1')).body, png); assert.equal(calls, 2); }
     finally { await service.stop(); }
   }
+});
+
+test('a stalled Douban edge mirrors the exact photo and prefers the working edge for other titles', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const calls = [], mirror = id => url(id).replace('img3.doubanio.com', 'img2.doubanio.com');
+  const service = createQuarkPosters({ catalog: { ...registered, refreshPoster() { assert.fail('do not reread title details when the same CDN photo works'); } },
+    request: async (target, { signal }) => {
+      calls.push(target);
+      if (target === url('1')) await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      return image();
+    } });
+  try {
+    const first = service.get('1'); await tick(); assert.deepEqual(calls, [url('1')]);
+    t.mock.timers.tick(2200);
+    assert.deepEqual((await first).body, png);
+    assert.deepEqual((await service.get('1')).body, png);
+    assert.deepEqual((await service.get('2')).body, png);
+    assert.deepEqual(calls, [url('1'), mirror('1'), mirror('2')]);
+    t.mock.timers.tick(60_001);
+    assert.deepEqual((await service.get('3')).body, png);
+    assert.equal(calls.at(-1), url('3'));
+  } finally { await service.stop(); }
+});
+
+test('an oversized official photo can use a smaller image with the same photo ID', async () => {
+  const calls = [], small = url('1').replace('/m_ratio_poster/', '/s_ratio_poster/');
+  const service = createQuarkPosters({ catalog: registered, request: async target => {
+    calls.push(target);
+    return target === small ? image() : image(png, { headers: { 'content-length': String(2 * 1024 * 1024 + 1) } });
+  } });
+  try {
+    assert.deepEqual((await service.get('1')).body, png);
+    assert.deepEqual((await service.get('1')).body, png);
+    assert.deepEqual(calls, [url('1'), small]);
+  } finally { await service.stop(); }
+});
+
+test('an unavailable registered photo recovers using bounded fresh candidates for the same title only', async () => {
+  const calls = [], recovered = [];
+  let current = url('1');
+  const catalog = { posterCandidates: () => [current], refreshPoster(id, { signal }) {
+    assert.equal(signal.aborted, false);
+    recovered.push(id);
+    if (id === '2') return { id: '3', posters: [url('9')] };
+    current = url('8');
+    return { id, posters: ['https://img2.doubanio.com.invalid/p1.png', current] };
+  } };
+  const service = createQuarkPosters({ catalog, request: async target => {
+    calls.push(target);
+    return image(png, { statusCode: target === url('8') ? 200 : 404 });
+  } });
+  try {
+    assert.deepEqual((await service.get('1')).body, png);
+    assert.deepEqual((await service.get('1')).body, png);
+    assert.deepEqual(calls, [url('1'), url('1').replace('img3.doubanio.com', 'img2.doubanio.com'), url('8')]);
+    current = url('2');
+    await assert.rejects(service.get('2'), { status: 404 });
+    await assert.rejects(service.get('2'), { status: 404 });
+    assert.deepEqual(recovered, ['1', '2']);
+    assert.ok(calls.every(target => !target.endsWith('p9.png') && !target.includes('.com.invalid')));
+  } finally { await service.stop(); }
+});
+
+test('a catalogue outage does not fan out detail recovery for an entire grid', async () => {
+  const started = [], completions = [];
+  const catalog = { refreshPoster(id) {
+    started.push(id);
+    return new Promise((_, reject) => completions.push(reject));
+  } };
+  const service = createQuarkPosters({ catalog, request: async () => assert.fail('no trusted photo was obtained') });
+  const get = id => service.get(id).catch(error => error.status);
+  try {
+    const first = get('1'), second = get('2'); await tick();
+    assert.equal(await get('3'), 404);
+    assert.deepEqual(started, ['1', '2']);
+    for (const reject of completions) reject(Object.assign(new Error('network failure'), { status: 502 }));
+    assert.deepEqual(await Promise.all([first, second]), [502, 502]);
+    assert.equal(await get('4'), 404);
+    assert.deepEqual(started, ['1', '2']);
+  } finally { await service.stop(); }
 });
 
 test('cache expires, follows registered URL changes, and evicts within its memory bound', async () => {

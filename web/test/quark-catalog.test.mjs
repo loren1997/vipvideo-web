@@ -502,6 +502,29 @@ test('poster lookup stays synchronous and permits only trusted registered image 
   assert.equal(catalog.poster('1'), undefined);
 });
 
+test('series poster alternatives survive restart and refresh only from the registered subject', async t => {
+  const id = '36689621', show = { id, type: 'tv', title: '今天是太阳雨', genres: ['剧情', '爱情'] };
+  const large = 'https://img3.doubanio.com/view/photo/m_ratio_poster/public/p2935903589.jpg';
+  const small = large.replace('/m_ratio_poster/', '/s_ratio_poster/');
+  const refreshed = large.replace('p2935903589', 'p2935903590');
+  const before = fixture(url => response({ items: [film({ ...show, pic: { large, normal: small }, cover: 'https://untrusted.example/poster.jpg' })], total: 1 }, 200, url.href));
+  await before.catalog.browse({ category: 'tv' });
+  await before.catalog.stop();
+  const after = fixture(url => {
+    assert.equal(url.pathname, `/rexxar/api/v2/tv/${id}`);
+    return response(film({ ...show, pic: { large: after.calls.length === 1 ? large : refreshed } }), 200, url.href);
+  }, { store: before.store });
+  t.after(() => after.catalog.stop());
+  assert.deepEqual(after.catalog.posterCandidates(id), [large, small]);
+  assert.equal(after.calls.length, 0);
+  assert.equal((await after.catalog.detail(id)).poster, large);
+  assert.equal((await after.catalog.detail(id)).poster, large);
+  assert.equal(after.calls.length, 1);
+  assert.deepEqual(await after.catalog.refreshPoster(id), { id, posters: [refreshed, large, small] });
+  assert.equal(after.calls.length, 2);
+  assert.equal(after.catalog.poster(id), refreshed);
+});
+
 test('a retained directory page supplies a trusted poster and detail when the upstream detail is rate limited', async t => {
   const id = '36915988', title = '饥饿游戏：收获日出';
   const { catalog, calls, store } = fixture(url => {
