@@ -305,9 +305,11 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         if (path === '/api/quark/playback' && method === 'POST') {
           const input = await readBody(req), owner = hashToken(token);
           requireSession(owner);
+          if (input?.officialSdrFallback !== undefined && typeof input.officialSdrFallback !== 'boolean') throw badRequest('官方 SDR 备用线路选项无效');
+          const playbackMode = input?.officialSdrFallback ? { officialSdrFallback: true } : { deferOriginalColor: true };
           const controller = new AbortController(), cancel = () => { if (!res.writableEnded) controller.abort(Object.assign(new Error('播放请求已取消'), { status: 499 })); };
           res.once('close', cancel); res.once('finish', () => res.removeListener('close', cancel));
-          const lease = await cloudMedia.playback(text(input?.assetId, '夸克影片标识', 200), { owner, deferOriginalColor: true, signal: controller.signal, valid: () => !controller.signal.aborted && store.authenticated(owner) });
+          const lease = await cloudMedia.playback(text(input?.assetId, '夸克影片标识', 200), { owner, ...playbackMode, signal: controller.signal, valid: () => !controller.signal.aborted && store.authenticated(owner) });
           if (controller.signal.aborted) return;
           requireSession(owner);
           return json(res, 200, lease.response);

@@ -645,6 +645,55 @@ test('original Dolby startup defers inspection until compatibility and trusts on
   assert.equal(starts.length, accepted, 'forged request proof cannot rescue missing server RPU');
 });
 
+test('explicit official fallback requires an authenticated, decoded SDR stream', async t => {
+  const path = '/api/quark/playback', calls = [], probes = [];
+  const quark = { async playback(assetId, options) {
+    calls.push([assetId, options.officialSdrFallback]);
+    assert.equal(options.valid(), true);
+    const official = options.officialSdrFallback === true;
+    return {
+      episode: official ? { type: 'mp4', url: `https://video.quark.cn/${assetId}.mp4?sign=private`, colorSpace: 'sdr' }
+        : { type: 'mkv', url: 'https://video.quark.cn/original.mkv', colorSpace: 'dolby-vision' },
+      metadata: { mode: official ? 'official' : 'download', sourceColorSpace: 'dolby-vision' },
+      headers: { cookie: 'server-only-cookie' }, allowCookieOrigins: ['https://video.quark.cn'],
+    };
+  } };
+  const cloud = createQuarkMedia({ quark,
+    probeColor: async ({ episode }) => {
+      probes.push(episode.type);
+      return { colorSpace: new URL(episode.url).pathname === '/asset.mp4' ? 'sdr' : 'browser-default', codec: 'h264' };
+    },
+    request: async () => Object.assign(Readable.from(['verified-sdr']), { statusCode: 200, headers: { 'content-type': 'video/mp4' } }),
+  });
+  const { call, login } = await running(t, { quark, quarkMedia: cloud });
+  const body = { assetId: 'asset', officialSdrFallback: true };
+  assert.equal((await call(path, body)).status, 401);
+  const cookie = await login();
+  for (const officialSdrFallback of [null, 'true', 1, {}]) assert.equal((await call(path, { ...body, officialSdrFallback }, cookie)).status, 400);
+  assert.deepEqual(calls, []);
+
+  const normal = await (await call(path, { ...body, officialSdrFallback: false }, cookie)).json();
+  assert.equal(normal.requiresCompatibility, true);
+  assert.deepEqual(probes, []);
+
+  const fallback = await call(path, body, cookie);
+  assert.equal(fallback.status, 200);
+  const playback = await fallback.json();
+  assert.equal(playback.assetId, 'asset');
+  assert.equal(playback.colorSpace, 'sdr');
+  assert.equal(playback.requiresCompatibility, false);
+  assert.match(playback.url, /^\/api\/quark\/media\/[a-f0-9]{32}\?token=/);
+  assert.doesNotMatch(JSON.stringify(playback), /video\.quark\.cn|server-only-cookie|sign=private/);
+  assert.equal((await call(playback.url)).status, 401);
+  assert.equal(await (await call(playback.url, undefined, cookie)).text(), 'verified-sdr');
+
+  const unverifiable = await call(path, { ...body, assetId: 'unknown', colorProbe: { colorSpace: 'sdr' } }, cookie);
+  assert.equal(unverifiable.status, 409);
+  assert.equal((await unverifiable.json()).url, undefined);
+  assert.deepEqual(calls, [['asset', undefined], ['asset', true], ['unknown', true]]);
+  assert.deepEqual(probes, ['mp4', 'mp4']);
+});
+
 test('disconnecting either Quark startup route cancels only its pending inspection', { timeout: 10000 }, async t => {
   for (const path of ['/api/quark/playback', '/api/transcode/start']) {
     let entered, cancelled, signal, pendingValid, stableLease;

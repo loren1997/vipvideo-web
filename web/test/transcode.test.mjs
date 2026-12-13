@@ -36,7 +36,7 @@ async function fixture(options = {}) {
     assert.equal(spawnOptions.shell, false); assert.equal(spawnOptions.windowsHide, true);
     const child = new EventEmitter(); child.stderr = new PassThrough(); child.stdout = new PassThrough(); child.signals = []; children.push(child);
     if (options.pid !== undefined) child.pid = options.pid;
-    child.exit = code => { if (child.finished) return; child.finished = true; child.emit('exit', code); child.emit('close', code); };
+    child.exit = (code, signal) => { if (child.finished) return; child.finished = true; child.emit('exit', code, signal); child.emit('close', code, signal); };
     child.kill = signal => { child.signals.push(signal); if (!options.ignoreKill || signal === 'SIGKILL') queueMicrotask(() => child.exit(0)); return true; };
     setImmediate(async () => {
       try {
@@ -447,6 +447,8 @@ test('an invalid Dolby encoder response stops an already-started process instead
     const state = await f.service.status();
     assert.equal(state.running, false);
     assert.match(state.error, /媒体范围响应无效/);
+    assert.equal(f.logs.length, 1);
+    assert.match(f.logs[0], /兼容播放运行中断.*"reason":"input-range".*"issue":"response-range"/);
     assert.ok(f.children.at(-1).signals.includes('SIGTERM'));
     assert.equal(source.calls.length, 1);
   } finally { trigger(); await f.close(); }
@@ -1428,6 +1430,56 @@ test('a hardware attempt that has already produced a segment never restarts enco
   const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'auto' }, run: async ({ child, args }) => { await writeFile(join(args.at(-1), '..', 'segment000000.ts'), Buffer.alloc(188)); child.exit(1); } });
   try { await assert.rejects(start(f.service), statusError(502)); assert.equal(f.calls.length, 2); assert.deepEqual(await readdir(f.root), ['gpu']); }
   finally { await f.close(); }
+});
+
+test('post-start encoder exits retain sanitized diagnostics after the player stops the job', async () => {
+  const cases = [
+    { exitCode: 7, signal: undefined, reason: 'encoder-exit', error: /异常退出/ },
+    { exitCode: null, signal: 'SIGKILL', reason: 'encoder-exit', error: /异常退出/ },
+    { exitCode: 0, signal: undefined, reason: 'incomplete-output', error: /未完成兼容播放清单/ },
+  ];
+  for (const { exitCode, signal, reason, error } of cases) {
+    let reported;
+    const diagnosticLog = new Promise(done => { reported = done; });
+    const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { logger: { error: (...args) => reported(args) } } });
+    let logTimeout;
+    try {
+      const result = await start(f.service);
+      const child = f.children.at(-1);
+      child.stderr.write('private diagnostic https://secret.example/video?token=hidden uint-failed\n');
+      child.exit(exitCode, signal);
+      const [label, report] = await Promise.race([diagnosticLog, new Promise((_, reject) => { logTimeout = setTimeout(() => reject(new Error('Missing encoder exit diagnostic')), 1000); })]);
+      assert.equal(label, '兼容播放运行中断');
+      assert.deepEqual(JSON.parse(report), { reason, acceleration: 'vaapi', colorSpace: 'unknown', ...(reason === 'encoder-exit' ? { exitCode, signal: signal ?? null } : {}) });
+      assert.equal(await f.service.cancel(result.id, 'device-a'), true);
+      const status = await f.service.status();
+      assert.equal(status.running, false);
+      assert.match(status.error, error);
+    } finally { clearTimeout(logTimeout); await f.close(); }
+  }
+});
+
+test('successful short encoder output remains available and an intentional stop does not report an exit failure', async () => {
+  const complete = manifest + '#EXT-X-ENDLIST\n';
+  const f = await fixture({ run: async ({ args }) => {
+    await writeFile(join(args.at(-1), '..', 'segment000000.ts'), Buffer.alloc(752, 0x47));
+    await writeFile(args.at(-1), complete);
+  } });
+  let app;
+  try {
+    const first = await start(f.service);
+    f.children.at(-1).exit(0);
+    app = await assetServer(f.service, first.id);
+    const response = await fetch(app.origin + '/index.m3u8');
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), complete);
+    assert.equal((await f.service.status()).error, undefined);
+    const second = await start(f.service);
+    f.children.at(-1).kill = signal => { f.children.at(-1).exit(null, signal); return true; };
+    assert.equal(await f.service.cancel(second.id, 'device-a'), true);
+    assert.equal((await f.service.status()).error, undefined);
+    assert.deepEqual(f.logs, []);
+  } finally { await app?.close(); await f.close(); }
 });
 
 test('overlapping same-owner starts supersede safely while a different pending owner is rejected', async () => {

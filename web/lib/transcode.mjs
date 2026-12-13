@@ -21,6 +21,7 @@ const sourceTransportHints = new Map([
   ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', '媒体连接证书验证失败'],
 ]);
 const assetName = /^(?:index\.m3u8|segment\d{6,12}\.ts)$/;
+const encoderSignals = new Set(['SIGABRT', 'SIGBUS', 'SIGILL', 'SIGKILL', 'SIGPIPE', 'SIGSEGV', 'SIGTERM']);
 const failure = (message, status = 502, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { status });
 const wait = milliseconds => new Promise(done => setTimeout(done, milliseconds));
 const diagnostics = value => String(value).replace(/https?:\/\/[^\s'"<>]+/gi, '[媒体链接]').replace(/[\x00-\x08\x0b-\x1f]/g, '').slice(-4096);
@@ -51,11 +52,11 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   function runProcess(args, onStderr, { command = executable, capture = false } = {}) {
     const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', capture ? 'pipe' : 'ignore', 'pipe'] });
     let finish;
-    const attempt = { child, done: false, error: null, code: null, stderr: '', stdout: '', stdoutBytes: 0, promise: new Promise(done => { finish = done; }) };
-    const settle = (code, error) => { if (attempt.done) return; attempt.done = true; attempt.code = code; attempt.error = error; finish(); };
+    const attempt = { child, done: false, error: null, code: null, signal: null, stderr: '', stdout: '', stdoutBytes: 0, promise: new Promise(done => { finish = done; }) };
+    const settle = (code, error, signal) => { if (attempt.done) return; attempt.done = true; attempt.code = code; attempt.error = error; attempt.signal = signal; finish(); };
     child.once('error', error => settle(null, error));
     // ffprobe JSON is complete only after its output pipe closes.
-    child.once(capture ? 'close' : 'exit', code => settle(code, null));
+    child.once(capture ? 'close' : 'exit', (code, signal) => settle(code, null, signal));
     child.stderr?.on('data', chunk => { attempt.stderr = (attempt.stderr + String(chunk)).slice(-16_384); onStderr?.(String(chunk)); });
     if (capture) child.stdout?.on('data', chunk => {
       attempt.stdoutBytes += Buffer.byteLength(chunk);
@@ -95,6 +96,25 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   }
   const valid = task => !closed && !task.stopped && (task.inspectOnly ? inspection === task : current === task) && (() => { try { return task.valid() === true; } catch { return false; } })();
   const assertValid = task => { if (task?.inputError) throw task.inputError; if (!valid(task)) throw failure('播放会话或资源配置已变更，请重新打开影片', 409); };
+  function recordRuntimeFailure(task, reason, message, fields = {}) {
+    if (!task.acceleration || task.runtimeFailure || !valid(task)) return;
+    task.runtimeFailure = true;
+    lastError = message;
+    logger.error('兼容播放运行中断', JSON.stringify({ reason, acceleration: task.acceleration, colorSpace: task.colorSpace ?? 'unknown', ...fields }));
+  }
+  async function observeEncoderExit(task, attempt) {
+    if (!valid(task) || task.runtimeFailure) return;
+    if (attempt.code === 0 && !attempt.error) {
+      const playlist = await readFile(join(task.dir, 'index.m3u8'), 'utf8').catch(() => '');
+      if (playlist.split(/\r?\n/).some(line => line.trim() === '#EXT-X-ENDLIST')) return;
+      recordRuntimeFailure(task, 'incomplete-output', 'FFmpeg 已结束，但未完成兼容播放清单，请查看容器日志');
+      return;
+    }
+    recordRuntimeFailure(task, 'encoder-exit', 'FFmpeg 在兼容播放启动后异常退出，请查看容器日志', {
+      exitCode: Number.isSafeInteger(attempt.code) ? attempt.code : null,
+      signal: encoderSignals.has(attempt.signal) ? attempt.signal : null,
+    });
+  }
   async function removeOutput(task) {
     if (!task.dir) return;
     const path = resolve(task.dir), root = resolve(tmpRoot);
@@ -157,7 +177,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     const scope = task.probeReads || task.encoderReads;
     if (!scope) return;
     const encoder = scope.encoding === true, windowLimit = (encoder ? 8 : 2) * 1024 * 1024;
-    const reject = error => {
+    const reject = (issue, error) => {
       if (!scope.error) {
         scope.error = error || (encoder
           ? Object.assign(failure('杜比原片的媒体范围响应无效，已停止兼容播放', 502), { code: 'TRANSCODE_INPUT_READ_FAILED' })
@@ -165,6 +185,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         scope.failed?.();
         if (encoder) {
           task.inputError = scope.error; lastError = scope.error.message;
+          recordRuntimeFailure(task, 'input-range', scope.error.message, { issue, requests: scope.requests, bytes: scope.bytes });
           void cleanup(task).catch(error => logger.error('停止杜比媒体失败', diagnostics(error.message)));
         }
       }
@@ -184,7 +205,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       const hint = upstreamStatus >= 400 && upstreamStatus <= 599 ? `媒体源返回 HTTP ${upstreamStatus}`
         : sourceTransportHints.get(transportCode) || (!timeout && upstreamStage === 'dns' ? '媒体域名解析失败' : '');
       const status = timeout ? 504 : Number.isInteger(error?.status) && error.status > 401 && error.status < 500 ? error.status : 502;
-      reject(Object.assign(failure(`原文件读取${timeout ? '超时' : '失败'}${hint ? `（${hint}）` : ''}，已停止色彩检查，请稍后重试或更换版本`, status), {
+      reject(undefined, Object.assign(failure(`原文件读取${timeout ? '超时' : '失败'}${hint ? `（${hint}）` : ''}，已停止色彩检查，请稍后重试或更换版本`, status), {
         code: timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED', upstreamStage, upstreamStatus,
         transportStage: ['dns', 'queued', 'connect', 'tls', 'headers', 'body'].includes(transportStage) ? transportStage : null,
         transportCode,
@@ -196,14 +217,14 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     };
     // MP4 may seek across many top-level mdat headers before reaching its moov.
     const requestLimit = task.type === 'mp4' ? 64 : 16;
-    if (scope.closed || scope.error || !encoder && scope.requests >= requestLimit) throw reject();
+    if (scope.closed || scope.error || !encoder && scope.requests >= requestLimit) throw reject('read-limit');
     const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || 'bytes=0-');
-    if (!match) throw reject();
+    if (!match) throw reject('request-range');
     const start = Number(match[1]), wantedEnd = match[2] ? Number(match[2]) : undefined;
-    if (!Number.isSafeInteger(start) || start < 0 || wantedEnd !== undefined && (!Number.isSafeInteger(wantedEnd) || wantedEnd < start)) throw reject();
+    if (!Number.isSafeInteger(start) || start < 0 || wantedEnd !== undefined && (!Number.isSafeInteger(wantedEnd) || wantedEnd < start)) throw reject('request-range');
     const remaining = encoder ? Infinity : 16 * 1024 * 1024 - scope.bytes - scope.reserved;
     const window = Math.min(windowLimit, req.method === 'HEAD' ? windowLimit : remaining);
-    if (window <= 0 || !Number.isSafeInteger(start + window - 1) || scope.total !== undefined && start >= scope.total) throw reject();
+    if (window <= 0 || !Number.isSafeInteger(start + window - 1) || scope.total !== undefined && start >= scope.total) throw reject('request-range');
     const end = Math.min(start + window - 1, wantedEnd ?? Infinity, scope.total === undefined ? Infinity : scope.total - 1);
     req.headers.range = `bytes=${start}-${end}`;
     scope.requests++; scope.responses.add(res);
@@ -217,10 +238,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     const headers = status => {
       if (scope.closed || scope.error) return false;
       if (checked) return true;
-      if (!matchingRange(status, name => res.getHeader(name), start, end)) { reject(); return false; }
+      if (!matchingRange(status, name => res.getHeader(name), start, end)) { reject('response-range'); return false; }
       const range = /^bytes \d+-(\d+)\/(\d+)$/.exec(String(res.getHeader('content-range')));
       const total = Number(range[2]);
-      if (scope.total !== undefined && scope.total !== total) { reject(); return false; }
+      if (scope.total !== undefined && scope.total !== total) { reject('file-size-changed'); return false; }
       scope.total = total; checked = true;
       const actual = Number(range[1]) - start + 1;
       // Older FFmpeg needs a finite response length to resume the next bounded range.
@@ -234,7 +255,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (res.destroyed || released) return false;
       if (!headers(res.statusCode)) return false;
       const size = typeof chunk === 'string' ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined) : chunk?.byteLength || 0;
-      if (size > left || !encoder && scope.bytes + size > 16 * 1024 * 1024) { reject(); return false; }
+      if (size > left || !encoder && scope.bytes + size > 16 * 1024 * 1024) { reject('excess-body'); return false; }
       left -= size; reserved -= size; scope.reserved -= size; scope.bytes += size;
       if (size > 0) scope.lastReadAt = now();
       return true;
@@ -251,7 +272,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     res.end = (chunk, encoding, callback) => {
       if (res.destroyed) return res;
       if (!headers(res.statusCode) || chunk && !count(chunk, encoding)) return res;
-      if (req.method !== 'HEAD' && left !== 0) { reject(); return res; }
+      if (req.method !== 'HEAD' && left !== 0) { reject('truncated-body'); return res; }
       return endResponse(chunk, encoding, callback);
     };
     return sourceFailed;
@@ -270,7 +291,9 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
           const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
           if (task.position > 0 && task.type !== 'hls' && range && Number(range[1]) > 0 && [200, 206].includes(status) &&
               !matchingRange(status, name => res.getHeader(name), Number(range[1]), range[2] ? Number(range[2]) : undefined)) {
-            task.inputError = notSeekable(); res.destroy(); return res;
+            task.inputError = notSeekable();
+            recordRuntimeFailure(task, 'resume-range', task.inputError.message);
+            res.destroy(); return res;
           }
           return writeHead(status, ...args);
         };
@@ -288,9 +311,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         if (res.destroyed) return;
         if (!valid(task) || req.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') { res.destroy(); return; }
         if (sourceFailed?.(error)) return;
-        if (error.code === 'MEDIA_SOURCE_HTTP_ERROR') {
+        if (error.code === 'MEDIA_SOURCE_HTTP_ERROR' && Number.isInteger(error.status) && error.status >= 400 && error.status <= 599) {
           // Upstream 401/500 must not become a site logout or a masked internal error.
           task.inputError = Object.assign(failure(`媒体源返回 HTTP ${error.status}，请重试播放以刷新地址，或选择其他版本`, [401, 500].includes(error.status) ? 502 : error.status), { code: 'TRANSCODE_SOURCE_HTTP_ERROR' });
+          recordRuntimeFailure(task, 'upstream-http', task.inputError.message, { status: error.status });
           if (task.encoderReads) { res.destroy(); return; }
         }
         if (!res.headersSent) { res.statusCode = error.status || 502; res.removeHeader('Content-Length'); res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.end('兼容播放媒体转发失败'); }
@@ -533,7 +557,9 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
             await terminate(task.attempt); await removeOutput(task); await mkdir(task.dir, { mode: 0o700 }); acceleration = 'software';
           }
         }
-        assertValid(task); lastError = undefined; armIdle(task);
+        assertValid(task); lastError = undefined; task.acceleration = acceleration; armIdle(task);
+        const attempt = task.attempt;
+        void attempt.promise.then(() => observeEncoderExit(task, attempt));
         return { id: task.id, url: `/api/transcode/${task.id}/index.m3u8`, type: 'hls', transcoded: true, startPosition: position, duration: task.duration, acceleration, quality };
       } catch (error) {
         lastError = error.status ? error.message : '兼容播放启动失败，请检查 FFmpeg';

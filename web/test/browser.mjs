@@ -417,7 +417,7 @@ try {
           const qualityOptions = [2160, 1080, 720].slice(quarkQualityFixture === 'single' ? 2 : 0).map((height, index) => ({ id: `q${index}`, label: height === 2160 ? '4K' : `${height}p`, type: quarkQualityFixture === 'master' || height === 720 ? 'hls' : 'mp4', width: Math.round(height * 16 / 9), height, url: `/api/quark/media/${body.assetId}?token=q${index}` }));
           const selectedQuality = qualityOptions[quarkQualityFixture === 'single' ? 0 : 1];
           if (quarkQualityFixture) qualityOptions.push({ id: 'unsafe', label: '伪造8K', type: 'mp4', url: 'https://example.invalid/private.mp4' });
-          return route.fulfill({ json: { assetId: body.assetId, name: quarkAssets.get(body.assetId).name, url: quarkQualityFixture === 'master' ? `/api/quark/media/${body.assetId}?token=master` : quarkQualityFixture ? selectedQuality.url : `/api/quark/media/${body.assetId}/index.${type === 'hls' ? 'm3u8' : type}`, type: quarkQualityFixture ? selectedQuality.type : type, ...(quarkQualityFixture ? { qualityOptions, quality: quarkQualityFixture === 'master' ? '自动画质' : selectedQuality.label } : {}), size: 10485760, version: 'official-fixture-h264-v1', requiresCompatibility: ['requires', 'requires-dolby', 'avi', 'mpegts'].includes(quarkMode), duration: 30 } });
+          return route.fulfill({ json: { assetId: body.assetId, name: quarkAssets.get(body.assetId).name, url: quarkQualityFixture === 'master' ? `/api/quark/media/${body.assetId}?token=master` : quarkQualityFixture ? selectedQuality.url : `/api/quark/media/${body.assetId}/index.${type === 'hls' ? 'm3u8' : type}`, type: quarkQualityFixture ? selectedQuality.type : type, ...(quarkQualityFixture ? { qualityOptions, quality: quarkQualityFixture === 'master' ? '自动画质' : selectedQuality.label } : {}), size: 10485760, version: 'official-fixture-h264-v1', ...(quarkMode === 'requires-dolby' ? { colorSpace: 'dolby-vision' } : {}), requiresCompatibility: ['requires', 'requires-dolby', 'avi', 'mpegts'].includes(quarkMode), duration: 30 } });
         }
         if (parsed.pathname === '/api/quark/progress') { assert.ok(quarkAssets.has(body.assetId), `未知测试资产 ${body.assetId} / ${[...quarkAssets.keys()].join(',')}`); assert.ok(Number.isFinite(body.position) && Number.isFinite(body.duration) && typeof body.ended === 'boolean'); assert.ok(body.position >= 0 && body.duration > 0 && body.duration <= 86400 && body.position <= body.duration + 2, '观看进度遵守服务端时长及范围校验'); quarkProgress.push(body); return route.fulfill({ json: { ok: true } }); }
         if (parsed.pathname.startsWith('/api/quark/media/')) return route.fulfill({ contentType: quarkMode === 'audio-only' ? 'audio/wav' : 'video/mp4', body: quarkMode === 'audio-only' ? media : videoMedia, headers: { 'Accept-Ranges': 'bytes' } });
@@ -3279,7 +3279,34 @@ try {
       assert.doesNotMatch(await p.locator('.player-note').textContent(), /另一台设备|另一会话/);
       assert.equal(await p.getByRole('button', { name: '正在夸克播放', exact: true }).count(), 0);
     });
-    console.log('PASS 杜比原片首次自动兼容、36秒准备不提前超时或重复启动、真实画面和281秒续播；导航取消初始播放与兼容请求，无迟到重启或误报；不支持的杜比409保留原因且不重试');
+    for (const verified of [true, false]) await withCloudFixture(async open => {
+      quarkMode = 'requires-dolby'; transcodeMode = 'enabled'; quarkAssetPosition = 2;
+      const { page: p } = await open({ clock: true }); await prepareCloudFile(p);
+      const jobs = transcodeStarts.length, stops = transcodeStops.length, fallbackRequests = [];
+      await p.route('**/api/transcode/**/index.mp4', route => route.fulfill({ contentType: 'audio/wav', body: media }));
+      await p.route('**/api/quark/playback', route => {
+        const body = route.request().postDataJSON();
+        if (!body.officialSdrFallback) return route.fallback();
+        fallbackRequests.push(body);
+        return route.fulfill({ json: { assetId: body.assetId, url: `/api/quark/media/${body.assetId}/index.mp4`, type: 'mp4', colorSpace: verified ? 'sdr' : 'unknown', requiresCompatibility: false } });
+      });
+      await p.locator('#quark-resources').getByRole('button', { name: '夸克播放', exact: true }).click();
+      const video = p.locator('video');
+      await until(() => video.evaluate(v => v.readyState >= 2 && v.videoWidth === 0 && v.currentSrc.includes('/api/transcode/')).catch(() => false), '兼容任务返回可读媒体但无法显示首帧');
+      await p.getByRole('slider', { name: '音量', exact: true }).fill('0.35');
+      await p.getByRole('button', { name: '静音', exact: true }).click();
+      await p.clock.fastForward(15000);
+      if (verified) {
+        await until(() => video.evaluate(v => v.readyState >= 2 && v.videoWidth > 0 && v.currentTime >= 2 && v.currentSrc.includes('/api/quark/media/')).catch(() => false), '仅从已核验的官方流恢复原进度');
+        await assertVideoFrames(video, '官方 SDR 备用线路');
+        assert.match(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /^夸克官方播放 · \d+×\d+$/);
+        assert.deepEqual(await video.evaluate(v => ({ muted: v.muted, volume: v.volume })), { muted: true, volume: 0.35 });
+      } else await p.locator('.player-note').getByText(/等待首帧超时.*未返回可直接播放的已核验 SDR 线路/).waitFor();
+      await until(() => transcodeStops.slice(stops).some(body => body.id === `fixture-${jobs + 1}`), '释放未出画的兼容任务');
+      assert.equal(transcodeStarts.length, jobs + 1);
+      assert.equal(fallbackRequests.length, 1);
+    });
+    console.log('PASS 杜比原片准备、401/409和导航取消；兼容没有首帧时只尝试一次已核验官方 SDR，保留播放位置和失败原因');
     await withCloudFixture(async open => {
       quarkMode = 'requires'; quarkAssetPosition = 281; transcodeMode = 'enabled'; transcodeDuration = 1200; holdTranscode = true;
       const ordinary = playerRequests.length, reports = playabilityReports.length, progress = quarkProgress.length, jobs = transcodeStarts.length;

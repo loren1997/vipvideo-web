@@ -1288,7 +1288,10 @@ function compatibilityLabel(current) {
 async function startCompatibility(current, position = current.seekPreview?.position ?? playPosition(current), automatic = false) {
   if (player !== current || !(current.catalog || current.live) || !(current.quarkAsset ? ['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts'] : ['hls', 'mp4']).includes(current.originalType || current.type)) return;
   if (automatic && (current.flow?.transcodeTried || current.quarkPaused || current.transcodePause)) return;
-  if (!automatic) { current.quarkPaused = false; current.transcodeResumeCancelled = false; }
+  if (!automatic) {
+    current.quarkPaused = false; current.transcodeResumeCancelled = false;
+    if (current.quarkRefreshing) { current.quarkRefreshCancelled = true; current.quarkPlaybackRequest?.abort(); current.quarkRefreshing = false; }
+  }
   if (automatic) current.flow.transcodeTried = true;
   if (current.manualOfficialQuality && !current.transcoded) {
     const quality = current.quarkQualities?.find(option => option.id === current.quarkQuality);
@@ -2360,7 +2363,7 @@ async function switchOfficialQuality(current, option, id) {
   current.video.preload = 'auto'; refreshPlaybackQuality(current); void loadMedia(current, '正在切换官方画质…');
 }
 
-async function playQuark(current, assetId, valid = () => true, flow) {
+async function playQuark(current, assetId, valid = () => true, flow, compatibilityFailure = '') {
   if (player !== current || !current.catalog || !valid()) return;
   const stamp = routeVersion, scope = adScope(current);
   current.quarkPlaybackRequest?.abort();
@@ -2372,7 +2375,8 @@ async function playQuark(current, assetId, valid = () => true, flow) {
     else setQuarkPlaybackStatus(current, 'loading');
   }
   try {
-    const [data, preferences] = await Promise.all([api('/api/quark/playback', { method: 'POST', body: { assetId }, timeoutMs: 35000, signal: controller.signal }), current.preferences ? Promise.resolve(current.preferences) : (current.detail.preferencesPromise ||= api(`/api/player/preferences?${new URLSearchParams({ key: current.detail.key })}`).catch(error => { console.warn('网盘播放偏好读取失败', error.message); return defaultPreferences; }))]);
+    const body = compatibilityFailure ? { assetId, officialSdrFallback: true } : { assetId };
+    const [data, preferences] = await Promise.all([api('/api/quark/playback', { method: 'POST', body, timeoutMs: 35000, signal: controller.signal }), current.preferences ? Promise.resolve(current.preferences) : (current.detail.preferencesPromise ||= api(`/api/player/preferences?${new URLSearchParams({ key: current.detail.key })}`).catch(error => { console.warn('网盘播放偏好读取失败', error.message); return defaultPreferences; }))]);
     if (controller.signal.aborted || player !== current || stamp !== routeVersion || scope !== adScope(current) || !valid()) return;
     const qualities = officialQualityOptions(data.qualityOptions), defaultQuality = { url: new URL(data.url, location.origin).href, type: data.type, quality: data.quality }, manualQuality = current.manualOfficialQuality && !current.transcoded && current.quarkQualities?.find(option => option.id === current.quarkQuality);
     if (manualQuality) {
@@ -2383,19 +2387,23 @@ async function playQuark(current, assetId, valid = () => true, flow) {
     }
     const url = new URL(data.url, location.origin);
     if (url.origin !== location.origin || url.username || url.password || !url.pathname.startsWith('/api/') || !['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts'].includes(data.type) || data.assetId !== assetId) throw new Error('网盘返回了无效的播放地址。');
+    if (compatibilityFailure && (data.colorSpace !== 'sdr' || data.requiresCompatibility !== false || !['hls', 'mp4'].includes(data.type) || !url.pathname.startsWith('/api/quark/media/'))) throw new Error('夸克未返回可直接播放的已核验 SDR 线路。');
     const ready = current.quarkState?.ready, saved = library.history.find(record => record.source === 'quark-library' && record.quarkAsset === assetId);
+    const audio = compatibilityFailure && current.video ? { muted: current.video.muted, volume: current.video.volume } : undefined;
     const position = current.quarkOnly && current.quarkAsset !== assetId ? ready?.assetId === assetId && Number.isFinite(ready.position) ? ready.position : Number.isFinite(saved?.position) ? saved.position : 0 : playPosition(current), request = ++playVersion; void stopPlayer(false);
     player = { detail: current.detail, line: current.line, episode: current.episode, episodeName: current.quarkOnly ? ready?.name || current.episodeName : current.episodeName, position, started: true, catalog: true, quarkOnly: current.quarkOnly === true, flow: flow || { tried: new Set() }, request, stamp, mode: 'direct', preferences: normalizePreferences(preferences), quarkAsset: assetId, quarkPlaybackStatus: 'loading', quarkVersion: typeof data.version === 'string' ? data.version : JSON.stringify(data.quality ?? 'default'), requiresCompatibility: data.requiresCompatibility === true, quarkState: current.quarkState, quarkUrl: url.href, originalUrl: current.originalUrl || current.url, url: url.href, type: data.type, introHandled: current.introHandled };
     player.quarkQualities = qualities; player.manualOfficialQuality = Boolean(manualQuality);
+    player.quarkColorSpace = data.colorSpace;
+    player.quarkOfficialFallback = !!compatibilityFailure;
     player.quarkDefault = defaultQuality;
     player.quarkQuality = player.quarkQualities.find(option => option.url === url.href)?.id || '-1';
-    mountPlayer(player);
+    mountPlayer(player, audio);
   } catch (error) {
     if (controller.signal.aborted || player !== current || stamp !== routeVersion || !valid()) return;
-    if (flow?.quarkRefreshTried && current.quarkAsset === assetId && !current.quarkPaused && !flow.transcodeTried && (!error.status || error.status >= 500 || error.status === 408)) {
+    if (!compatibilityFailure && flow?.quarkRefreshTried && current.quarkAsset === assetId && !current.quarkPaused && !flow.transcodeTried && (!error.status || error.status >= 500 || error.status === 408)) {
       current.quarkRefreshing = false; void startCompatibility(current, playPosition(current), true); return;
     }
-    current.failed = true; current.note.textContent = `夸克播放未启动：${error.message}`; current.note.className = 'player-note error-message'; setQuarkPlaybackStatus(current, 'error'); notify(current.note.textContent, true);
+    current.failed = true; current.note.textContent = compatibilityFailure ? `${compatibilityFailure}。官方线路也未启动（${error.message}）` : `夸克播放未启动：${error.message}`; current.note.className = 'player-note error-message'; setQuarkPlaybackStatus(current, 'error'); notify(current.note.textContent, true);
   } finally { if (current.quarkPlaybackRequest === controller) delete current.quarkPlaybackRequest; }
 }
 
@@ -3004,7 +3012,7 @@ function parserUrl(parser, original) {
   return httpUrl(parser ? (parser.url.includes('{url}') ? parser.url.replaceAll('{url}', encodeURIComponent(original)) : parser.url + encodeURIComponent(original)) : original);
 }
 
-function mountPlayer(current) {
+function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   const host = $('#player-host'); if (!host) return;
   host.replaceChildren();
   const surface = node('div', undefined, 'player-surface');
@@ -3032,6 +3040,8 @@ function mountPlayer(current) {
     update(); return;
   }
   const video = node('video'); video.controls = false; video.tabIndex = 0; video.playsInline = true; video.preload = 'metadata'; video.setAttribute('aria-label', `${current.detail.title} ${current.episodeName || ''}`); current.video = video; surface.append(video);
+  if (muted !== undefined) video.muted = muted;
+  if (initialVolume !== undefined) video.volume = initialVolume;
   const backward = button('−10 秒', () => seekVideo(current, -10)); backward.setAttribute('aria-label', '快退 10 秒'); backward.disabled = Boolean(current.live);
   const forward = button('+10 秒', () => seekVideo(current, 10)); forward.setAttribute('aria-label', '快进 10 秒'); forward.disabled = Boolean(current.live);
   const speed = node('select'); speed.setAttribute('aria-label', '播放速度');
@@ -3289,11 +3299,24 @@ function playbackError(current, hlsError) {
   if (current.transcodeLoading) return;
   const status = Number(hlsError?.response?.code || hlsError?.response?.status) || 0;
   if (current.transcoded) {
+    const reason = status >= 400 && status <= 599 ? `转码媒体返回 HTTP ${status}`
+      : hlsError?.details === 'startupTimeout' ? '等待首帧超时'
+      : hlsError?.type === 'mediaError' || [3, 4].includes(current.video?.error?.code) ? '浏览器未能解码转码画面'
+      : '转码媒体读取失败';
+    const failure = `兼容播放中断（${reason}）`;
     current.position = playPosition(current); current.failed = true;
     delete current.seekPreview; current.updateClock?.();
-    current.note.textContent = '兼容播放中断，请点击“重新兼容播放”重试。'; current.note.className = 'player-note error-message';
-    setQuarkPlaybackStatus(current, 'error');
-    void stopTranscode(current.transcodeId); current.transcodeId = null; return;
+    void stopTranscode(current.transcodeId); current.transcodeId = null;
+    if (current.quarkAsset && current.quarkColorSpace === 'dolby-vision' && !current.transcodeReady && !current.quarkPaused && !current.flow.officialSdrFallbackTried) {
+      current.flow.officialSdrFallbackTried = true;
+      current.quarkRefreshing = true; current.quarkRefreshCancelled = false;
+      hls?.stopLoad?.();
+      current.note.textContent = `${failure}，正在尝试夸克官方线路…`; current.note.className = 'player-note';
+      void playQuark(current, current.quarkAsset, () => !current.quarkRefreshCancelled && !current.quarkPaused, current.flow, failure).finally(() => { current.quarkRefreshing = false; });
+      return;
+    }
+    current.note.textContent = `${failure}，请点击“重新兼容播放”重试。`; current.note.className = 'player-note error-message';
+    setQuarkPlaybackStatus(current, 'error'); return;
   }
   if (current.quarkAsset) {
     const noFrame = current.video?.readyState >= 2 && !hasVideoFrame(current.video);
@@ -3301,14 +3324,15 @@ function playbackError(current, hlsError) {
       ? hlsError.type === 'mediaError'
       : [3, 4].includes(current.video?.error?.code)));
     const networkError = hlsError ? hlsError.type === 'networkError' && (!status || [401, 403, 408, 410, 412].includes(status) || status >= 500) : current.video?.error?.code === 2;
-    if (decodeError && !current.quarkPaused && !current.flow.transcodeTried) { void startCompatibility(current, playPosition(current), true); return; }
-    if (networkError && !current.quarkPaused && !current.flow.quarkRefreshTried) {
+    const canRecover = !current.quarkOfficialFallback && !current.quarkPaused;
+    if (decodeError && canRecover && !current.flow.transcodeTried) { void startCompatibility(current, playPosition(current), true); return; }
+    if (networkError && canRecover && !current.flow.quarkRefreshTried) {
       current.flow.quarkRefreshTried = true; current.quarkRefreshing = true; current.quarkRefreshCancelled = false;
       hls?.stopLoad?.(); current.note.textContent = '正在重新连接夸克，恢复后将从当前进度继续播放…'; current.note.className = 'player-note'; setQuarkPlaybackStatus(current, 'loading');
       void playQuark(current, current.quarkAsset, () => current.quarkRefreshing && !current.quarkRefreshCancelled && !current.quarkPaused, current.flow).finally(() => { current.quarkRefreshing = false; });
       return;
     }
-    if (networkError && ![401, 403, 429].includes(status) && !current.quarkPaused && !current.flow.transcodeTried) { void startCompatibility(current, playPosition(current), true); return; }
+    if (networkError && canRecover && ![401, 403, 429].includes(status) && !current.flow.transcodeTried) { void startCompatibility(current, playPosition(current), true); return; }
     const reason = status === 429 ? '媒体请求返回 HTTP 429，请求过于频繁，请稍后重试' : status ? `媒体请求返回 HTTP ${status}` : hlsError?.details === 'startupTimeout' ? '视频加载超时' : hlsError?.details === 'playbackStall' ? '持续缓冲，暂时无法继续播放' : networkError ? '播放连接中断' : decodeError ? '浏览器无法解码当前视频' : '当前视频暂时无法播放';
     current.failed = true; current.note.textContent = noFrame && !status ? '播放源没有可解码的视频画面，请尝试兼容播放或选择其他官方在线版本。' : `夸克播放中断：${reason}。可重试夸克播放，或${current.quarkOnly ? '返回夸克资源' : '返回原线路；原影视源不会因此停用'}。`; current.note.className = 'player-note error-message'; setQuarkPlaybackStatus(current, 'error'); return;
   }
