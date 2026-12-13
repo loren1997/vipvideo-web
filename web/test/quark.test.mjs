@@ -2391,6 +2391,25 @@ test('original Dolby Vision uses one owned-file download instead of cloud AVC th
   assert.notEqual(renewed.metadata.version, result.metadata.version); assert.equal(renewed.metadata.mode, 'download');
 });
 
+test('the official Dolby fallback only offers streams eligible for SDR verification', async t => {
+  const { service, state, connect, save } = await fixture(t); await connect();
+  state.source = [sourceVideo('color-video', '影片.2026.DoVi.mkv')]; const saved = await save();
+  const cloud = (name, details) => ({ video_info: { url: `https://video-cloud.quark.cn/${name}.mp4`, codec: 'h264', audio: { codec: 'aac' }, ...details } });
+  const rows = [cloud('sdr', { dynamic_range: 'SDR' }), cloud('unknown'), cloud('hdr', { dynamic_range: 'PQ' }),
+    cloud('hevc', { dynamic_range: 'SDR', codec: 'hevc' }), cloud('incompatible-audio', { audio: { codec: 'dts' } }),
+    cloud('codec-unspecified', { codec: undefined })];
+  state.beforeRequest = call => call.path === '/file/v2/play' ? reply({ video_list: rows }) : undefined;
+  const result = await service.playback(saved.assetId, { officialSdrFallback: true });
+  assert.equal(result.metadata.mode, 'official');
+  assert.equal(result.metadata.sourceColorSpace, 'dolby-vision');
+  assert.deepEqual(result.candidates.map(row => [new URL(row.url).pathname, row.colorSpace]), [['/sdr.mp4', 'sdr'], ['/unknown.mp4', 'unknown']]);
+  assert.equal(result.variants, undefined);
+  assert.equal(result.qualityOptions, undefined);
+  rows.splice(0, 2);
+  await assert.rejects(service.playback(saved.assetId, { officialSdrFallback: true }), /夸克未提供可核验的官方备用流/);
+  assert.equal(state.calls.filter(call => call.path === '/file/download').length, 0);
+});
+
 test('verified original file color risk stays separate from unmarked cloud candidates and invalidates their version', async t => {
   const { service, state, connect, save } = await fixture(t); await connect(); const saved = await save();
   const first = await service.playback(saved.assetId); assert.equal(first.metadata.sourceColorSpace, 'unknown'); assert.equal(first.episode.colorSpace, 'unknown');

@@ -400,6 +400,53 @@ test('original Dolby probe timeout and range failures stay retryable without rep
   }
 });
 
+test('a failed first range gets one official lease and requires probed SDR even when the stream declares SDR', async t => {
+  const original = { type: 'mkv', url: 'https://video.quark.cn/original.mkv', colorSpace: 'dolby-vision' };
+  const official = { type: 'mp4', url: 'https://video.quark.cn/official.mp4', colorSpace: 'sdr' };
+  const firstRangeError = Object.assign(new Error('原文件读取失败'), { status: 502, code: 'QUARK_COLOR_SOURCE_FAILED',
+    upstreamStage: 'headers', upstreamStatus: null, sourceReadRequests: 1, sourceReadBytes: 0 });
+  for (const colorSpace of ['sdr', 'pq', 'browser-default']) {
+    const lookups = [], probes = [];
+    const { cloud } = await fixture(t, { quark: { playback: async (asset, options) => {
+      assert.equal(asset, 'asset');
+      const fallback = options.officialSdrFallback === true;
+      lookups.push(fallback);
+      return descriptor({ episode: fallback ? official : original,
+        metadata: { mode: fallback ? 'official' : 'download', sourceColorSpace: 'dolby-vision' } });
+    } }, probeColor: async input => {
+      probes.push(input);
+      if (input.episode.url === original.url) throw firstRangeError;
+      assert.equal(probes[0].valid(), false);
+      return { colorSpace, codec: 'h264' };
+    } });
+    const playback = cloud.playback('asset', { owner: 'owner', quality: 720 });
+    if (colorSpace === 'sdr') {
+      const lease = await playback;
+      assert.equal(lease.episode.url, official.url);
+      assert.equal(lease.owner, 'owner');
+      assert.equal(lease.originalDolby, false);
+      assert.equal(lease.colorProbe.colorSpace, 'sdr');
+      assert.doesNotMatch(JSON.stringify(lease.response), /video\.quark\.cn/);
+    } else await assert.rejects(playback, error => error === firstRangeError);
+    assert.deepEqual(lookups, [false, true]);
+    assert.deepEqual(probes.map(row => row.episode.url), [original.url, official.url]);
+  }
+});
+
+test('HTTP responses, later range failures and body failures do not trigger the special official lease', async t => {
+  for (const change of [{ upstreamStatus: 403 }, { sourceReadRequests: 2 }, { sourceReadBytes: 1 }, { upstreamStage: 'body' }]) {
+    let requests = 0;
+    const error = Object.assign(new Error('原文件读取失败'), { status: 502, code: 'QUARK_COLOR_SOURCE_FAILED',
+      upstreamStage: 'headers', upstreamStatus: null, sourceReadRequests: 1, sourceReadBytes: 0 }, change);
+    const { cloud } = await fixture(t, { quark: { playback: async () => {
+      requests++;
+      return descriptor({ episode: { type: 'mkv', colorSpace: 'dolby-vision' }, metadata: { mode: 'download', sourceColorSpace: 'dolby-vision' } });
+    } }, probeColor: async () => { throw error; } });
+    await assert.rejects(cloud.playback('asset'), cause => cause === error);
+    assert.equal(requests, 1);
+  }
+});
+
 test('original DV with absent RPU, enhancement layers, unsupported profile or codec stays unavailable and cloud AVC cannot borrow support', async t => {
   const raw = { type: 'mkv', url: 'https://video.quark.cn/original.mkv?sign=synthetic', colorSpace: 'dolby-vision' };
   const valid = { colorSpace: 'dolby-vision', codec: 'hevc', dolbyVisionProfile: 5, dolbyVisionCompatibilityId: 0, rpuPresent: true, rpuSeen: true, blPresent: true, elPresent: false };

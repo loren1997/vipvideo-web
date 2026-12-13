@@ -1222,6 +1222,8 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     const file = await ownedFile(context, asset); current(context);
     const sourceColors = [fileColorRisk(asset.sourceName || asset.name), streamColor(file), streamColor(file.video_info || {})];
     const sourceColorSpace = ['dolby-vision', 'pq', 'hlg', 'hdr', 'sdr'].find(value => sourceColors.includes(value)) || 'unknown';
+    const officialSdrFallback = options.officialSdrFallback === true;
+    if (officialSdrFallback && sourceColorSpace !== 'dolby-vision') throw failure('该文件没有可核验的官方备用流', 409);
     let target, type, mode = 'official', quality, variants, candidates, qualityOptions, officialError, colorSpace, playCookies, downloadCookies;
     const diagnostic = cause => [Number.isInteger(cause?.quarkUpstreamStatus) ? 'HTTP ' + cause.quarkUpstreamStatus : '', Number.isSafeInteger(cause?.quarkUpstreamCode) ? 'API ' + cause.quarkUpstreamCode : ''].filter(Boolean).join('，');
     try {
@@ -1245,6 +1247,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           const incompatible = /^(?:hevc|h265|h\.265|hvc1|hev1|dvhe|dvh1|dolby_vision)(?:$|\.)/.test(videoCodec) || incompatibleAudio;
           const codecHint = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_.-]{0,79}$/i.test(value.trim()) ? value.trim() : '';
           const colorSpace = streamColor(info) || 'unknown';
+          if (officialSdrFallback && (!preferred || !['sdr', 'unknown'].includes(colorSpace))) continue;
           streams.push({ url, type, ...dimensions, bandwidth, preferred, incompatible, manualCompatible: !incompatibleAudio, videoCodec: codecHint(info.codec), audioCodec: codecHint(info.audio?.codec), colorSpace, label });
         } catch {}
       }
@@ -1254,17 +1257,17 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       for (const stream of streams) if (!stream.incompatible && stream.colorSpace === 'sdr' && (!preferred.length || stream.preferred) && stream.type === 'hls' && stream.width && stream.height && !adaptive.some(row => row.url === stream.url || row.height === stream.height) && adaptive.length < 8) adaptive.push(stream);
       const sized = available.filter(row => row.width && row.height);
       let selected = sized.find(row => row.height <= 1080) || sized.at(-1) || available[0];
-      if (adaptive.length >= 2 && (!preferred.length || selected?.type === 'hls' && adaptive.some(row => row.preferred))) {
+      if (!officialSdrFallback && adaptive.length >= 2 && (!preferred.length || selected?.type === 'hls' && adaptive.some(row => row.preferred))) {
         const compatible = adaptive.filter(row => row.preferred), choices = compatible.length ? compatible : adaptive;
         selected = choices.find(row => row.height <= 1080) || choices.at(-1);
         variants = adaptive.sort((a, b) => a.height - b.height).map(({ preferred, incompatible, manualCompatible, videoCodec, audioCodec, label, ...row }) => row);
       }
-      if (sourceColorSpace === 'dolby-vision' && !sdr.some(row => !row.incompatible)) { selected = undefined; variants = undefined; }
+      if (!officialSdrFallback && sourceColorSpace === 'dolby-vision' && !sdr.some(row => !row.incompatible)) { selected = undefined; variants = undefined; }
       if (selected) {
         target = selected.url; type = selected.type; colorSpace = selected.colorSpace;
         if (selected.width && selected.height) quality = { width: selected.width, height: selected.height };
         qualityOptions = [];
-        for (const row of [selected, ...streams]) if (row.manualCompatible && row.label && row.colorSpace !== 'dolby-vision' && (sourceColorSpace !== 'dolby-vision' || row.colorSpace === 'sdr') &&
+        for (const row of [selected, ...streams]) if (!officialSdrFallback && row.manualCompatible && row.label && row.colorSpace !== 'dolby-vision' && (sourceColorSpace !== 'dolby-vision' || row.colorSpace === 'sdr') &&
             !qualityOptions.some(other => other.url === row.url || row.height && other.height === row.height || !row.height && other.label === row.label) && qualityOptions.length < 8) {
           const { url, type, colorSpace, label, width, height, videoCodec, audioCodec } = row;
           qualityOptions.push({ url, type, colorSpace, label, ...(width && height ? { width, height } : {}), ...(videoCodec ? { videoCodec } : {}), ...(audioCodec ? { audioCodec } : {}) });
@@ -1276,6 +1279,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       }
     } catch (cause) { current(context); if ([401, 429].includes(cause.status)) throw cause; officialError = cause; }
     if (!target) {
+      if (officialSdrFallback) throw failure('夸克未提供可核验的官方备用流', 409);
       mode = 'download'; colorSpace = sourceColorSpace === 'dolby-vision' ? 'dolby-vision' : fileColorRisk(asset.sourceName || asset.name) || 'unknown'; let result;
       try { result = await auth(context, '/file/download', { method: 'POST', userAgent: PLAYBACK_UA, query: { uc_param_str: '' }, body: { fids: [asset.fid] }, onResponseHeaders: headers => { downloadCookies = headers?.['set-cookie']; } }); current(context); }
       catch (cause) {

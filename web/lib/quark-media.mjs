@@ -24,9 +24,9 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
     for (const key of ['rpuPresent', 'blPresent', 'elPresent', 'rpuSeen']) if (typeof value[key] === 'boolean') proof[key] = value[key];
     return proof;
   }
-  async function selectColor(lease, candidates, version) {
+  async function selectColor(lease, candidates, version, requireSdr = false) {
     if (!lease.dolbyRisk) return { episode: candidates[0] };
-    const sdr = !lease.originalDolby && candidates.find(row => row.colorSpace === 'sdr');
+    const sdr = !requireSdr && !lease.originalDolby && candidates.find(row => row.colorSpace === 'sdr');
     if (sdr) return { episode: sdr };
     if (queued >= 8) throw failure('官方流色彩检查繁忙，请稍后重试', 429);
     const timeout = lease.originalDolby ? 35000 : 15000, deadline = now() + timeout, controller = new AbortController();
@@ -40,7 +40,10 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
         if (!valid(lease)) throw failure('夸克账号或播放会话已变更', 409);
         if (controller.signal.aborted) break;
         const originalDolby = lease.originalDolby && row.url === lease.episode.url;
-        if (!originalDolby && (row.colorSpace === 'pq' || row.colorSpace === 'hlg')) { fallback ||= { episode: row }; continue; }
+        if (!originalDolby && (row.colorSpace === 'pq' || row.colorSpace === 'hlg')) {
+          if (!requireSdr) fallback ||= { episode: row };
+          continue;
+        }
         if (row.colorSpace === 'dolby-vision' && !originalDolby) { dolby = true; continue; }
         let proof = cachedColor(lease, row, version);
         if (!proof && probes < 3 && now() < deadline) {
@@ -67,7 +70,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
           continue;
         }
         if (proof?.colorSpace === 'sdr') return { episode: { ...row, colorSpace: 'sdr' }, proof };
-        if (proof?.colorSpace === 'pq' || proof?.colorSpace === 'hlg') fallback ||= { episode: { ...row, colorSpace: proof.colorSpace }, proof };
+        if (!requireSdr && (proof?.colorSpace === 'pq' || proof?.colorSpace === 'hlg')) fallback ||= { episode: { ...row, colorSpace: proof.colorSpace }, proof };
         if (proof?.colorSpace === 'dolby-vision') dolby = true;
       }
       if (fallback) return fallback;
@@ -83,13 +86,16 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
     }, timeout); })]); }
     finally { clearTimeout(timer); }
   }
-  return {
-    async playback(assetId, { valid: authorized = () => true, owner, quality, deferOriginalColor = false, signal } = {}) {
+  const service = {
+    async playback(assetId, { valid: authorized = () => true, owner, quality, deferOriginalColor = false, signal, officialSdrFallback = false } = {}) {
       if (quality !== undefined && ![720, 1080, 2160].includes(quality)) throw failure('兼容播放清晰度不正确', 400);
       if (!authorized()) throw failure('登录会话已结束，请重新登录', 401);
       const before = generation;
       if (signal?.aborted) throw failure('播放准备已取消', 499);
-      const descriptor = await quark.playback(assetId, { valid: () => authorized() && !signal?.aborted });
+      const descriptor = await quark.playback(assetId, {
+        valid: () => authorized() && !signal?.aborted && before === generation,
+        ...(officialSdrFallback ? { officialSdrFallback: true } : {}),
+      });
       if (signal?.aborted) throw failure('播放准备已取消', 499);
       if (!authorized()) throw failure('登录会话已结束，请重新登录', 401);
       if (before !== generation) throw failure('夸克账号已变更，请重新播放', 409);
@@ -149,6 +155,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
       const id = randomBytes(16).toString('hex'), proxyPath = `/api/quark/media/${id}`;
       const metadata = descriptor.metadata || {}, version = String(metadata.version || assetId).slice(0, 300), sourceColorSpace = metadata.sourceColorSpace ?? 'unknown';
       if (!colors.has(sourceColorSpace) || sourceColorSpace === 'browser-default') throw failure('夸克原文件色彩信息无效', 502);
+      if (officialSdrFallback && (metadata.mode !== 'official' || sourceColorSpace !== 'dolby-vision')) throw failure('夸克未提供可验证的官方 SDR 线路', 409);
       const dolbyRisk = sourceColorSpace === 'dolby-vision' || [...candidates.values(), ...variants.values(), ...qualities.values()].some(row => row.colorSpace === 'dolby-vision');
       const lease = { id, assetId, episode, sourceColorSpace, dolbyRisk, originalDolby: metadata.mode === 'download' && sourceColorSpace === 'dolby-vision', proxyPath, category: metadata.category, generation, authorized, owner, expires: now() + 2 * 60 * 60_000, streams: new Set(), controller: new AbortController() };
       lease.media = createMedia({ proxyPath, request: async (target, options = {}) => {
@@ -185,6 +192,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
       visible(lease.category); leases.set(id, lease); lease.valid = () => valid(lease);
       let selected;
       let colorCandidates = [...candidates.values()];
+      if (officialSdrFallback) colorCandidates = colorCandidates.filter(row => ['hls', 'mp4'].includes(row.type));
       if (quality !== undefined && !lease.dolbyRisk) {
         const sized = [...qualities.values()].filter(row => Number.isSafeInteger(row.height)).sort((a, b) => a.height - b.height);
         const chosen = sized.filter(row => row.height <= quality).at(-1) || sized[0];
@@ -195,16 +203,29 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
         if (signal?.aborted) throw failure('播放准备已取消', 499);
         selected = deferOriginalColor && lease.originalDolby
           ? { episode: { ...episode, colorSpace: 'dolby-vision' } }
-          : await selectColor(lease, colorCandidates, version);
+          : await selectColor(lease, colorCandidates, version, officialSdrFallback);
         if (signal?.aborted) throw failure('播放准备已取消', 499);
         if (!valid(lease)) throw failure('夸克账号或播放会话已变更', 409); visible(lease.category);
-      } catch (error) { close(lease); leases.delete(id); throw error; }
+      } catch (error) {
+        close(lease);
+        leases.delete(id);
+        if (!officialSdrFallback && lease.originalDolby && !signal?.aborted && authorized() && before === generation &&
+            ['QUARK_COLOR_SOURCE_FAILED', 'QUARK_COLOR_SOURCE_TIMEOUT'].includes(error.code) &&
+            error.upstreamStage === 'headers' && error.upstreamStatus == null && error.sourceReadRequests === 1 && error.sourceReadBytes === 0) {
+          // Keep the original failure if a fresh official lease cannot confirm an SDR stream.
+          return service.playback(assetId, { valid: authorized, owner, quality, signal, officialSdrFallback: true }).catch(fallbackError => {
+            if (signal?.aborted || !authorized() || before !== generation) throw fallbackError;
+            throw error;
+          });
+        }
+        throw error;
+      }
       finally { signal?.removeEventListener('abort', abort); }
       episode = lease.episode = { ...selected.episode, sourceColorSpace: lease.dolbyRisk ? 'dolby-vision' : lease.sourceColorSpace }; lease.colorProbe = selected.proof;
       const result = lease.media.playback({ lines: [{ episodes: [episode] }] }, 0, 0);
       const qualityOptions = [], qualityUrls = new Map(); lease.qualityTokens = new Map();
       for (const row of qualities.values()) {
-        if (lease.dolbyRisk && row.colorSpace !== 'sdr' && cachedColor(lease, row, version)?.colorSpace !== 'sdr') continue;
+        if (lease.dolbyRisk && (officialSdrFallback || row.colorSpace !== 'sdr') && cachedColor(lease, row, version)?.colorSpace !== 'sdr') continue;
         const playback = lease.media.playback({ lines: [{ episodes: [row] }] }, 0, 0), id = `q${qualityOptions.length}`;
         // Keep upstream URLs inside this lease; the browser only receives opaque local selectors.
         lease.qualityTokens.set(id, new URL(playback.proxyUrl, 'http://localhost').searchParams.get('token'));
@@ -212,7 +233,8 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
         qualityOptions.push(option); qualityUrls.set(row.url, option.url);
         if (row.url === episode.url && row.type === episode.type) result.proxyUrl = option.url;
       }
-      const sdrVariants = episode.colorSpace === 'sdr' ? [...variants.values()].filter(row => row.colorSpace === 'sdr' || cachedColor(lease, row, version)?.colorSpace === 'sdr') : [];
+      const sdrVariants = episode.colorSpace === 'sdr'
+        ? [...variants.values()].filter(row => !officialSdrFallback && row.colorSpace === 'sdr' || cachedColor(lease, row, version)?.colorSpace === 'sdr') : [];
       if (quality === undefined && sdrVariants.length > 1) {
         lease.master = '#EXTM3U\n#EXT-X-VERSION:3\n' + sdrVariants.map(variant => {
           const playback = lease.media.playback({ lines: [{ episodes: [variant] }] }, 0, 0);
@@ -260,4 +282,5 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
       }
     },
   };
+  return service;
 }

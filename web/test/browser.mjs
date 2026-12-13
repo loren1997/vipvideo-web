@@ -729,7 +729,7 @@ try {
     preferences.set(cloudFilm.key, { introSeconds: 0, outroSeconds: 0, autoNext: true, speed: 1, danmakuEnabled: false, danmakuRows: 1 });
     async function open({ viewport = { width: 1440, height: 1000 }, clock = false, hash = cloudPath, tv = false } = {}) {
       const c = await context(viewport, true, false, '#quark', tv ? 'Mozilla/5.0 (Linux; Android 12) VIPVideoWebTV/1.0' : ''); contexts.push(c); const p = c.page;
-      if (clock) { await p.clock.install(); await p.clock.pauseAt(new Date()); }
+      if (clock) { await p.clock.install(); await p.clock.pauseAt(new Date(Date.now() + 1000)); }
       await p.evaluate(() => {
         window.Hls = class CloudFixtureHls {
           constructor() { this.handlers = {}; this.stopLoads = 0; this.reloads = 0; (window.cloudHlsInstances ||= []).push(this); }

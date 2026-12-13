@@ -8,6 +8,9 @@ function failure(message, status = 502, cause) {
   return Object.assign(new Error(message, cause ? { cause } : undefined), { status });
 }
 const sourceTimeout = (stage, transportStage = stage, connectionAttempts = 0) => Object.assign(failure(stage === 'body' ? '影视源读取超时' : '影视源请求超时'), { code: 'MEDIA_SOURCE_TIMEOUT', stage, transportStage, connectionAttempts });
+const RETRYABLE_CONNECTION_ERRORS = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE']);
+const REPORTABLE_TRANSPORT_ERRORS = new Set([...RETRYABLE_CONNECTION_ERRORS, 'ENOTFOUND', 'EAI_AGAIN',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
 
 export function catalogTransportIssue(error) {
   if (error.code === 'CATALOG_DNS_PUBLIC_UNAVAILABLE') return '域名未能通过系统或备用 DNS 解析到公网地址';
@@ -104,8 +107,7 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
         const selected = publicRecords.find(record => record.family === 4) || publicRecords[0];
         const candidates = [selected, ...publicRecords].filter((record, index, rows) => rows.findIndex(other => other.family === record.family && other.address === record.address) === index)
           .slice(0, addressFallback && ['GET', 'HEAD'].includes(method) ? 2 : 1);
-        const addressKey = candidates.length === 1 ? selected.address : candidates.map(record => `${record.family}/${record.address}`).join(',');
-        const send = (fresh = false) => new Promise((resolve, reject) => {
+        const send = (pinned = candidates, fresh = false, previousAttempts = 0) => new Promise((resolve, reject) => {
           signal?.throwIfAborted();
           if (deadline <= Date.now()) throw sourceTimeout('headers');
           const transport = url.protocol === 'https:' ? httpsRequest : httpRequest;
@@ -115,23 +117,25 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
             // A bounded nonpersistent pool must not hand a completed retry socket to queued requests.
             attemptHeaders.connection = 'close';
           }
-          let received = false, socket, transportStage = 'queued';
-          const connectionAttempts = () => outgoing.reusedSocket ? 0 : socket ? socket.autoSelectFamilyAttemptedAddresses?.length || 1 : 0;
-          const connected = () => { transportStage = socket.encrypted ? 'tls' : 'headers'; };
-          const secured = () => { transportStage = 'headers'; };
+          let received = false, socket, connectedAddress, transportStage = 'queued';
+          const connectionAttempts = () => previousAttempts + (outgoing.reusedSocket || !socket ? 0 : socket.autoSelectFamilyAttemptedAddresses?.length || 1);
+          const connected = () => { connectedAddress = socket.remoteAddress; transportStage = socket.encrypted ? 'tls' : 'headers'; };
+          const secured = () => { connectedAddress ||= socket.remoteAddress; transportStage = 'headers'; };
           const assigned = current => {
             socket = current;
+            connectedAddress = socket.remoteAddress;
             transportStage = socket.connecting ? 'connect' : socket.encrypted && !socket.authorized && !outgoing.reusedSocket ? 'tls' : 'headers';
             socket.once('connect', connected); socket.once('secureConnect', secured);
           };
+          const addressKey = pinned.length === 1 ? pinned[0].address : pinned.map(record => `${record.family}/${record.address}`).join(',');
           const outgoing = transport(url, {
             method, agent: (fresh ? retryAgents : agents)[url.protocol], validatedAddress: addressKey, signal,
-            autoSelectFamily: candidates.length > 1,
+            autoSelectFamily: pinned.length > 1,
             headers: attemptHeaders,
             // 只返回已验证的候选地址，等 TLS 套接字完成初始化后再开始拨号。
             lookup: (_host, options, callback) => options.all
-              ? process.nextTick(callback, null, candidates)
-              : process.nextTick(callback, null, selected.address, selected.family),
+              ? process.nextTick(callback, null, pinned)
+              : process.nextTick(callback, null, pinned[0].address, pinned[0].family),
           }, response => {
             received = true;
             response.setTimeout?.(timeout, () => response.destroy(sourceTimeout('body', 'body', connectionAttempts())));
@@ -143,9 +147,29 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
           outgoing.once('response', cleanup);
           outgoing.once('error', error => {
             cleanup();
-            if (!retried && !received && ['GET', 'HEAD'].includes(method) && outgoing.reusedSocket === true && error.code === 'ECONNRESET' && !signal?.aborted && Date.now() < deadline) {
-              retried = true; resolve(send(true));
-            } else reject(error);
+            if (!retried && !received && ['GET', 'HEAD'].includes(method) && !signal?.aborted && Date.now() < deadline) {
+              if (outgoing.reusedSocket === true && error.code === 'ECONNRESET') {
+                retried = true;
+                resolve(send(pinned, true, connectionAttempts()));
+                return;
+              }
+              if (!outgoing.reusedSocket && pinned.length > 1 && RETRYABLE_CONNECTION_ERRORS.has(error.code)) {
+                // Native address selection stops after TCP connects, even if TLS or the first HTTP exchange then fails.
+                const attempted = socket?.autoSelectFamilyAttemptedAddresses?.map(address => address.slice(0, address.lastIndexOf(':')));
+                const alternate = pinned.find(row => connectedAddress ? row.address !== connectedAddress
+                  : attempted?.length ? !attempted.includes(row.address) : row.address !== pinned[0].address);
+                if (alternate) {
+                  retried = true;
+                  resolve(send([alternate], true, connectionAttempts()));
+                  return;
+                }
+              }
+            }
+            if (error.status || signal?.aborted) reject(error);
+            else reject(Object.assign(failure('无法连接影视源，请稍后重试', 502, error), {
+              stage: 'headers', transportStage, connectionAttempts: connectionAttempts(),
+              ...(REPORTABLE_TRANSPORT_ERRORS.has(error.code) ? { transportCode: error.code } : {}),
+            }));
           });
           outgoing.end(body);
         });

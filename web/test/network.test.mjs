@@ -440,6 +440,52 @@ test('stale-socket recovery never retries POST, new sockets, unrelated errors or
   }
 });
 
+test('opt-in range requests retry a fresh TLS reset on a different verified address of the same origin', async () => {
+  const first = { address: '8.8.8.8', family: 4 }, alternate = { address: '1.1.1.1', family: 4 };
+  const target = 'https://cdn.example/video.mkv?token=private-token', headers = { range: 'bytes=0-99', cookie: 'private-cookie' };
+  for (const retryError of [undefined, 'ETIMEDOUT']) {
+    const calls = [], socket = Object.assign(new EventEmitter(), { encrypted: true, remoteAddress: first.address });
+    const request = createRequest({ lookup: async () => [first, { address: '127.0.0.1', family: 4 }, alternate],
+      httpsRequest: resetTransport([{ socket, error: 'ECONNRESET' }, { socket, error: retryError }], calls) });
+    const pending = request(target, { headers, addressFallback: true });
+    if (retryError) {
+      await assert.rejects(pending, error => {
+        assert.equal(error.cause?.code, retryError);
+        assert.equal(error.transportCode, retryError);
+        assert.equal(error.stage, 'headers');
+        assert.equal(error.transportStage, 'tls');
+        assert.equal(error.connectionAttempts, 2);
+        assert.doesNotMatch(JSON.stringify(error), /private|cdn|8\.8|1\.1/);
+        return true;
+      });
+    } else assert.equal(await readText(await pending), 'ok');
+    assert.equal(calls.length, 2);
+    const [initial, retry] = calls;
+    assert.equal(initial.options.validatedAddress, '4/8.8.8.8,4/1.1.1.1');
+    assert.equal(retry.options.validatedAddress, alternate.address);
+    assert.equal(retry.options.autoSelectFamily, false);
+    assert.equal(retry.options.headers.range, headers.range);
+    assert.equal(retry.options.headers.cookie, headers.cookie);
+    assert.equal(retry.url, initial.url);
+  }
+});
+
+test('validated alternates do not retry HTTP rejection or a certificate error', async () => {
+  for (const step of [{ status: 403 }, { error: 'ERR_TLS_CERT_ALTNAME_INVALID' }]) {
+    const calls = [];
+    const request = createRequest({ lookup: async () => [{ address: '8.8.8.8', family: 4 }, { address: '1.1.1.1', family: 4 }],
+      httpsRequest: resetTransport([step], calls) });
+    const pending = request('https://cdn.example/video', { addressFallback: true });
+    if (step.error) await assert.rejects(pending, { transportCode: step.error });
+    else {
+      const incoming = await pending;
+      assert.equal(incoming.statusCode, 403);
+      incoming.destroy();
+    }
+    assert.equal(calls.length, 1);
+  }
+});
+
 test('a fresh reset gets no second retry and redirects do not renew the recovery allowance or credentials', async () => {
   for (const redirect of [false, true]) {
     const calls = [], steps = [{ reused: true, error: 'ECONNRESET' }, redirect

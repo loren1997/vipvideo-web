@@ -13,6 +13,13 @@ const qualities = new Map([[720, { width: 1280, bitrate: 2500, maxrate: 3500 }],
 const inputFormats = { hls: 'hls', mp4: 'mov', mkv: 'matroska', webm: 'matroska', avi: 'avi', mpegts: 'mpegts' };
 const rawInputFormats = 'mov,matroska,webm,mpegts,avi';
 const colorSpaces = new Set(['sdr', 'pq', 'hlg', 'dolby-vision', 'hdr', 'unknown', 'browser-default']);
+const sourceTransportHints = new Map([
+  ['ECONNRESET', '媒体连接被断开'], ['ECONNREFUSED', '媒体连接被拒绝'], ['ETIMEDOUT', '媒体连接超时'],
+  ['EHOSTUNREACH', '媒体服务器不可达'], ['ENETUNREACH', '媒体网络不可达'],
+  ['ENOTFOUND', '媒体域名解析失败'], ['EAI_AGAIN', '媒体域名暂时无法解析'],
+  ['ERR_TLS_CERT_ALTNAME_INVALID', '媒体连接证书与域名不匹配'], ['CERT_HAS_EXPIRED', '媒体连接证书已过期'],
+  ['UNABLE_TO_VERIFY_LEAF_SIGNATURE', '媒体连接证书验证失败'],
+]);
 const assetName = /^(?:index\.m3u8|segment\d{6,12}\.ts)$/;
 const failure = (message, status = 502, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { status });
 const wait = milliseconds => new Promise(done => setTimeout(done, milliseconds));
@@ -168,15 +175,21 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (encoder || scope.closed || !valid(task) || req.aborted || res.destroyed || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return false;
       const cause = error?.code === 'MEDIA_SOURCE_TIMEOUT' ? error : error?.cause || error, timeout = cause?.code === 'MEDIA_SOURCE_TIMEOUT';
       const received = res.getHeader('content-range') !== undefined;
-      const upstreamStage = ['dns', 'headers', 'body'].includes(cause?.stage) ? cause.stage : received ? 'body' : 'headers';
+      const stage = error?.stage ?? cause?.stage, transportStage = error?.transportStage ?? cause?.transportStage;
+      const connectionAttempts = error?.connectionAttempts ?? cause?.connectionAttempts;
+      const causeCode = error?.transportCode ?? cause?.code;
+      const upstreamStage = ['dns', 'headers', 'body'].includes(stage) ? stage : received ? 'body' : 'headers';
       const upstreamStatus = received ? res.statusCode : error?.code === 'MEDIA_SOURCE_HTTP_ERROR' ? error.status : null;
-      const hint = !timeout && upstreamStage === 'dns' ? '（媒体域名解析失败）'
-        : upstreamStatus >= 400 && upstreamStatus <= 599 ? `（媒体源返回 HTTP ${upstreamStatus}）` : '';
+      const transportCode = sourceTransportHints.has(causeCode) ? causeCode : null;
+      const hint = upstreamStatus >= 400 && upstreamStatus <= 599 ? `媒体源返回 HTTP ${upstreamStatus}`
+        : sourceTransportHints.get(transportCode) || (!timeout && upstreamStage === 'dns' ? '媒体域名解析失败' : '');
       const status = timeout ? 504 : Number.isInteger(error?.status) && error.status > 401 && error.status < 500 ? error.status : 502;
-      reject(Object.assign(failure(`原文件读取${timeout ? '超时' : '失败'}${hint}，已停止色彩检查，请稍后重试或更换版本`, status), {
+      reject(Object.assign(failure(`原文件读取${timeout ? '超时' : '失败'}${hint ? `（${hint}）` : ''}，已停止色彩检查，请稍后重试或更换版本`, status), {
         code: timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED', upstreamStage, upstreamStatus,
-        transportStage: ['dns', 'queued', 'connect', 'tls', 'headers', 'body'].includes(cause?.transportStage) ? cause.transportStage : null,
-        connectionAttempts: Number.isSafeInteger(cause?.connectionAttempts) && cause.connectionAttempts >= 0 && cause.connectionAttempts <= 4 ? cause.connectionAttempts : null,
+        transportStage: ['dns', 'queued', 'connect', 'tls', 'headers', 'body'].includes(transportStage) ? transportStage : null,
+        transportCode,
+        connectionAttempts: Number.isSafeInteger(connectionAttempts) && connectionAttempts >= 0 && connectionAttempts <= 4 ? connectionAttempts : null,
+        sourceReadBytes: scope.bytes, sourceReadRequests: scope.requests,
         colorProbe: { colorSpace: 'unknown' },
       }));
       return true;
@@ -390,6 +403,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         upstreamStage: ['dns', 'headers', 'body'].includes(error.upstreamStage) ? error.upstreamStage : null,
         upstreamStatus: Number.isInteger(error.upstreamStatus) && error.upstreamStatus >= 100 && error.upstreamStatus <= 599 ? error.upstreamStatus : null,
         transportStage: ['dns', 'queued', 'connect', 'tls', 'headers', 'body'].includes(error.transportStage) ? error.transportStage : null,
+        transportCode: sourceTransportHints.has(error.transportCode) ? error.transportCode : null,
         connectionAttempts: Number.isSafeInteger(error.connectionAttempts) && error.connectionAttempts >= 0 && error.connectionAttempts <= 4 ? error.connectionAttempts : null,
       }));
       if (error.status) throw error;
