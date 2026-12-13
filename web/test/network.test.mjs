@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import http from 'node:http';
-import { catalogTransportIssue, createCatalogSourceRequest, createQuarkDriveRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
+import { catalogTransportIssue, createCatalogSourceRequest, createQuarkDriveRequest, createQuarkMediaRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
 
 function response(body = '', statusCode = 200, headers = {}) {
   return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers });
@@ -77,6 +77,27 @@ test('catalog DNS never sends unexpected names to the resolver or connects to it
   await fail(); await fail(); assert.equal(checked, 1);
   clock += 30_001;
   await fail(); assert.equal(checked, 2);
+});
+
+test('Quark media DNS recovery is constrained to verified secure origins and distinguishes blocked DNS results from HTTP', async () => {
+  const trusted = 'https://signed.cdn.example', official = 'https://video.quark.cn/feed';
+  const resolutions = [], connections = [];
+  const request = createQuarkMediaRequest({ lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    dohRequest: async (url, { headers }) => {
+      assert.deepEqual(headers, { accept: 'application/dns-json' });
+      resolutions.push(url);
+      return response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '8.8.4.4' }] }));
+    },
+    httpsRequest: transport({ [official]: () => response('', 302, { location: trusted + '/part' }), [trusted + '/part']: () => response('ok') }, connections),
+  });
+  const verifiedDnsOrigins = new Set([trusted]);
+  assert.equal(await readText(await request(official, { verifiedDnsOrigins, headers: { cookie: 'fixture-only' } })), 'ok');
+  assert.equal(connections[0].options.headers.cookie, 'fixture-only');
+  assert.equal(connections[1].options.headers.cookie, undefined);
+  for (const url of [trusted + ':8443/part', 'http://video.quark.cn/feed', 'https://video.quark.cn.attacker.example/feed']) {
+    await assert.rejects(request(url, { verifiedDnsOrigins }), { status: 403, code: 'MEDIA_SOURCE_DNS_NONPUBLIC', stage: 'dns', transportStage: 'dns' });
+  }
+  assert.deepEqual(resolutions, ['https://1.1.1.1/dns-query?name=video.quark.cn&type=A', 'https://1.1.1.1/dns-query?name=signed.cdn.example&type=A']);
 });
 
 test('catalog DNS retries missing answers only for fixed providers and leaves other DNS failures intact', async () => {

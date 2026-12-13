@@ -1262,6 +1262,7 @@ function resumeVideo(current) {
   if (current.failed || current.transcoded && !current.transcodeId && !current.transcodePause) {
     current.failed = false;
     if (current.transcoded || current.requiresCompatibility) void startCompatibility(current, playPosition(current));
+    else if (current.quarkAsset) void playQuark(current, current.quarkAsset);
     else { current.position = playPosition(current); void loadMedia(current, '正在恢复播放…'); }
     return;
   }
@@ -2362,9 +2363,14 @@ async function switchOfficialQuality(current, option, id) {
 async function playQuark(current, assetId, valid = () => true, flow) {
   if (player !== current || !current.catalog || !valid()) return;
   const stamp = routeVersion, scope = adScope(current);
-  if (current.quarkOnly || current.quarkAsset === assetId) setQuarkPlaybackStatus(current, 'loading');
   current.quarkPlaybackRequest?.abort();
   const controller = current.quarkPlaybackRequest = new AbortController();
+  const changingAsset = (current.quarkSelectedAsset || current.quarkAsset) !== assetId;
+  current.quarkSelectedAsset = assetId;
+  if (current.quarkOnly || current.quarkAsset === assetId) {
+    if (changingAsset && current.quarkPlaybackStatus === 'loading') current.refreshQuarkPlayback?.();
+    else setQuarkPlaybackStatus(current, 'loading');
+  }
   try {
     const [data, preferences] = await Promise.all([api('/api/quark/playback', { method: 'POST', body: { assetId }, timeoutMs: 35000, signal: controller.signal }), current.preferences ? Promise.resolve(current.preferences) : (current.detail.preferencesPromise ||= api(`/api/player/preferences?${new URLSearchParams({ key: current.detail.key })}`).catch(error => { console.warn('网盘播放偏好读取失败', error.message); return defaultPreferences; }))]);
     if (controller.signal.aborted || player !== current || stamp !== routeVersion || scope !== adScope(current) || !valid()) return;
@@ -2435,6 +2441,15 @@ function mountQuark(current) {
   const discovery = node('details', undefined, 'quark-discovery'), discoverySummary = node('summary', '搜索资源'); discovery.open = true;
   discovery.append(discoverySummary, feedback, choices, searchActions, telegramNote, accountNote, unverified); panel.append(discovery);
   let savedVersion = 0, savedLoaded = false;
+  const savedButtons = [];
+  const playbackStatus = assetId => assetId === (current.quarkSelectedAsset || current.quarkAsset) ? current.quarkPlaybackStatus : undefined;
+  function refreshSavedButtons() {
+    for (const { file, play } of savedButtons) {
+      const status = playbackStatus(file.assetId);
+      play.textContent = status === 'loading' ? '正在准备播放' : status === 'playing' ? '正在播放' : status === 'error' ? '重试播放此文件' : '播放此文件';
+      play.disabled = !file.available || status === 'loading' || status === 'playing';
+    }
+  }
   const savedRefresh = button('刷新已转存文件', () => void loadSaved(), 'button subtle small');
   async function loadSaved() {
     if (!valid()) return;
@@ -2453,7 +2468,7 @@ function mountQuark(current) {
       savedPanel.hidden = files.length === 0; discoverySummary.textContent = files.length ? '搜索其他版本' : '搜索资源';
       if (!playable || !savedLoaded && !discovery.contains(document.activeElement)) discovery.open = playable === 0;
       savedLoaded = true;
-      savedSummary.textContent = `已转存文件（${files.length}）`; savedBody.replaceChildren();
+      savedSummary.textContent = `已转存文件（${files.length}）`; savedBody.replaceChildren(); savedButtons.length = 0;
       if (!files.length) savedBody.append(node('p', '这部影片还没有已登记的转存文件。', 'muted'));
       for (const file of files) {
         const row = node('div', undefined, 'quark-saved-file'), info = node('div'); row.dataset.focusScope = `saved:${file.assetId}`;
@@ -2463,14 +2478,14 @@ function mountQuark(current) {
         for (const subtitle of Array.isArray(file.subtitles) ? file.subtitles : []) extra.append(node('p', `${subtitle.name} · ${subtitle.available ? '已转存' : subtitle.status === 'pending' ? '准备中' : '暂不可用'}`, 'muted'));
         if (!file.subtitles?.length) extra.append(node('p', '未登记配套字幕，可在播放器中刷新目录字幕。', 'muted'));
         info.append(extra);
-        const active = current.quarkAsset === file.assetId;
-        const play = button(active ? '正在播放' : '播放此文件', () => { if (!valid()) return; current.cancelQuarkSearch(); ready({ ...file, resume: true }); void playQuark(current, file.assetId); }, 'button small');
-        play.disabled = !file.available || active; row.append(info, play); savedBody.append(row);
+        const play = button('播放此文件', () => { if (!valid()) return; current.cancelQuarkSearch(); ready({ ...file, resume: true }); void playQuark(current, file.assetId); }, 'button small');
+        savedButtons.push({ file, play }); row.append(info, play); savedBody.append(row);
       }
+      refreshSavedButtons();
       savedBody.append(savedRefresh);
       focusTarget = files.length ? savedRefresh : discoverySummary;
       return playable;
-    } catch (error) { if (valid() && version === savedVersion) { savedPanel.hidden = false; savedBody.replaceChildren(node('p', `已转存文件读取失败：${error.message}`, 'muted'), savedRefresh); focusTarget = savedRefresh; } }
+    } catch (error) { if (valid() && version === savedVersion) { savedPanel.hidden = false; savedButtons.length = 0; savedBody.replaceChildren(node('p', `已转存文件读取失败：${error.message}`, 'muted'), savedRefresh); focusTarget = savedRefresh; } }
     finally { if (valid() && version === savedVersion) { savedRefresh.disabled = false; if (preserveFocus && focusTarget && (focused === savedRefresh || !focused.isConnected) && [focused, document.body].includes(document.activeElement)) focusTarget.focus(); } }
   }
   function ready(data) {
@@ -2478,8 +2493,9 @@ function mountQuark(current) {
     if (data.renameReason) result.append(node('p', data.renameReason, 'muted'));
     if (data.status === 'ready' && data.assetId) {
       if (!current.video) mountSubtitles(current, panel, data.assetId);
-      const active = current.quarkAsset === data.assetId, failed = (active || current.quarkOnly && !current.quarkAsset) && current.quarkPlaybackStatus === 'error';
-      const play = button(failed ? '重试夸克播放' : active ? current.quarkPlaybackStatus === 'playing' ? '正在夸克播放' : '正在准备夸克播放' : data.resume ? '继续播放已转存文件' : '夸克播放', () => { current.cancelQuarkSearch(); void playQuark(current, data.assetId); }, 'button primary small'); play.disabled = !canTransfer || active && !failed; result.append(play);
+      const status = playbackStatus(data.assetId), failed = status === 'error';
+      if (failed) { const warning = node('p', quarkPlaybackMessage(current), 'muted'); warning.setAttribute('role', 'status'); result.append(warning); }
+      const play = button(failed ? '重试夸克播放' : status === 'playing' ? '正在夸克播放' : status === 'loading' ? '正在准备夸克播放' : data.resume ? '继续播放已转存文件' : '夸克播放', () => { current.cancelQuarkSearch(); void playQuark(current, data.assetId); }, 'button primary small'); play.disabled = !canTransfer || status === 'loading' || status === 'playing'; result.append(play);
       if (failed && current.compatibilityErrorCode === 'TRANSCODE_INPUT_NOT_SEEKABLE') result.append(button('从头兼容播放', () => { current.cancelQuarkSearch(); restartQuarkFromBeginning(current); }, 'button small'));
       if (failed) result.append(button(current.quarkOnly ? '返回夸克资源' : '返回原线路', () => returnFromQuark(current), 'button small'));
     }
@@ -2670,7 +2686,11 @@ function mountQuark(current) {
     } catch (error) { if (currentSearch()) { feedback.textContent = `${qas ? 'Telegram' : '夸克'}资源暂时不可用：${error.message}`; retry.hidden = qas; } }
     finally { releaseSearchButtons(); }
   }
-  current.refreshQuarkPlayback = () => { if (valid() && state.ready && (state.ready.assetId === current.quarkAsset || current.quarkOnly && !current.quarkAsset)) { ready(state.ready); feedback.textContent = quarkPlaybackMessage(current); } };
+  current.refreshQuarkPlayback = () => {
+    if (!valid()) return;
+    refreshSavedButtons();
+    if (state.ready && playbackStatus(state.ready.assetId)) { ready(state.ready); feedback.textContent = quarkPlaybackMessage(current); }
+  };
   void load();
 }
 
@@ -3216,7 +3236,7 @@ function mountPlayer(current) {
   video.addEventListener('ended', () => { if (player === current) { void saveHistory(current, true); if (current.catalog && !current.quarkOnly && current.preferences.autoNext && !current.nextPending) { current.nextPending = true; void nextEpisode(current); } } });
   video.addEventListener('loadeddata', () => { if (player === current && !current.transcodePause && !current.transcodeLoading) { if (!current.quarkAsset || hasVideoFrame(video)) { clearTimeout(current.loadTimer); if (current.transcoded) current.transcodeReady = true; if (current.live) reportLive(current, 'ok'); else if (current.catalog) reportPlayback(current, 'ok'); } if (current.qualitySwitch?.paused) { clearTimeout(current.loadTimer); current.quarkPaused = true; video.pause(); note.textContent = '已暂停'; } delete current.qualitySwitch; updateClock(); resetDanmaku(current); } });
   const markPlaying = () => {
-    if (player !== current || current.transcodePause || current.transcodeLoading || current.quarkRefreshing || current.quarkAsset && (video.paused || !hasVideoFrame(video))) return;
+    if (player !== current || current.transcodePause || current.transcodeLoading || current.quarkRefreshing || current.quarkPlaybackRequest || current.quarkAsset && (current.quarkSelectedAsset && current.quarkSelectedAsset !== current.quarkAsset || video.paused || !hasVideoFrame(video))) return;
     if (current.quarkAsset) current.failed = false;
     clearQuarkStall();
     if (current.quarkAsset && current.transcoded) current.transcodeReady = true;

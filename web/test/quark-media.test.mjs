@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { createServer, request as httpRequest } from 'node:http';
-import { createRequest } from '../lib/network.mjs';
+import { createQuarkMediaRequest, createRequest } from '../lib/network.mjs';
 import { Readable, PassThrough } from 'node:stream';
 import { createQuarkMedia } from '../lib/quark-media.mjs';
 
@@ -41,6 +42,61 @@ test('cloud credentials stay on exact official origins and HLS child URLs remain
   assert.equal(calls[2].headers.referer, undefined);
   assert.ok(calls.every(call => call.headers.authorization === undefined));
   assert.match(calls[1].url, /sign=keep$/);
+});
+
+test('saved Quark media uses public DNS for the signed stream and its provider segments, without trusting unrelated playlist hosts', async t => {
+  const manifest = 'https://signed.cdn.example/main.m3u8?sig=manifest-private';
+  const segment = 'https://media.pds.quark.cn/first.ts?sig=segment-private';
+  const unrelated = 'https://unregistered.cdn.example/other.ts';
+  const range = 'https://signed-original.cdn.example/direct.mkv?sig=range-private';
+  const routes = new Map([
+    [manifest, { statusCode: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' }, body: `#EXTM3U\n#EXTINF:5,\n${segment}\n#EXTINF:5,\n${unrelated}\n#EXT-X-ENDLIST\n` }],
+    [segment, { statusCode: 200, headers: { 'content-type': 'video/mp2t' }, body: 'segment' }],
+    [range, { statusCode: 206, headers: { 'content-range': 'bytes 0-0/1024', 'content-length': '1' }, body: 'v' }],
+  ]);
+  const dns = [], requests = [];
+  const request = createQuarkMediaRequest({
+    lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    dohRequest: async (url, { headers }) => {
+      dns.push(url);
+      assert.deepEqual(headers, { accept: 'application/dns-json' });
+      return Object.assign(Readable.from([JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '192.168.1.1' }, { type: 1, data: '8.8.4.4' }] })]), { statusCode: 200, headers: {} });
+    },
+    httpsRequest(url, options, callback) {
+      const outgoing = new EventEmitter();
+      outgoing.destroy = error => queueMicrotask(() => outgoing.emit('error', error));
+      outgoing.end = () => options.lookup(url.hostname, { all: true }, (error, addresses) => {
+        assert.equal(error, null);
+        assert.deepEqual(addresses, [{ address: '8.8.4.4', family: 4 }]);
+        const reply = routes.get(url.href);
+        assert.ok(reply, 'only verified playback URLs reach the network');
+        requests.push({ url: url.href, headers: options.headers });
+        const incoming = Object.assign(Readable.from([reply.body]), { statusCode: reply.statusCode, headers: reply.headers });
+        outgoing.emit('response', incoming);
+        callback(incoming);
+      });
+      return outgoing;
+    },
+  });
+  const quark = { playback: async asset => asset === 'original'
+    ? descriptor({ episode: { url: range, type: 'mkv', colorSpace: 'sdr' }, metadata: { mode: 'download', sourceColorSpace: 'sdr' } })
+    : descriptor({ episode: { url: manifest } }) };
+  const { cloud, base } = await fixture(t, { request, quark });
+  const hls = await cloud.playback('online');
+  const manifestResponse = await fetch(base + hls.response.url);
+  assert.equal(manifestResponse.status, 200);
+  const children = (await manifestResponse.text()).split('\n').filter(row => row && !row.startsWith('#'));
+  assert.equal(await (await fetch(base + children[0])).text(), 'segment');
+  const rejected = await fetch(base + children[1]);
+  assert.equal(rejected.status, 403);
+  await rejected.text();
+  const original = await cloud.playback('original');
+  const response = await fetch(base + original.response.url, { headers: { Range: 'bytes=0-0' } });
+  assert.equal(response.status, 206);
+  assert.equal(await response.text(), 'v');
+  assert.deepEqual(dns.map(value => [...new URL(value).searchParams]), ['signed.cdn.example', 'media.pds.quark.cn', 'signed-original.cdn.example'].map(host => [['name', host], ['type', 'A']]));
+  assert.ok(requests.every(row => row.headers.cookie === undefined && row.headers.authorization === undefined));
+  assert.equal(requests.at(-1).headers.range, 'bytes=0-0');
 });
 
 test('publishes an adaptive master without disclosing upstream links or account credentials', async t => {

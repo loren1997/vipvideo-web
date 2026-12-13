@@ -1517,13 +1517,15 @@ test('raw Dolby decoding may outlast 15 seconds without changing the single-thre
   } finally { await f.close(); }
 });
 
-test('probe preserves upstream timeout, HTTP rejection and network failures before a readable body', async () => {
-  for (const mode of ['dns', 'headers', 'body', 'queued', 'connect', 'tls', 403, 412, 'network']) {
+test('probe distinguishes DNS rejection from upstream HTTP errors without disclosing request details', async () => {
+  for (const mode of ['dns', 'headers', 'body', 'queued', 'connect', 'tls', 401, 403, 412, 'nonpublic-dns', 'network']) {
     const timeout = ['dns', 'headers', 'body', 'queued', 'connect', 'tls'].includes(mode), upstream = [];
     const stage = ['queued', 'connect', 'tls'].includes(mode) ? 'headers' : mode;
+    const rejectedDns = mode === 'nonpublic-dns';
     const cause = Object.assign(new Error('https://private.example/secret-film.mp4?sign=signature-secret Cookie: cookie-secret'),
       timeout ? { code: 'MEDIA_SOURCE_TIMEOUT', stage, transportStage: mode, connectionAttempts: mode === 'dns' || mode === 'queued' ? 0 : 2 }
-        : { code: 'ECONNRESET', transportStage: 'private-secret', connectionAttempts: 9999 });
+        : rejectedDns ? { status: 403, stage: 'dns', transportStage: 'dns', connectionAttempts: 0 }
+          : { code: 'ECONNRESET', transportStage: 'private-secret', connectionAttempts: 9999 });
     const media = createMedia({ secret: Buffer.alloc(32, 19), request: async () => {
       if (mode === 'body') {
         const stream = Object.assign(new PassThrough(), { statusCode: 206,
@@ -1540,16 +1542,21 @@ test('probe preserves upstream timeout, HTTP rejection and network failures befo
       await assert.rejects(async () => { const response = await fetch(input); await response.arrayBuffer(); });
     } });
     try {
-      await assert.rejects(f.service.inspectColor({ episode: rawDolby, owner: 'probe', valid: () => true }), error =>
-        error.code === (timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED') &&
-        error.status === (timeout ? 504 : Number.isInteger(mode) ? mode : 502) && error.colorProbe.colorSpace === 'unknown');
+      await assert.rejects(f.service.inspectColor({ episode: rawDolby, owner: 'probe', valid: () => true }), error => {
+        assert.equal(error.code, timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED');
+        assert.equal(error.status, timeout ? 504 : rejectedDns ? 403 : Number.isInteger(mode) && mode !== 401 ? mode : 502);
+        assert.equal(error.colorProbe.colorSpace, 'unknown');
+        if (Number.isInteger(mode)) assert.match(error.message, new RegExp(`媒体源返回 HTTP ${mode}`));
+        if (rejectedDns) assert.match(error.message, /媒体域名解析失败/);
+        return true;
+      });
       const entries = f.logs.filter(line => line.startsWith('HDR 色彩检查失败 ')); assert.equal(entries.length, 1);
       const summary = JSON.parse(entries[0].slice('HDR 色彩检查失败 '.length));
       assert.equal(summary.phase, timeout ? 'source-timeout' : 'source-failed');
-      assert.equal(summary.upstreamStage, timeout ? stage : 'headers');
+      assert.equal(summary.upstreamStage, timeout ? stage : rejectedDns ? 'dns' : 'headers');
       assert.equal(summary.upstreamStatus, mode === 'body' ? 206 : Number.isInteger(mode) ? mode : null);
-      assert.equal(summary.transportStage, timeout ? mode : null);
-      assert.equal(summary.connectionAttempts, timeout ? mode === 'dns' || mode === 'queued' ? 0 : 2 : null);
+      assert.equal(summary.transportStage, timeout ? mode : rejectedDns ? 'dns' : null);
+      assert.equal(summary.connectionAttempts, timeout ? mode === 'dns' || mode === 'queued' ? 0 : 2 : rejectedDns ? 0 : null);
       assert.equal(summary.requests, 1); assert.equal(summary.bytes, 0);
       assert.doesNotMatch(f.logs.join('\n'), /private|secret|signature|cookie|https?:|mp4/i);
       assert.ok(upstream.every(stream => stream.destroyed)); assert.ok(f.children.every(child => child.finished));

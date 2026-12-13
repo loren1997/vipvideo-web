@@ -1,13 +1,12 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { createMedia } from './media.mjs';
 import { createTranscoder, supportsDolbyMapping } from './transcode.mjs';
-import { request as networkRequest, validateUrl } from './network.mjs';
+import { isQuarkHostname, requestQuarkMedia, validateUrl } from './network.mjs';
 
 const failure = (message, status = 403) => Object.assign(new Error(message), { status });
-const official = host => ['quark.cn', 'uc.cn'].some(domain => host === domain || host.endsWith(`.${domain}`));
 const colors = new Set(['sdr', 'pq', 'hlg', 'dolby-vision', 'hdr', 'unknown', 'browser-default']);
 
-export function createQuarkMedia({ quark, request = networkRequest, now = Date.now, visible = () => {}, probeColor } = {}) {
+export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Date.now, visible = () => {}, probeColor } = {}) {
   const leases = new Map(), colorCache = new Map(), inspector = probeColor ? undefined : createTranscoder();
   probeColor ||= input => inspector.inspectColor(input);
   let generation = 0, queued = 0, colorTail = Promise.resolve();
@@ -127,10 +126,12 @@ export function createQuarkMedia({ quark, request = networkRequest, now = Date.n
         candidates.set(url, { ...row, url });
       }
       if (candidates.size > 8) throw failure('夸克播放候选列表过长', 502);
+      // Trust exact origins from the Drive playback response for DNS fallback, not hosts first seen in a playlist.
+      const verifiedDnsOrigins = new Set([...candidates.keys(), ...variants.keys(), ...qualities.keys()].map(value => new URL(value).origin));
       if (descriptor.allowCookieOrigins !== undefined && (!Array.isArray(descriptor.allowCookieOrigins) || descriptor.allowCookieOrigins.length > 25)) throw failure('夸克账号凭证目标列表无效', 502);
       const cookieOrigins = new Set((descriptor.allowCookieOrigins || []).map(value => {
         const url = validateUrl(value);
-        if (url.protocol !== 'https:' || !official(url.hostname) || url.href !== `${url.origin}/`) throw failure('夸克账号凭证目标无效', 502);
+        if (url.protocol !== 'https:' || !isQuarkHostname(url.hostname) || url.href !== `${url.origin}/`) throw failure('夸克账号凭证目标无效', 502);
         return url.origin;
       }));
       const credentials = {};
@@ -157,14 +158,14 @@ export function createQuarkMedia({ quark, request = networkRequest, now = Date.n
           if (['range', 'accept', 'accept-encoding'].includes(key.toLowerCase())) headers[key.toLowerCase()] = value;
         }
         if (credentials['user-agent']) headers['user-agent'] = credentials['user-agent'];
-        if (url.protocol === 'https:' && official(url.hostname) && cookieOrigins.has(url.origin)) {
+        if (url.protocol === 'https:' && isQuarkHostname(url.hostname) && cookieOrigins.has(url.origin)) {
           if (credentials.cookie) headers.cookie = credentials.cookie;
           if (credentials.referer) headers.referer = credentials.referer;
         }
         let response;
         try {
           // Original-file CDNs may take longer to return their first range; the probe still has its total deadline.
-          response = await request(url, { ...options, headers,
+          response = await request(url, { ...options, headers, verifiedDnsOrigins,
             timeout: lease.originalDolby && url.href === originalUrl ? 20000 : options.timeout,
             addressFallback: lease.originalDolby && url.href === originalUrl,
             signal: options.signal ? AbortSignal.any([lease.controller.signal, options.signal]) : lease.controller.signal });

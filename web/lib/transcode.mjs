@@ -169,9 +169,11 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       const cause = error?.code === 'MEDIA_SOURCE_TIMEOUT' ? error : error?.cause || error, timeout = cause?.code === 'MEDIA_SOURCE_TIMEOUT';
       const received = res.getHeader('content-range') !== undefined;
       const upstreamStage = ['dns', 'headers', 'body'].includes(cause?.stage) ? cause.stage : received ? 'body' : 'headers';
-      const upstreamStatus = received ? res.statusCode : !timeout && !error?.cause && Number.isInteger(error?.status) ? error.status : null;
-      reject(Object.assign(failure(timeout ? '原文件读取超时，已停止色彩检查，请稍后重试或更换版本' : '原文件读取失败，已停止色彩检查，请稍后重试或更换版本',
-        timeout ? 504 : Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 ? error.status : 502), {
+      const upstreamStatus = received ? res.statusCode : error?.code === 'MEDIA_SOURCE_HTTP_ERROR' ? error.status : null;
+      const hint = !timeout && upstreamStage === 'dns' ? '（媒体域名解析失败）'
+        : upstreamStatus >= 400 && upstreamStatus <= 599 ? `（媒体源返回 HTTP ${upstreamStatus}）` : '';
+      const status = timeout ? 504 : Number.isInteger(error?.status) && error.status > 401 && error.status < 500 ? error.status : 502;
+      reject(Object.assign(failure(`原文件读取${timeout ? '超时' : '失败'}${hint}，已停止色彩检查，请稍后重试或更换版本`, status), {
         code: timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED', upstreamStage, upstreamStatus,
         transportStage: ['dns', 'queued', 'connect', 'tls', 'headers', 'body'].includes(cause?.transportStage) ? cause.transportStage : null,
         connectionAttempts: Number.isSafeInteger(cause?.connectionAttempts) && cause.connectionAttempts >= 0 && cause.connectionAttempts <= 4 ? cause.connectionAttempts : null,

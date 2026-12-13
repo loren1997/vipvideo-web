@@ -3188,6 +3188,31 @@ try {
 
   async function verifyQuarkStartupFailure() {
     await withCloudFixture(async open => {
+      quarkSavedFixture = true; quarkMode = 'requires'; holdTranscode = true; transcodeMode = 'enabled';
+      const assetId = cloudAssetId('saved-startup', 'retry');
+      const name = '已转存待重试.mkv';
+      quarkAssets.set(assetId, { name, body: { source: cloudFilm.source, id: cloudFilm.id, line: 0, episode: 0 } });
+      const { page: p } = await open();
+      const saved = p.locator('.quark-saved-file').filter({ hasText: name }), ready = p.locator('.quark-ready');
+      await saved.getByRole('button', { name: '播放此文件', exact: true }).click();
+      await until(() => typeof releaseTranscode === 'function', '已转存文件兼容启动在途');
+      assert.equal(await saved.getByRole('button', { name: '正在准备播放', exact: true }).isDisabled(), true);
+      assert.equal(await saved.getByRole('button', { name: '正在播放', exact: true }).count(), 0);
+      transcodeMode = 'timeout'; holdTranscode = false; releaseTranscode(); releaseTranscode = null;
+      const retry = saved.getByRole('button', { name: '重试播放此文件', exact: true });
+      await retry.waitFor();
+      await ready.getByRole('status').getByText('兼容播放未启动：兼容播放启动超时', { exact: true }).waitFor();
+      assert.equal(await retry.isEnabled(), true, '启动失败后文件行可直接重试');
+      const plays = quarkCount('/api/quark/playback'), prepares = quarkCount('/api/quark/prepare');
+      transcodeMode = 'enabled'; await retry.click();
+      const video = p.locator('video');
+      await until(() => video.evaluate(v => v.readyState >= 2 && !v.paused).catch(() => false), '已转存行重试后开始播放');
+      await assertVideoFrames(video, '已转存行重试');
+      assert.equal(await saved.getByRole('button', { name: '正在播放', exact: true }).isDisabled(), true);
+      assert.equal(quarkCount('/api/quark/playback'), plays + 1, '手动重试取得新的播放令牌');
+      assert.equal(quarkCount('/api/quark/prepare'), prepares, '播放已转存版本无须重新转存');
+    });
+    await withCloudFixture(async open => {
       quarkMode = 'requires-dolby'; quarkAssetPosition = 281; transcodeMode = 'enabled'; transcodeDuration = 1200; holdTranscode = true;
       const { page: p } = await open({ clock: true }); await prepareCloudFile(p);
       const panel = p.locator('#quark-resources'), jobs = transcodeStarts.length, plays = quarkCount('/api/quark/playback'), progress = quarkProgress.length, mediaReads = quarkRequests.filter(request => request.path.startsWith('/api/quark/media/')).length, failed = [];

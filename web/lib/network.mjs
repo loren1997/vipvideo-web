@@ -11,6 +11,7 @@ const sourceTimeout = (stage, transportStage = stage, connectionAttempts = 0) =>
 
 export function catalogTransportIssue(error) {
   if (error.code === 'CATALOG_DNS_PUBLIC_UNAVAILABLE') return '域名未能通过系统或备用 DNS 解析到公网地址';
+  if (error.code === 'MEDIA_SOURCE_DNS_NONPUBLIC') return '域名解析未返回可用公网地址';
   if (error.code === 'MEDIA_SOURCE_TIMEOUT') {
     return ({ dns: 'DNS 查询超时', connect: '连接超时', tls: 'TLS 握手超时', queued: '连接排队超时', headers: '等待响应超时', body: '读取响应超时' })[error.transportStage] || '请求超时';
   }
@@ -72,7 +73,7 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
     // 仅复用同一组已验证公网 IP 的连接，DNS 候选变化仍需重新校验并建连。
     agent.getName = function (options) { return `${getName.call(this, options)}:${options.validatedAddress}`; };
   }
-  return async function safeRequest(value, { headers = {}, timeout = 8000, method = 'GET', body, followRedirects = true, signal, addressFallback = false } = {}) {
+  return async function safeRequest(value, { headers = {}, timeout = 8000, method = 'GET', body, followRedirects = true, signal, addressFallback = false, verifiedDnsOrigins } = {}) {
     if (!['GET', 'HEAD', 'POST'].includes(method)) throw failure('不支持的请求方法', 400);
     if (typeof followRedirects !== 'boolean') throw failure('重定向设置无效', 400);
     if (typeof addressFallback !== 'boolean') throw failure('地址备选设置无效', 400);
@@ -90,13 +91,15 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
         const hostname = url.hostname.replace(/^\[|\]$/g, '');
         const literalFamily = isIP(hostname);
         const records = await Promise.race([
-          literalFamily ? [{ address: hostname, family: literalFamily }] : lookup(hostname, { all: true, verbatim: true }),
+          literalFamily ? [{ address: hostname, family: literalFamily }] : lookup(hostname, { all: true, verbatim: true }, {
+            origin: url.origin, standardHttps: url.protocol === 'https:' && !url.port, verifiedDnsOrigins,
+          }),
           new Promise((_, reject) => { timer = setTimeout(() => reject(sourceTimeout('dns')), remaining); }),
         ]).finally(() => clearTimeout(timer));
         signal?.throwIfAborted();
         const publicRecords = records.filter(record => isPublicAddress(record.address));
         if (!publicRecords.length) {
-          throw failure('不允许访问内网或保留地址', 403);
+          throw Object.assign(failure('不允许访问内网或保留地址', 403), { code: 'MEDIA_SOURCE_DNS_NONPUBLIC', stage: 'dns', transportStage: 'dns' });
         }
         const selected = publicRecords.find(record => record.family === 4) || publicRecords[0];
         const candidates = [selected, ...publicRecords].filter((record, index, rows) => rows.findIndex(other => other.family === record.family && other.address === record.address) === index)
@@ -173,8 +176,9 @@ const CATALOG_DNS_HOSTS = new Set([
 ]);
 const QUARK_DRIVE_HOSTS = new Set(['drive.quark.cn', 'drive-h.quark.cn']);
 const EMPTY_DNS_ERRORS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']);
+export const isQuarkHostname = hostname => ['quark.cn', 'uc.cn'].some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
 
-function createPublicDnsRequest(hosts, { lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}) {
+function createPublicDnsRequest(allowFallback, { lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}) {
   const cache = new Map(), flights = new Map();
 
   async function resolvePublic(hostname) {
@@ -200,7 +204,9 @@ function createPublicDnsRequest(hosts, { lookup = dnsLookup, dohRequest = reques
           }
         } catch { /* Preserve the explicit public DNS failure at the catalog boundary. */ }
         finally { response?.destroy(); }
+        cache.delete(hostname);
         cache.set(hostname, { records, until: now() + ttl * 1000 });
+        if (cache.size > 128) cache.delete(cache.keys().next().value);
         return records;
       })().finally(() => flights.delete(hostname));
       flights.set(hostname, flight);
@@ -208,8 +214,8 @@ function createPublicDnsRequest(hosts, { lookup = dnsLookup, dohRequest = reques
     return flights.get(hostname);
   }
 
-  return createRequest({ httpRequest, httpsRequest, async lookup(hostname, options) {
-    const known = hosts.has(hostname);
+  return createRequest({ httpRequest, httpsRequest, async lookup(hostname, options, context) {
+    const known = allowFallback(hostname, context);
     let records;
     try { records = await lookup(hostname, options); }
     catch (error) {
@@ -219,18 +225,18 @@ function createPublicDnsRequest(hosts, { lookup = dnsLookup, dohRequest = reques
     if (!known || records.some(record => isPublicAddress(record.address))) return records;
     const publicRecords = await resolvePublic(hostname);
     if (publicRecords.length) return publicRecords;
-    throw Object.assign(failure('目录域名未能通过系统或备用 DNS 解析到公网地址', 403), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE' });
+    throw Object.assign(failure('域名未能通过系统或备用 DNS 解析到公网地址', 403), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE', stage: 'dns', transportStage: 'dns' });
   } });
 }
 
 export function createCatalogSourceRequest(options) {
-  return createPublicDnsRequest(CATALOG_DNS_HOSTS, options);
+  return createPublicDnsRequest(hostname => CATALOG_DNS_HOSTS.has(hostname), options);
 }
 
 export const requestCatalogSource = createCatalogSourceRequest();
 
 export function createQuarkDriveRequest(options) {
-  const request = createPublicDnsRequest(QUARK_DRIVE_HOSTS, options);
+  const request = createPublicDnsRequest(hostname => QUARK_DRIVE_HOSTS.has(hostname), options);
   return async (value, settings) => {
     const url = validateUrl(value);
     if (url.protocol !== 'https:' || url.port || !QUARK_DRIVE_HOSTS.has(url.hostname) || !url.pathname.startsWith('/1/clouddrive/')) {
@@ -241,6 +247,13 @@ export function createQuarkDriveRequest(options) {
 }
 
 export const requestQuarkDrive = createQuarkDriveRequest();
+
+export function createQuarkMediaRequest(options) {
+  return createPublicDnsRequest((hostname, { standardHttps, origin, verifiedDnsOrigins }) => standardHttps &&
+    (isQuarkHostname(hostname) || verifiedDnsOrigins instanceof Set && verifiedDnsOrigins.has(origin)), options);
+}
+
+export const requestQuarkMedia = createQuarkMediaRequest();
 
 export async function readBuffer(response, maxBytes = 4 * 1024 * 1024) {
   const encoding = String(response.headers?.['content-encoding'] || 'identity').toLowerCase();
