@@ -502,7 +502,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       '-map', '0:a:0?', '-sn', '-dn',
       ...(toneMapped ? ['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'] : []),
       '-c:v', acceleration === 'vaapi' ? 'h264_vaapi' : 'libx264', ...(acceleration === 'vaapi' ? ['-rc_mode', 'VBR', '-b:v', `${bitrate}k`] : ['-preset', 'veryfast', '-crf', '23']),
-      '-maxrate', `${maxrate}k`, '-bufsize', `${maxrate * 2}k`, '-r', '30', '-threads', '1', '-force_key_frames', 'expr:gte(t,n_forced*2)', '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+      '-maxrate', `${maxrate}k`, '-bufsize', `${maxrate * 2}k`,
+      // The Dolby filter already caps the frame rate. A second 30 fps conversion duplicates film frames.
+      ...(dolby ? ['-fps_mode', 'passthrough'] : ['-r', '30']),
+      '-threads', '1', '-force_key_frames', 'expr:gte(t,n_forced*2)', '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
       '-f', 'hls', '-hls_time', '2', '-hls_list_size', task.quality === 2160 ? '15' : '30', '-hls_flags', 'delete_segments+temp_file', '-hls_segment_filename', join(task.dir, 'segment%06d.ts'), join(task.dir, 'index.m3u8')];
   }
   async function ready(task, deadline, acceleration) {

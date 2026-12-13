@@ -3181,7 +3181,9 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   frame.addEventListener('fullscreenchange', () => { full.textContent = document.fullscreenElement === frame ? '退出全屏' : '全屏'; current.alignSubtitleMenu?.(); });
   let pendingTimelinePosition, controlsTimer, feedbackTimer, controlsPointer = null, pointerInside = null, controlsHovered = false, keyboardControls = false, controlsBuffering = false, controlsLoading = false;
   const controlEvents = new AbortController(), controlOptions = { signal: controlEvents.signal };
-  const canHideControls = () => (!current.subtitlePanel || current.subtitlePanel.hidden) && !playbackPaused(current) && !video.ended && !video.error && !current.transcodeLoading && !controlsBuffering && !controlsHovered && controlsPointer === null && !(keyboardControls && filmControls.contains(document.activeElement));
+  const fullscreenCompatibility = () => current.transcoded && document.fullscreenElement === frame;
+  const fullscreenPlaying = () => fullscreenCompatibility() && current.mediaPlayed;
+  const canHideControls = () => (!current.subtitlePanel || current.subtitlePanel.hidden) && !playbackPaused(current) && !video.ended && !video.error && !current.transcodeLoading && (!controlsBuffering || fullscreenPlaying()) && !controlsHovered && controlsPointer === null && !(keyboardControls && filmControls.contains(document.activeElement));
   const hideControls = () => {
     clearTimeout(controlsTimer);
     if (player !== current || !canHideControls()) return;
@@ -3204,9 +3206,16 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     if (controlsPointer !== event.pointerId) return;
     controlsPointer = null; showControls(false);
   };
+  const pointerInFilmControls = ({ clientX, clientY }) => {
+    const { left, top, right, bottom } = filmControls.getBoundingClientRect();
+    return clientX >= left && clientX < right && clientY >= top && clientY < bottom;
+  };
   const pointerActivity = event => {
+    const fullscreen = fullscreenCompatibility();
+    // Fullscreen hit targets change when a hidden toolbar becomes visible under the pointer.
+    if (fullscreen && (event.type === 'pointerenter' || event.type === 'mouseenter') && event.target !== frame) return;
     pointerInside = true;
-    controlsHovered = event.pointerType !== 'touch' && filmControls.contains(event.target);
+    controlsHovered = event.pointerType !== 'touch' && (filmControls.contains(event.target) || (fullscreen && pointerInFilmControls(event)));
     showControls(false);
   };
   for (const event of ['pointermove', 'pointerenter', 'mousemove', 'mouseenter']) frame.addEventListener(event, pointerActivity, { ...controlOptions, capture: true });
@@ -3214,7 +3223,10 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   window.addEventListener('focus', () => showControls(), controlOptions);
   for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, () => { pointerInside = false; controlsHovered = false; hideControls(); }, controlOptions);
   filmControls.addEventListener('pointerenter', pointerActivity, controlOptions);
-  filmControls.addEventListener('pointerleave', () => { controlsHovered = false; scheduleControls(); }, controlOptions);
+  filmControls.addEventListener('pointerleave', event => {
+    if (fullscreenCompatibility() && pointerInFilmControls(event)) return;
+    controlsHovered = false; scheduleControls();
+  }, controlOptions);
   frame.addEventListener('pointerdown', event => {
     if (filmControls.contains(event.target)) controlsPointer = event.pointerId;
     pointerActivity(event);
@@ -3230,11 +3242,15 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   window.addEventListener('blur', () => { pointerInside = false; controlsPointer = null; controlsHovered = false; keyboardControls = false; hideControls(); }, controlOptions);
   filmControls.addEventListener('focusin', () => showControls(), controlOptions);
   filmControls.addEventListener('focusout', scheduleControls, controlOptions);
-  filmControls.addEventListener('click', () => showControls(false), controlOptions);
-  frame.addEventListener('fullscreenchange', () => showControls(), controlOptions);
+  filmControls.addEventListener('click', event => {
+    if (fullscreenCompatibility() && event.detail > 0 && event.pointerType !== 'touch') controlsHovered = pointerInFilmControls(event);
+    showControls(false);
+  }, controlOptions);
+  frame.addEventListener('fullscreenchange', () => { if (fullscreenCompatibility()) controlsHovered = false; showControls(); }, controlOptions);
   for (const event of ['play', 'pause', 'playing', 'canplay', 'waiting', 'loadstart', 'ended', 'error']) video.addEventListener(event, () => {
     if (event === 'waiting' || event === 'loadstart') controlsBuffering = true;
     else if (event === 'playing' || event === 'canplay' || event === 'ended' || event === 'error') controlsBuffering = false;
+    if (fullscreenPlaying() && ['waiting', 'canplay', 'playing'].includes(event)) return;
     refreshControls();
   }, controlOptions);
   current.showFilmControls = showControls;

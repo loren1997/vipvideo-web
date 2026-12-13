@@ -868,7 +868,8 @@ test('supported original Dolby RPU uses libplacebo and BT709 output in both exis
       assert.equal(args[args.indexOf('-threads') + 1], gpu ? '1' : '4', 'only software Dolby decode uses four threads');
       assert.equal(args[args.lastIndexOf('-threads') + 1], '1', 'encoding remains bounded to one thread');
       assert.equal(args[args.indexOf('-filter_threads') + 1], '1');
-      assert.equal(args[args.indexOf('-r') + 1], '30', 'the existing output frame rate remains unchanged');
+      assert.equal(args.includes('-r'), false, 'the encoder must not convert film cadence back to 30 fps');
+      assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough', 'preserve the Dolby filter’s capped source cadence');
       assert.equal(args[args.indexOf('-readrate') + 1], '1');
       if (gpu) {
         assert.match(args[args.indexOf('-init_hw_device') + 1], /^vaapi=va:/);
@@ -1235,7 +1236,10 @@ test('quality limits dimensions and bitrate across software, VAAPI and Dolby map
         if (dolby) assert.match(filter, /apply_dolbyvision=1:colorspace=bt709:color_primaries=bt709:color_trc=bt709/);
         if (hardware) assert.equal(args[args.indexOf('-b:v') + 1], `${bitrate}k`);
         assert.equal(args[args.indexOf('-maxrate') + 1], `${maxrate}k`); assert.equal(args[args.indexOf('-bufsize') + 1], `${maxrate * 2}k`);
-        assert.equal(args[args.indexOf('-r') + 1], '30');
+        if (dolby) {
+          assert.equal(args.includes('-r'), false);
+          assert.equal(args[args.indexOf('-fps_mode') + 1], 'passthrough');
+        } else assert.equal(args[args.indexOf('-r') + 1], '30');
         assert.deepEqual(args.flatMap((value, index) => value === '-threads' ? [args[index + 1]] : []), [dolby && !hardware ? '4' : '1', '1']);
         assert.equal(args[args.indexOf('-filter_threads') + 1], '1'); assert.equal(args[args.indexOf('-hls_list_size') + 1], quality === 2160 ? '15' : '30', '4K码率较高，缩短缓存窗口以适配128MiB临时目录');
       } finally { await f.close(); }

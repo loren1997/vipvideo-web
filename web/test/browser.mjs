@@ -957,7 +957,7 @@ try {
     }
   }
 
-  async function verifyInteractionResume() {
+  async function verifyInteractionResume({ fullscreenControlsOnly = false } = {}) {
     const remux = spawnSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin', '-threads', '1', '-i', fileURLToPath(new URL('./assets/player-h264-aac.mp4', import.meta.url)), '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy', '-f', 'mpegts', 'pipe:1'], { windowsHide: true, timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
     assert.equal(remux.error, undefined, `生成真实HLS样片失败：${remux.error?.message}`);
     assert.equal(remux.status, 0, `生成真实HLS样片失败：${remux.stderr?.toString()}`);
@@ -1041,6 +1041,27 @@ try {
         assert.deepEqual(await feedback.evaluate(el => ({ hidden: el.hidden, action: el.dataset.action, label: el.getAttribute('aria-label'), pointerEvents: getComputedStyle(el).pointerEvents })), { hidden: false, action, label, pointerEvents: 'none' }, '画面操作立即显示不截获点击的图标');
       };
       await p.clock.install();
+      await p.mouse.move(641, 400); await p.clock.fastForward(3001);
+      assert.equal(await controls.isHidden(), true, '真实全屏兼容播放闲置时隐藏控制条');
+      await video.dispatchEvent('pointerenter', { bubbles: false, pointerType: 'mouse', clientX: 641, clientY: 400 });
+      assert.equal(await controls.isHidden(), true, '全屏内部元素的命中目标变化不能唤醒控制条');
+      await video.dispatchEvent('waiting'); assert.equal(await controls.isHidden(), true, '首帧后的缓冲不能唤醒隐藏的全屏控制条');
+      const bottom = await controls.evaluate(el => { const { left, width, bottom } = el.getBoundingClientRect(); return { x: left + width / 2, y: bottom - 4 }; });
+      await p.mouse.move(bottom.x, bottom.y); assert.equal(await controls.isVisible(), true, '直接移入隐藏控制条的位置会显示控制条');
+      await p.clock.fastForward(3001); assert.equal(await controls.isVisible(), true, '指针停在刚唤醒的控制条时不会消失');
+      await p.mouse.move(640, 400); await p.clock.fastForward(3001);
+      assert.equal(await controls.isHidden(), true, '离开控制条后即使缓冲也按闲置时间隐藏');
+      await video.dispatchEvent('canplay'); await video.dispatchEvent('playing');
+      assert.equal(await controls.isHidden(), true, '缓冲恢复时保持全屏控制条的鼠标显隐状态');
+      await p.mouse.move(645, 400);
+      await openPlaybackSubtitles(p);
+      await p.mouse.move(640, 400); await p.clock.fastForward(3001);
+      assert.equal(await p.locator('#player-subtitle-menu').isVisible(), true, '全屏字幕面板打开时控制条不会自动隐藏');
+      await p.getByRole('button', { name: '关闭字幕面板' }).click();
+      await p.clock.fastForward(3001);
+      assert.equal(await controls.isHidden(), true, '从字幕面板关闭后，鼠标已离开缩小的控制条，恢复自动隐藏');
+      if (fullscreenControlsOnly) return;
+      await p.mouse.move(645, 400);
       const controlBox = await controls.boundingBox();
       const points = [{ x: 640, y: 400, label: '长暂停后的中心画面' }, { x: 640, y: 5, label: '慢停止和慢启动后的上方黑边' }, { x: 640, y: controlBox.y + 8, label: '控件渐变padding空白' }, { x: 640, y: 400, label: '新清单迟到pause后的中心画面' }, { x: 640, y: 400, label: '新loadeddata迟到pause后的中心画面' }];
       assert.equal(await p.evaluate(point => Boolean(document.elementFromPoint(point.x, point.y)?.closest('button,input,select,label')), points[2]), false, '渐变空白坐标不命中交互控件');
@@ -1094,6 +1115,7 @@ try {
       await p.clock.fastForward(1600); assert.equal(await controls.isHidden(), true, '焦点在画面时键盘唤醒也在正常闲置后隐藏');
       await p.evaluate(() => document.exitFullscreen());
     });
+    if (fullscreenControlsOnly) return;
     await withCloudFixture(async open => {
       quarkMode = 'hls'; const { page: p } = await open(); await installRealHls(p);
       const video = await startCloudHls(p);
@@ -3725,6 +3747,7 @@ try {
   else if (process.argv.includes('--compatibility-pause-cycles-only')) await verifyOrdinaryCompatibilityPauseCycles();
   else if (process.argv.includes('--ad-skipping-only')) { app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map((id, index) => ({ id, name: ['第一源', '第二源'][index], api: `https://api.example.com/${id}`, enabled: true })) }); await verifyAdSkipping(); }
   else if (process.argv.includes('--fullscreen-controls-only')) await verifyNativeFullscreenControls();
+  else if (process.argv.includes('--fullscreen-compatibility-only')) { await verifyInteractionResume({ fullscreenControlsOnly: true }); console.log('PASS 真实HLS全屏兼容控制条的鼠标进出、缓冲和字幕面板'); }
   else if (process.argv.includes('--interaction-resume-only')) await verifyInteractionResume();
   else if (process.argv.includes('--playback-controls-only')) { await verifyNativeFullscreenControls(); await verifyInteractionResume(); await verifyFullFilmTimeline(); await verifyCompatibilityPauseRelease(); await verifyQuarkPlaybackQuality(); }
   else if (process.argv.includes('--danmaku-rows-only')) await verifyAutomaticDanmaku();
