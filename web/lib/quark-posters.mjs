@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { request as networkRequest, validateUrl } from './network.mjs';
+import { requestCatalogSource as networkRequest, validateUrl } from './network.mjs';
 import { isNetflixId } from './netflix-catalog.mjs';
 import { validQuarkTitleId } from './quark-catalog.mjs';
 

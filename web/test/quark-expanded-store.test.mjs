@@ -7,6 +7,7 @@ import { setImmediate } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { compareQuarkItems } from '../lib/catalog-filters.mjs';
 import { createQuarkExpandedStore } from '../lib/quark-expanded-store.mjs';
+import { normalizeExpandedTmdbMovie } from '../lib/netflix-catalog.mjs';
 
 const now = Date.UTC(2026, 11, 4);
 const movie = (id, extra = {}) => ({ id: `tmdb:movie:${id}`, title: `影片 ${id}`, type: 'movie', category: 'movie',
@@ -118,6 +119,30 @@ test('existing movies acquire a title index and keep searchable snapshots during
   existing.finish(1, movie(1, { title: '别名已修正' }), now + 1);
   assert.deepEqual(find('furious'), ['tmdb:movie:1']);
   assert.deepEqual(find('furious', {}, existing.watermark()), []);
+});
+
+test('alias enrichment preserves indexed data and schedules recent missing titles once', t => {
+  const open = fixture(t), store = open();
+  const raw = { id: 1, title: '火遮眼', original_title: '火遮眼', poster_path: '/movie.jpg', status: 'Released', release_date: '2026-06-12', popularity: 10,
+    production_countries: [{ iso_3166_1: 'HK' }], genres: [{ id: 28 }] };
+  const original = normalizeExpandedTmdbMovie(raw, now);
+  store.seed([{ id: 1, popularity: 10 }]);
+  store.finish(1, original, now - 1000);
+  store.finish(2, movie(2, { title: '旧片', originalTitle: '旧片' }), now - 1000);
+  store.finish(3, movie(3, { title: '新片', originalTitle: 'Newer Movie', year: '2026', releaseDate: '2026-06-12' }), now - 1000);
+  store.finish(4, movie(4, { title: '新片', originalTitle: '新片', aliases: ['New Movie'], year: '2026', releaseDate: '2026-06-12' }), now - 1000);
+  assert.equal(store.queueTitleAliasRefresh(), 1);
+  assert.deepEqual(store.pending(10), [1]);
+  assert.deepEqual(store.get(1), original);
+  const refreshed = normalizeExpandedTmdbMovie({ ...raw, translations: { translations: [
+    { iso_639_1: 'en', iso_3166_1: 'US', data: { title: 'The Furious' } },
+  ] } }, now);
+  store.finish(1, refreshed);
+  const reopened = open();
+  assert.equal(reopened.queueTitleAliasRefresh(), 0);
+  assert.deepEqual(reopened.pending(10), []);
+  assert.equal(reopened.status().checked, 4);
+  assert.deepEqual(reopened.page({ items: [], values: { search: 'thefurious' } }).items.map(item => item.id), ['tmdb:movie:1']);
 });
 
 test('mixed movie pages use existing sort and filters and suppress verified legacy overlaps', t => {

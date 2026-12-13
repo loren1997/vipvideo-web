@@ -1,7 +1,7 @@
 import { pipeline } from 'node:stream/promises';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { createGunzip } from 'node:zlib';
-import { catalogTransportIssue, request as networkRequest, readText } from './network.mjs';
+import { catalogTransportIssue, requestCatalogSource as networkRequest, readText } from './network.mjs';
 
 const DAY = 86400000;
 const HOUR = 3600000;
@@ -35,6 +35,7 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
   let updatedAt = accessToken ? store.meta(CHECKPOINT_AT) : undefined;
   let blockedUntil = accessToken ? Number(store.meta(RETRY_AT)) || 0 : 0;
   const trackChanges = !!accessToken && typeof store.requeue === 'function';
+  let refreshTitleAliases = !!accessToken && typeof store.queueTitleAliasRefresh === 'function';
   let cursor = trackChanges ? store.meta(CHANGE_CURSOR) : undefined;
   let exportAt = 0, changeAt = trackChanges ? 0 : Infinity, nextAt, timer, job;
   let started = false, pending = false, exportError = '', detailError = '', changeError = '';
@@ -181,6 +182,10 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
 
   async function tick() {
     const at = now();
+    if (refreshTitleAliases) {
+      store.queueTitleAliasRefresh(at);
+      refreshTitleAliases = false;
+    }
     if (at >= exportAt) await refreshExport(at);
     shutdown.signal.throwIfAborted();
     if (now() < blockedUntil) return Math.min(blockedUntil, exportAt);
@@ -194,7 +199,7 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
 
     let item, checkedAt, retryAt;
     try {
-      const raw = await readApi(id + '?language=zh-CN&append_to_response=keywords');
+      const raw = await readApi(id + '?language=zh-CN&append_to_response=keywords,translations,alternative_titles');
       if (raw !== null && raw.id !== id) throw new Error('影片标识不一致');
       checkedAt = now();
       item = raw === null ? null : normalizeMovie(raw, checkedAt) ?? null;

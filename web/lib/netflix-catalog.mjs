@@ -3,8 +3,8 @@ import { readFileSync, statSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkMovieProductionCountries } from './catalog-filters.mjs';
-import { catalogTransportIssue, request as networkRequest, readText } from './network.mjs';
+import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkMovieProductionCountries, quarkTitleKey } from './catalog-filters.mjs';
+import { catalogTransportIssue, requestCatalogSource as networkRequest, readText } from './network.mjs';
 
 const API = 'https://api.themoviedb.org/3/';
 const ATTRIBUTION = 'TMDB · JustWatch';
@@ -150,8 +150,20 @@ function episodesOf(kind, raw) {
 function describeItem(item, raw, episodes) {
   const overview = text(raw.overview, 1600), chinese = /\p{Script=Han}/u.test(overview);
   const imdbId = [raw.imdb_id, raw.external_ids?.imdb_id].find(value => typeof value === 'string' && /^tt\d{7,12}$/.test(value));
-  const translations = raw.translations?.translations;
-  const englishTitle = text(Array.isArray(translations) ? translations.find(row => row?.iso_639_1 === 'en' && row.iso_3166_1 === 'US')?.data?.title : '');
+  const translations = (Array.isArray(raw.translations?.translations) ? raw.translations.translations : []).slice(0, 200);
+  const titles = translations.map(row => text(row?.data?.title ?? row?.data?.name));
+  const englishTitle = titles[translations.findIndex((row, index) => row?.iso_639_1 === 'en' && row.iso_3166_1 === 'US' && titles[index])]
+    || titles[translations.findIndex((row, index) => row?.iso_639_1 === 'en' && titles[index])] || '';
+  const alternatives = (Array.isArray(raw.alternative_titles?.titles) ? raw.alternative_titles.titles : []).slice(0, 200);
+  const seen = new Set([quarkTitleKey(item.title), '']);
+  const aliases = [];
+  for (const title of [...item.aliases, englishTitle, ...alternatives.map(row => text(row?.title)), ...titles]) {
+    const key = quarkTitleKey(title);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    aliases.push(title);
+    if (aliases.length >= 24) break;
+  }
   const releaseYears = new Set();
   const releases = raw.release_dates?.results;
   if (Array.isArray(releases) && /^\d{4}$/.test(item.year)) for (const row of releases) {
@@ -160,7 +172,7 @@ function describeItem(item, raw, episodes) {
       if (value && [1, 2, 3, 4].includes(release.type) && Math.abs(Number(value) - Number(item.year)) <= 1) releaseYears.add(value);
     }
   }
-  return Object.assign(item, { description: chinese ? overview : '暂无中文剧情简介。', descriptionLanguage: chinese ? 'zh' : 'unavailable',
+  return Object.assign(item, { aliases, description: chinese ? overview : '暂无中文剧情简介。', descriptionLanguage: chinese ? 'zh' : 'unavailable',
     ...(imdbId ? { imdbId } : {}), ...(englishTitle ? { englishTitle } : {}),
     ...(releaseYears.size ? { subtitleYears: [...releaseYears].sort() } : {}),
     ...(!chinese && overview ? { originalDescription: overview } : {}), episodeCount: episodes.length,
@@ -469,7 +481,7 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
       if (detailJobs.size >= 8) throw failure('TMDB 影片详情正在排队，请稍后重试。', 503);
       const [, kind, externalId] = ID.exec(id);
       const pending = (async () => {
-        const raw = await fetchJson(`${kind}/${externalId}`, { language: 'zh-CN', append_to_response: kind === 'movie' ? 'translations,release_dates' : 'external_ids' });
+        const raw = await fetchJson(`${kind}/${externalId}`, { language: 'zh-CN', append_to_response: kind === 'movie' ? 'translations,alternative_titles,release_dates' : 'external_ids' });
         const summary = raw.id === Number(externalId) && summarize(raw, kind);
         if (!summary) throw failure('此 TMDB 条目不在夸克影院展示范围。', 404);
         const listed = visible()?.items.get(id);

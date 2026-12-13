@@ -6,6 +6,7 @@ import { isQuarkReleased, matchesQuarkCategory, normalizeQuarkCountry, quarkItem
 const PAGE_SIZE = 100, SCOPED_SORT_LIMIT = 4000;
 const COUNTRY_POLICY = 'tmdb-mixed-movie-production-country-v2';
 const SEARCH_CURSOR = 'title-search-rowid-v1';
+const TITLE_ALIAS_POLICY = 'tmdb-movie-title-aliases-v1';
 const sameId = 'legacy.tmdb_id=movies.movie_id';
 const sameTitle = `legacy.title_key<>'' AND legacy.title_key=movies.title_key AND legacy.hot_year=movies.hot_year
   AND (legacy.original_key='' OR movies.original_key='' OR legacy.original_key=movies.original_key)`;
@@ -101,6 +102,14 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
   const checked = db.prepare('UPDATE jobs SET checked_at=?, retry_at=?, refresh=? WHERE id=?');
   const defer = db.prepare('UPDATE jobs SET retry_at=? WHERE id=? AND (checked_at IS NULL OR refresh=1)');
   const requeue = db.prepare('UPDATE jobs SET refresh=1, retry_at=0 WHERE id=? AND checked_at<? AND refresh=0');
+  const requeueTitleAliases = db.prepare(`UPDATE jobs SET refresh=1, retry_at=0 WHERE id IN (
+    SELECT movies.movie_id FROM movies JOIN jobs ON jobs.id=movies.movie_id
+    WHERE movies.hidden_from IS NULL AND movies.hot_year>=? AND jobs.checked_at IS NOT NULL AND jobs.refresh=0
+      AND movies.title_key NOT GLOB '*[a-z]*' AND movies.original_key NOT GLOB '*[a-z]*'
+      AND COALESCE(movies.payload->>'englishTitle', '')=''
+      AND NOT EXISTS (SELECT 1 FROM json_each(movies.payload, '$.aliases') WHERE lower(value) GLOB '*[a-z]*')
+    ORDER BY jobs.popularity DESC, movies.premiere, movies.movie_id LIMIT 300
+  )`);
   const current = db.prepare('SELECT payload FROM movies WHERE movie_id=? AND hidden_from IS NULL');
   const retire = db.prepare('UPDATE movies SET hidden_from=? WHERE movie_id=? AND hidden_from IS NULL');
   const insertMovie = db.prepare('INSERT INTO movies VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
@@ -223,6 +232,15 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
         let refreshed = 0;
         for (const id of ids) if (validId(id)) refreshed += requeue.run(id, changedBefore).changes;
         return refreshed;
+      });
+    },
+    queueTitleAliasRefresh(at = now()) {
+      if (readMeta.get(TITLE_ALIAS_POLICY)) return 0;
+      const recentYear = String(new Date(at).getUTCFullYear() - 1);
+      return transaction(() => {
+        const { changes } = requeueTitleAliases.run(recentYear);
+        writeMeta.run(TITLE_ALIAS_POLICY, '1');
+        return changes;
       });
     },
     finish(id, item, checkedAt = now(), retryAt = 0) {

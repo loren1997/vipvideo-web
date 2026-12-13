@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { catalogTransportIssue, request as networkRequest, readText } from './network.mjs';
+import { catalogTransportIssue, requestCatalogSource as networkRequest, readText } from './network.mjs';
 import { catalogLanguage, catalogPopularity, catalogSeason, compareQuarkItems, isQuarkReleased, knownMotionComicSeries, matchesQuarkCategory, matchesQuarkCountry, matchesQuarkGenre, MOTION_COMIC_SEEDS, motionComicSeriesKey, motionComicTags, motionComicTitle, normalizeCountries, normalizeQuarkCountry, normalizeQuarkSourceGenres, QUARK_COUNTRIES, quarkGenreAvailable, quarkGenreFacets, quarkItemOrder, quarkTitleKey, quarkTitleNames, shortDramaGenre } from './catalog-filters.mjs';
 import { isNetflixId, NETFLIX_GENRES } from './netflix-catalog.mjs';
 

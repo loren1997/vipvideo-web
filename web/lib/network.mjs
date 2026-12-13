@@ -10,6 +10,7 @@ function failure(message, status = 502, cause) {
 const sourceTimeout = (stage, transportStage = stage, connectionAttempts = 0) => Object.assign(failure(stage === 'body' ? '影视源读取超时' : '影视源请求超时'), { code: 'MEDIA_SOURCE_TIMEOUT', stage, transportStage, connectionAttempts });
 
 export function catalogTransportIssue(error) {
+  if (error.code === 'CATALOG_DNS_PUBLIC_UNAVAILABLE') return '域名未能通过系统或备用 DNS 解析到公网地址';
   if (error.code === 'MEDIA_SOURCE_TIMEOUT') {
     return ({ dns: 'DNS 查询超时', connect: '连接超时', tls: 'TLS 握手超时', queued: '连接排队超时', headers: '等待响应超时', body: '读取响应超时' })[error.transportStage] || '请求超时';
   }
@@ -165,6 +166,63 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
 }
 
 export const request = createRequest();
+
+const CATALOG_DNS_HOSTS = new Set([
+  'm.douban.com', 'img1.doubanio.com', 'img2.doubanio.com', 'img3.doubanio.com', 'img5.doubanio.com', 'img9.doubanio.com',
+  'api.themoviedb.org', 'files.tmdb.org', 'image.tmdb.org',
+]);
+const EMPTY_DNS_ERRORS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']);
+
+export function createCatalogSourceRequest({ lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}) {
+  const cache = new Map(), flights = new Map();
+
+  async function resolvePublic(hostname) {
+    const cached = cache.get(hostname);
+    if (cached?.until > now()) return cached.records;
+    if (!flights.has(hostname)) {
+      const query = new URLSearchParams({ name: hostname, type: 'A' });
+      const signal = AbortSignal.timeout(2200);
+      const flight = (async () => {
+        let response, records = [], ttl = 30;
+        try {
+          // The literal resolver address avoids another lookup through the same NAS DNS.
+          response = await dohRequest(`https://1.1.1.1/dns-query?${query}`, {
+            headers: { accept: 'application/dns-json' }, followRedirects: false, timeout: 2200, signal,
+          });
+          if (response.statusCode === 200) {
+            const answer = JSON.parse(await readText(response, 16 * 1024));
+            if (answer.Status === 0 && Array.isArray(answer.Answer)) {
+              const addresses = answer.Answer.filter(row => row?.type === 1 && isIP(row.data) === 4 && isPublicAddress(row.data));
+              records = addresses.map(row => ({ address: row.data, family: 4 }));
+              for (const row of addresses) if (Number.isInteger(row.TTL) && row.TTL >= 0) ttl = Math.min(ttl, row.TTL);
+            }
+          }
+        } catch { /* Preserve the explicit public DNS failure at the catalog boundary. */ }
+        finally { response?.destroy(); }
+        cache.set(hostname, { records, until: now() + ttl * 1000 });
+        return records;
+      })().finally(() => flights.delete(hostname));
+      flights.set(hostname, flight);
+    }
+    return flights.get(hostname);
+  }
+
+  return createRequest({ httpRequest, httpsRequest, async lookup(hostname, options) {
+    const known = CATALOG_DNS_HOSTS.has(hostname);
+    let records;
+    try { records = await lookup(hostname, options); }
+    catch (error) {
+      if (!known || !EMPTY_DNS_ERRORS.has(error.code)) throw error;
+      records = [];
+    }
+    if (!known || records.some(record => isPublicAddress(record.address))) return records;
+    const publicRecords = await resolvePublic(hostname);
+    if (publicRecords.length) return publicRecords;
+    throw Object.assign(failure('目录域名未能通过系统或备用 DNS 解析到公网地址', 403), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE' });
+  } });
+}
+
+export const requestCatalogSource = createCatalogSourceRequest();
 
 export async function readBuffer(response, maxBytes = 4 * 1024 * 1024) {
   const encoding = String(response.headers?.['content-encoding'] || 'identity').toLowerCase();

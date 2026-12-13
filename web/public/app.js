@@ -3421,8 +3421,8 @@ function quarkCatalogStatusPanel() {
     if (!data) return;
     const douban = data.douban || {}, netflix = data.netflix || {};
     const categories = Object.entries(quarkCategories);
-    const ready = categories.filter(([key]) => douban.categories?.[key]?.state === 'ready' || douban.categories?.[key]?.updatedAt).length;
-    const schedule = [douban.syncing && '正在收录', `已就绪 ${ready}/${categories.length} 个分类`, douban.nextAt && `下次检查 ${formatDate(douban.nextAt)}`];
+    const available = categories.filter(([key]) => douban.categories?.[key]?.state === 'ready' || douban.categories?.[key]?.updatedAt).length;
+    const schedule = [douban.syncing && '正在收录', `本地可浏览 ${available}/${categories.length} 个分类`, douban.nextAt && `下次检查 ${formatDate(douban.nextAt)}`];
     status.append(node('h3', '豆瓣目录'), node('p', schedule.filter(Boolean).join(' · '), 'maintenance-summary'),
       node('p', '分类数量包含本地所有来源，状态与检查时间对应豆瓣目录。', 'maintenance-summary'));
     const list = node('ul', undefined, 'maintenance-list quark-status-list');

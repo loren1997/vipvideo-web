@@ -49,7 +49,7 @@ function fixture(handler, { at = TODAY, exportDay, existing = [], normalizeMovie
       assert.equal(options.headers.authorization, 'Bearer ' + TOKEN);
       if (!url.pathname.endsWith('/changes')) {
         assert.equal(url.searchParams.get('language'), 'zh-CN');
-        assert.equal(url.searchParams.get('append_to_response'), 'keywords');
+        assert.deepEqual(url.searchParams.get('append_to_response').split(','), ['keywords', 'translations', 'alternative_titles']);
       }
     }
     return handler(url, options);
@@ -180,6 +180,22 @@ test('the completed-day movie changes cursor resumes the next page and hands off
   await restored.start();
   assert.deepEqual(f.store.meta(CHANGE_CURSOR), { day: '2026-12-04', page: 1 });
   assert.deepEqual(requeued, [{ ids: [1], before: TODAY }, { ids: [2], before: TODAY }]);
+});
+
+test('the importer queues old titles for alias enrichment only once per worker', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(url => response(url, 404), { exportDay: '2026-12-04' });
+  const refreshes = [];
+  f.store.queueTitleAliasRefresh = when => refreshes.push(when);
+  f.store.seed([{ id: 1, popularity: 1 }, { id: 2, popularity: 2 }]);
+  const worker = f.create(TOKEN);
+  t.after(() => worker.stop());
+  await worker.start();
+  f.setTime(TODAY + 500);
+  t.mock.timers.tick(500);
+  await worker.start();
+  assert.deepEqual(refreshes, [TODAY]);
+  assert.equal(f.requests.length, 2);
 });
 
 test('stopping an in-flight detail request leaves its ID available after restart', async t => {

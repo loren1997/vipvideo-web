@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import http from 'node:http';
-import { createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
+import { catalogTransportIssue, createCatalogSourceRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
 
 function response(body = '', statusCode = 200, headers = {}) {
   return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers });
@@ -26,6 +26,75 @@ function transport(routes, calls) {
     return outgoing;
   };
 }
+
+test('catalog DNS recovers from fake IPs with one bounded, credential-free request to the public resolver', async () => {
+  const url = 'https://api.themoviedb.org/3/movie/1';
+  let clock = 1000, addresses = [{ address: '198.18.1.1', family: 4 }];
+  const resolutions = [], connections = [];
+  const request = createCatalogSourceRequest({ now: () => clock, lookup: async () => addresses,
+    dohRequest: async (uri, options) => {
+      resolutions.push(uri);
+      assert.equal(options.followRedirects, false);
+      assert.equal(options.timeout, 2200);
+      assert.deepEqual(options.headers, { accept: 'application/dns-json' });
+      return response(JSON.stringify({ Status: 0, Answer: [
+        { type: 5, data: 'cdn.example.', TTL: 60 },
+        { type: 1, data: '192.168.66.33', TTL: 60 },
+        { type: 1, data: '203.0.113.3', TTL: 60 },
+        { type: 1, data: '8.8.4.4', TTL: 5 },
+      ] }));
+    }, httpsRequest: transport({ [url]: () => response('ok') }, connections) });
+  const read = async () => readText(await request(url, { headers: { Authorization: 'Bearer fixture' } }));
+  assert.deepEqual(await Promise.all([read(), read()]), ['ok', 'ok']);
+  assert.deepEqual(resolutions, ['https://1.1.1.1/dns-query?name=api.themoviedb.org&type=A']);
+  for (const attempt of connections) {
+    assert.deepEqual(attempt.addresses, [{ address: '8.8.4.4', family: 4 }]);
+    assert.equal(attempt.options.headers.Authorization, 'Bearer fixture');
+  }
+  await read(); assert.equal(resolutions.length, 1);
+  clock += 5001;
+  await read(); assert.equal(resolutions.length, 2);
+  addresses = [{ address: '8.8.8.8', family: 4 }];
+  await read(); assert.equal(resolutions.length, 2);
+  assert.deepEqual(connections.at(-1).addresses, addresses);
+});
+
+test('catalog DNS never sends unexpected names to the resolver or connects to its private answers', async () => {
+  let clock = 1000, checked = 0;
+  const request = createCatalogSourceRequest({ now: () => clock,
+    lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    dohRequest: async () => { checked++; return response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '127.0.0.1' }] })); },
+    httpsRequest: () => assert.fail('Catalog transport must not connect to unverified addresses'),
+  });
+  await assert.rejects(request('https://image.tmdb.org.example/private'), { status: 403 });
+  assert.equal(checked, 0);
+  const fail = () => assert.rejects(request('https://m.douban.com/'), error => {
+    assert.equal(error.status, 403);
+    assert.equal(error.code, 'CATALOG_DNS_PUBLIC_UNAVAILABLE');
+    assert.match(catalogTransportIssue(error), /备用 DNS/);
+    return true;
+  });
+  await fail(); await fail(); assert.equal(checked, 1);
+  clock += 30_001;
+  await fail(); assert.equal(checked, 2);
+});
+
+test('catalog DNS retries missing answers only for fixed providers and leaves other DNS failures intact', async () => {
+  let code, resolutions = 0;
+  const url = 'https://files.tmdb.org/p/exports/catalog.json.gz';
+  const request = createCatalogSourceRequest({ lookup: async () => { throw Object.assign(new Error('DNS lookup failed'), { code }); },
+    dohRequest: async () => {
+      resolutions++;
+      return response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '8.8.4.4', TTL: 0 }] }));
+    }, httpsRequest: transport({ [url]: () => response('ok') }, []) });
+  for (code of ['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']) assert.equal(await readText(await request(url)), 'ok');
+  assert.equal(resolutions, 3);
+  code = 'ENOTFOUND';
+  await assert.rejects(request('https://unknown.example/'), error => error.cause?.code === code);
+  code = 'EACCES';
+  await assert.rejects(request(url), error => error.cause?.code === code);
+  assert.equal(resolutions, 3);
+});
 
 test('address fallback uses at most two distinct public candidates and isolates changed DNS sets', async () => {
   let records = [{ address: '127.0.0.1', family: 4 }, { address: '8.8.8.8', family: 4 }, { address: '8.8.8.8', family: 4 }, { address: '1.1.1.1', family: 4 }, { address: '9.9.9.9', family: 4 }];

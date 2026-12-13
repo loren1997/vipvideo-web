@@ -42,6 +42,21 @@ test('mixed TMDB movie credits use origin evidence for a Chinese region', () => 
   assert.deepEqual(normalizeExpandedTmdbMovie({ ...movie, origin_country: [], production_countries: countries(['TW']) }, NOW).countries, ['中国台湾']);
 });
 
+test('expanded movies retain official titles in other languages alongside the original title', () => {
+  const item = normalizeExpandedTmdbMovie({ ...movie,
+    title: '火遮眼', original_title: '火遮眼',
+    translations: { translations: [
+      { iso_639_1: 'en', iso_3166_1: 'US', data: { title: '' } },
+      { iso_639_1: 'en', iso_3166_1: 'GB', data: { title: 'The Furious' } },
+      { iso_639_1: 'fr', iso_3166_1: 'FR', data: { title: 'Furieux' } },
+    ] },
+    alternative_titles: { titles: [{ title: 'Huo Zhe Yan' }, { title: '  THE FURIOUS  ' }, { title: '火遮眼' }] },
+  }, NOW);
+  assert.equal(item.originalTitle, '火遮眼');
+  assert.equal(item.englishTitle, 'The Furious');
+  assert.deepEqual(item.aliases, ['The Furious', 'Huo Zhe Yan', 'Furieux']);
+});
+
 test('expanded movies require released feature metadata and reject excluded content', () => {
   const cases = {
     adult: { adult: true }, video: { video: true }, shortRuntime: { runtime: 44 },
