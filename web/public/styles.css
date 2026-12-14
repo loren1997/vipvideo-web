@@ -361,8 +361,9 @@ html[data-tv="true"] .quark-saved-file strong { font-size:20px; }
 .player-film-controls label input[type=range] { width:110px; min-width:0; accent-color:var(--accent); }
 .player-frame:fullscreen { display:flex; flex-direction:column; width:100%; height:100%; background:#000; }
 .player-frame:fullscreen > .player-surface { flex:1; min-height:0; aspect-ratio:auto; border:0; border-radius:0; }
-.player-frame:fullscreen > .player-surface video { object-fit:contain; }
-.player-frame:fullscreen > .player-film-controls { border-radius:0; }
+/* Keep fullscreen mouse input on the player surface, even over native video. */
+.player-frame:fullscreen > .player-surface video { object-fit:contain; pointer-events:none; }
+.player-frame:fullscreen > .player-film-controls { position:fixed; border-radius:0; transform:translateZ(0); }
 @media(max-width:640px) { html:not([data-tv="true"]) .player-film-controls { padding:20px 10px 6px; } html:not([data-tv="true"]) .player-film-controls .player-clock { padding:0; } }
 html[data-tv="true"] { font-size:20px; scroll-padding:32px; }
 html[data-tv="true"] :focus { outline:4px solid var(--accent); outline-offset:5px; box-shadow:0 0 0 9px #62dcc833; }

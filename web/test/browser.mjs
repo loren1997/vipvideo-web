@@ -930,11 +930,13 @@ try {
       assert.ok(boundary.enter >= 1 && boundary.leave >= 1, `必须收到真实鼠标进出事件 ${JSON.stringify(boundary)}`);
       await p.evaluate(() => window.dispatchEvent(new Event('blur'))); await waitPanel(false, '窗口失焦隐藏播放中的控件');
       await p.mouse.move(650, 310); await waitPanel(true, '失焦后鼠标活动重新唤醒控件');
-      await video.click(); await until(() => video.evaluate(v => v.paused), '单击画面暂停');
+      const fullscreenSurface = frame.locator('.player-surface');
+      await fullscreenSurface.click(); await until(() => video.evaluate(v => v.paused), '单击画面暂停');
+      assert.ok(await video.evaluate(v => v === document.activeElement), '全屏画面接管鼠标后仍可用键盘控制视频');
       assert.equal(await p.getByRole('button', { name: '播放', exact: true }).isEnabled(), true, '画面暂停后播放按钮不能变灰');
       await p.waitForTimeout(3500); assert.equal(await controls.isHidden(), true, '全屏暂停时鼠标静止也隐藏控件');
       await p.mouse.move(645, 300); await waitPanel(true, '暂停时移动鼠标也立即显示控件');
-      await p.mouse.move(640, 300); await video.click(); await until(() => video.evaluate(v => !v.paused), '再次单击画面继续播放');
+      await p.mouse.move(640, 300); await fullscreenSurface.click(); await until(() => video.evaluate(v => !v.paused), '再次单击画面继续播放');
       await p.getByRole('button', { name: '暂停', exact: true }).click();
       assert.equal(await video.evaluate(v => v.paused), true, '按钮点击只暂停一次，不能冒泡触发继续播放');
       assert.equal(await p.getByRole('button', { name: '播放', exact: true }).isEnabled(), true);
@@ -1019,6 +1021,16 @@ try {
         assert.equal(await p.evaluate(() => devicePixelRatio), 1.5);
       }
       await installRealHls(p);
+      // Model a video-specific mouse handler installed before the player. Real
+      // pointer input should still reach the fullscreen player's own surface.
+      await p.evaluate(() => {
+        const consume = event => {
+          if (window.consumeVideoMotion && event.target instanceof HTMLVideoElement) event.stopImmediatePropagation();
+        };
+        for (const name of ['pointermove', 'mousemove', 'pointerenter', 'mouseenter', 'pointerover', 'mouseover']) {
+          window.addEventListener(name, consume, true);
+        }
+      });
       const video = await startCloudHls(p), frame = p.locator('.player-frame');
       await frame.evaluate(el => { el.requestFullscreen = () => Promise.reject(new TypeError('Permissions check failed')); });
       await p.getByRole('button', { name: '全屏', exact: true }).click();
@@ -1029,6 +1041,20 @@ try {
       await until(() => frame.evaluate(el => document.fullscreenElement === el), '真实兼容视频进入全屏');
       const controls = p.locator('#full-film-controls');
       await p.mouse.move(640, 400); await until(() => controls.isHidden(), '真实播放闲置隐藏控件');
+      await p.evaluate(() => { window.consumeVideoMotion = true; });
+      await p.mouse.move(641, 400);
+      const hitPlayButton = () => controls.evaluate(el => {
+        const play = el.querySelector('.player-toolbar button');
+        const rect = play.getBoundingClientRect();
+        const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        return getComputedStyle(el).visibility === 'visible' && getComputedStyle(el).opacity === '1' && play.contains(target);
+      });
+      assert.ok(await hitPlayButton(), '视频层收不到移动事件时，全屏画面轻移一像素也能显示并点到播放按钮');
+      await p.evaluate(() => { window.consumeVideoMotion = false; });
+      await frame.dispatchEvent('pointerleave', { pointerType: 'mouse', clientX: 641, clientY: 400 });
+      await frame.dispatchEvent('mouseleave', { clientX: 641, clientY: 400 });
+      assert.ok(await hitPlayButton(), '全屏移动后迟到的离开事件不能立刻隐藏控件');
+      await until(() => controls.isHidden(), '离开事件不阻止静止三秒后隐藏');
       const revealed = await frame.evaluate(el => {
         el.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 640, clientY: 400 }));
         return { opacity: getComputedStyle(document.querySelector('#full-film-controls')).opacity, hidden: el.classList.contains('player-controls-idle') };
@@ -1046,7 +1072,7 @@ try {
         window.interactionBoundary = { enter: 0, leave: 0 };
         for (const [event, key] of [['pointerenter', 'enter'], ['pointerleave', 'leave']]) el.addEventListener(event, e => { if (e.isTrusted) window.interactionBoundary[key]++; });
       });
-      await p.mouse.move(-10, -10); await until(() => controls.isHidden(), '真实兼容视频鼠标移出视口立即隐藏控件');
+      await p.mouse.move(-10, -10); await until(() => controls.isHidden(), '真实兼容视频鼠标移出视口后按闲置时间隐藏控件');
       const outside = await video.evaluate(v => {
         v.dispatchEvent(new Event('canplay')); v.dispatchEvent(new Event('playing'));
         return { idle: document.querySelector('.player-frame').classList.contains('player-controls-idle'), opacity: getComputedStyle(document.querySelector('#full-film-controls')).opacity };
@@ -1062,6 +1088,11 @@ try {
       await p.clock.install();
       await p.mouse.move(641, 400); await p.clock.fastForward(3001);
       assert.equal(await controls.isHidden(), true, '真实全屏兼容播放闲置时隐藏控制条');
+      await frame.dispatchEvent('mousemove', { clientX: viewport.width - 1, clientY: viewport.height });
+      assert.ok(await hitPlayButton(), '全屏底边坐标经缩放取整仍能唤醒控件');
+      await p.clock.fastForward(3001);
+      await p.mouse.move(641, 400);
+      await p.clock.fastForward(3001);
       await video.dispatchEvent('pointerenter', { bubbles: false, pointerType: 'mouse', clientX: 641, clientY: 400 });
       assert.equal(await controls.isHidden(), true, '全屏内部元素的命中目标变化不能唤醒控制条');
       await video.dispatchEvent('pointerenter', { bubbles: false, pointerType: 'mouse', clientX: 645, clientY: 405 });
@@ -1095,6 +1126,10 @@ try {
       await p.mouse.up();
       await p.clock.fastForward(3100);
       assert.equal(await controls.isHidden(), true, '松开滑块后停在原地也会隐藏');
+      await p.mouse.move(644, 401);
+      await controls.getByLabel('播放速度').dispatchEvent('pointerdown', { pointerType: 'mouse', pointerId: 12 });
+      await p.clock.fastForward(3100);
+      assert.equal(await controls.isHidden(), true, '原生下拉框未向页面发出 pointerup 也能恢复闲置隐藏');
       await p.mouse.move(640, 400); await p.clock.fastForward(3001);
       assert.equal(await controls.isHidden(), true, '离开控制条后即使缓冲也按闲置时间隐藏');
       await video.dispatchEvent('canplay'); await video.dispatchEvent('playing');
@@ -2833,15 +2868,16 @@ try {
         await p.clock.fastForward(3001); await hidden('全屏鼠标点击后静止在按钮上也隐藏控制条');
         await p.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
         await p.clock.fastForward(3001); await hidden('离开控件后鼠标点击留下的焦点不能永久阻止隐藏');
-        await video.click(); await until(() => video.evaluate(v => v.paused), '兼容全屏单击画面暂停'); await shown('暂停立即显示兼容控件');
+        const fullscreenSurface = frame.locator('.player-surface');
+        await fullscreenSurface.click(); await until(() => video.evaluate(v => v.paused), '兼容全屏单击画面暂停'); await shown('暂停立即显示兼容控件');
         assert.equal(await p.getByRole('button', { name: '播放', exact: true }).isEnabled(), true, '兼容暂停后播放按钮可用');
         await p.clock.fastForward(5000); await hidden('全屏暂停后鼠标静止隐藏控制条');
         await p.mouse.move(box.x + box.width / 2 + 2, box.y + box.height / 3); await shown('全屏暂停后移动唤醒');
         await p.getByRole('button', { name: '取消静音', exact: true }).click();
         assert.equal(await video.evaluate(v => v.paused), true, '暂停中取消静音不能误恢复');
         await p.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
-        await video.click(); await until(() => video.evaluate(v => !v.paused), '兼容全屏再次单击画面恢复');
-        await video.click(); await until(() => video.evaluate(v => v.paused), '重复画面暂停不触发双次切换');
+        await fullscreenSurface.click(); await until(() => video.evaluate(v => !v.paused), '兼容全屏再次单击画面恢复');
+        await fullscreenSurface.click(); await until(() => video.evaluate(v => v.paused), '重复画面暂停不触发双次切换');
         await playControl(true);
         await p.clock.fastForward(3001); await hidden('键盘激活播放后仍按闲置时间隐藏');
         await video.evaluate(v => v.pause());
@@ -2884,7 +2920,7 @@ try {
       let fullscreenEvents = await p.evaluate(() => window.filmFullscreenCount);
       await p.getByRole('button', { name: '全屏', exact: true }).focus(); await p.keyboard.press('Enter');
       await until(() => p.evaluate(before => window.filmFullscreenCount > before && document.fullscreenElement?.classList.contains('player-frame'), fullscreenEvents), '键盘Enter激活后收到真实fullscreenchange');
-      await video.hover({ position: { x: 100, y: 100 } });
+      await frame.locator('.player-surface').hover({ position: { x: 100, y: 100 } });
       await p.clock.fastForward(3001); await hidden('键盘激活全屏后仍按闲置时间隐藏');
       fullscreenEvents = await p.evaluate(() => window.filmFullscreenCount);
       await p.evaluate(() => document.exitFullscreen());
@@ -3055,7 +3091,8 @@ try {
       if (tv) { await p.keyboard.press('ArrowUp'); await p.keyboard.press('Enter'); } else await quality.selectOption('q0');
       try { await until(() => video.evaluate(v => v.currentSrc.includes('token=q0') && v.readyState >= 2 && !v.seeking && !v.paused && v.currentTime >= 4).catch(() => false), '官方MP4切档保留实际位置并继续播放'); }
       catch (error) { console.error('官方切档诊断', { errors: errors.slice(-5), media: await p.evaluate(() => ({ events: window.qualityEvents, note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, duration: window.qualityVideo.duration, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }
-      await video.hover({ position: { x: 100, y: 100 } }); await video.evaluate(v => v.focus()); await p.keyboard.press('Shift'); await p.clock.fastForward(4000); assert.equal(await quality.isVisible(), false, '官方全屏播放闲置时隐藏画质控件'); await video.hover({ position: { x: 120, y: 100 } }); await quality.waitFor();
+      const fullscreenSurface = p.locator('.player-frame .player-surface');
+      await fullscreenSurface.hover({ position: { x: 100, y: 100 } }); await video.evaluate(v => v.focus()); await p.keyboard.press('Shift'); await p.clock.fastForward(4000); assert.equal(await quality.isVisible(), false, '官方全屏播放闲置时隐藏画质控件'); await fullscreenSurface.hover({ position: { x: 120, y: 100 } }); await quality.waitFor();
       assert.equal(await video.evaluate(v => v === window.qualityVideo), true, '切档保留同一播放器及全屏'); assert.equal(await p.evaluate(() => Boolean(document.fullscreenElement)), true);
       const subtitlePanel = await openPlaybackSubtitles(p);
       assert.equal(await subtitleChoice(subtitlePanel, 'quality.srt').getAttribute('aria-pressed'), 'true');

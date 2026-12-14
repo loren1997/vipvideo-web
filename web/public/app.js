@@ -3227,7 +3227,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     frame.classList.remove('player-controls-idle');
     scheduleControls();
   };
-  const refreshControls = () => { if (pointerInside === false && !keyboardControls && canHideControls()) hideControls(); else showControls(); };
+  const refreshControls = () => { if (!isFullscreen() && pointerInside === false && !keyboardControls && canHideControls()) hideControls(); else showControls(); };
   const releaseControls = event => {
     if (controlsPointer !== event.pointerId) return;
     controlsPointer = null; showControls(false);
@@ -3249,7 +3249,8 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   };
   const onPointerMove = event => {
     if (isFullscreen()) {
-      if (event.clientX < 0 || event.clientY < 0 || event.clientX >= innerWidth || event.clientY >= innerHeight) return;
+      // At fractional zoom the right/bottom pixel can round to the viewport size.
+      if (event.clientX < 0 || event.clientY < 0 || event.clientX > innerWidth || event.clientY > innerHeight) return;
       // Native dropdowns can consume the pointerup that ended an interaction.
       if (event.buttons === 0 && event.pointerType !== 'touch') controlsPointer = null;
     } else if (!(event.target instanceof Node) || !frame.contains(event.target)) return;
@@ -3259,24 +3260,34 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   for (const event of ['pointerenter', 'mouseenter']) frame.addEventListener(event, pointerActivity, { ...controlOptions, capture: true });
   frame.addEventListener('focus', () => showControls(), controlOptions);
   window.addEventListener('focus', () => showControls(), controlOptions);
-  for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, () => { pointerInside = false; controlsHovered = false; hideControls(); }, controlOptions);
+  for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, () => {
+    pointerInside = false; controlsHovered = false;
+    // Fullscreen browser UI can take the pointer immediately after a move.
+    // Keep the existing idle deadline instead of undoing that move.
+    if (!isFullscreen()) hideControls();
+  }, controlOptions);
   filmControls.addEventListener('pointerleave', () => {
     if (isFullscreen()) return;
     controlsHovered = false; scheduleControls();
   }, controlOptions);
   frame.addEventListener('pointerdown', event => {
-    if (filmControls.contains(event.target)) controlsPointer = event.pointerId;
+    if (filmControls.contains(event.target) && !(isFullscreen() && event.target.closest('select'))) controlsPointer = event.pointerId;
     pointerActivity(event);
   }, controlOptions);
   frame.addEventListener('click', event => {
     if (event.button !== 0 || !(event.target instanceof Element) || event.target.closest('button,a,input,select,textarea,label,summary,.player-subtitles,[role=button],[role=slider]')) return;
+    if (isFullscreen() && event.target === surface) video.focus({ preventScroll: true });
     const resume = playbackPaused(current);
     togglePlayback(); showControls(false);
     clearTimeout(feedbackTimer); actionFeedback.dataset.action = resume ? 'play' : 'pause'; actionFeedback.textContent = resume ? '▶' : 'Ⅱ'; actionFeedback.setAttribute('aria-label', resume ? '继续播放' : '暂停播放'); actionFeedback.hidden = false;
     feedbackTimer = setTimeout(() => { actionFeedback.hidden = true; }, 800);
   }, controlOptions);
   for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) window.addEventListener(event, releaseControls, controlOptions);
-  window.addEventListener('blur', () => { pointerInside = false; controlsPointer = null; controlsHovered = false; keyboardControls = false; hideControls(); }, controlOptions);
+  window.addEventListener('blur', () => {
+    pointerInside = false; controlsPointer = null; controlsHovered = false; keyboardControls = false;
+    if (!isFullscreen()) hideControls();
+    else if (!frame.classList.contains('player-controls-idle')) scheduleControls();
+  }, controlOptions);
   filmControls.addEventListener('focusin', () => showControls(), controlOptions);
   filmControls.addEventListener('focusout', scheduleControls, controlOptions);
   filmControls.addEventListener('click', () => showControls(false), controlOptions);
