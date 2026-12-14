@@ -55,31 +55,47 @@ function candidate(value) {
   return url.href;
 }
 function share(value, password = '') {
+  if (typeof value !== 'string' || value.length > 2048) return;
   try {
     const url = validateUrl(value);
     if (url.protocol !== 'https:' || url.hostname !== 'pan.quark.cn' || url.port || !/^\/s\/[a-z0-9]{6,32}\/?$/i.test(url.pathname)) return;
+    // validateUrl strips fragments for HTTP. Quark's fragment selects a folder,
+    // so a malformed one must never silently broaden a search to the root.
+    const hash = new URL(value).hash;
+    const scope = hash ? /^#\/list\/share\/(0|[a-f0-9]{32})\/?$/i.exec(hash) : undefined;
+    if (hash && !scope) return;
+    const folder = scope?.[1].toLowerCase();
     const pwd = password || url.searchParams.get('pwd') || '';
     if (typeof pwd !== 'string' || !/^[A-Za-z0-9]{0,16}$/.test(pwd)) return;
-    return { url: url.origin + url.pathname.replace(/\/$/, '') + (pwd ? '?pwd=' + encodeURIComponent(pwd) : ''), ...(pwd ? { password: pwd } : {}) };
+    const suffix = folder && folder !== '0' ? '#/list/share/' + folder : '';
+    return { url: url.origin + url.pathname.replace(/\/$/, '') + (pwd ? '?pwd=' + encodeURIComponent(pwd) : '') + suffix, ...(pwd ? { password: pwd } : {}) };
   } catch { return; }
+}
+function sharePath(value) {
+  const url = new URL(value);
+  return url.pathname + url.hash;
 }
 function shareIdentity(value) {
-  if (typeof value !== 'string' || value.length > 2048) return;
-  try {
-    const url = new URL(value), parsed = share(value);
-    const scope = url.hash ? /^#\/list\/share\/(0|[a-f0-9]{32})\/?$/i.exec(url.hash) : undefined;
-    if (!parsed || url.hash && !scope) return;
-    const folder = scope?.[1].toLowerCase();
-    return new URL(parsed.url).pathname + (folder && folder !== '0' ? '#/list/share/' + folder : '');
-  } catch { return; }
+  const parsed = share(value);
+  return parsed && sharePath(parsed.url);
 }
-function knownSharePaths(values) {
-  const paths = new Set();
+function knownSharePaths(values, codeDates) {
+  const paths = new Map();
   for (const value of (Array.isArray(values) ? values : []).slice(0, 128)) {
     const key = shareIdentity(value);
-    if (key) paths.add(key);
+    if (!key) continue;
+    // Hints never contain the password itself. A missing code is -1, an
+    // undated code is 0. Path-only callers retain exact deduplication.
+    const date = codeDates instanceof Map ? codeDates.get(key) : undefined;
+    paths.set(key, Number.isSafeInteger(date) && date >= -1 ? date : Infinity);
   }
-  return paths;
+  return {
+    includeCodeDates: codeDates instanceof Map,
+    has(row) {
+      const date = paths.get(sharePath(row.url));
+      return date !== undefined && (!row.password || (row[passwordDate] ?? row.publishedAt ?? 0) <= date);
+    },
+  };
 }
 function timestamp(value, at = Date.now()) {
   const parsed = typeof value === 'number' && value > 9999 ? value < 1e12 ? value * 1000 : value : typeof value === 'string' && value.length <= 100 && /^(?:\d{4}-\d{2}-\d{2}(?:[T\s]|$)|(?:[A-Za-z]{3},?\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}(?:\s|$))/.test(value) ? Date.parse(value) : NaN;
@@ -87,10 +103,9 @@ function timestamp(value, at = Date.now()) {
 }
 // A newer post without a code must not make an older code appear newer.
 const passwordDate = Symbol('passwordDate');
-function mergeShare(rows, row) {
-  const link = share(row.url, row.password || ''); if (!link) return;
+function mergeShare(rows, row, link) {
   row = { ...row, ...link };
-  const key = new URL(row.url).pathname, previous = rows.get(key);
+  const key = sharePath(row.url), previous = rows.get(key);
   const codeDate = row[passwordDate] ?? row.publishedAt ?? 0, previousCodeDate = previous?.[passwordDate] ?? previous?.publishedAt ?? 0;
   const replace = !previous || row.password && (!previous.password || codeDate > previousCodeDate);
   const selected = replace ? { ...row } : previous, date = Math.max(row.publishedAt || 0, previous?.publishedAt || 0);
@@ -107,7 +122,7 @@ function shares(data, at) {
     title = String(value.work_title || value.title || value.name || value.file_name || title || value.note || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
     publishedAt = timestamp(value.publishedAt ?? value.published_at ?? value.datetime ?? value.date, at) ?? publishedAt;
     const link = (!value.type || value.type === 'quark') && (!value.pan || value.pan === 'quark') && share(value.url || value.link || value.share_url, value.password || value.access_code || '');
-    if (link) mergeShare(found, { ...link, name: title, ...(publishedAt ? { publishedAt } : {}) });
+    if (link) mergeShare(found, { name: title, ...(publishedAt ? { publishedAt } : {}) }, link);
     for (const key of ['results', 'links', 'data', 'merged_by_type', 'quark', 'list', 'items']) if (value[key] !== undefined) visit(value[key], title, depth + 1, publishedAt);
   }
   visit(data);
@@ -134,11 +149,14 @@ function relevance(row, query) {
   return classifyQuarkCandidate(row.name, query) === 'matched' ? 1 : 0;
 }
 const ranked = (rows, query) => [...rows].sort((a, b) => relevance(b, query) - relevance(a, query) || (b.publishedAt || 0) - (a.publishedAt || 0));
-const result = (rows, query, reason, pending = false, known = new Set()) => {
-  const found = ranked(rows, query).filter(row => !known.has(shareIdentity(row.url))).slice(0, 30).sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-  const results = found.filter(row => classifyQuarkCandidate(row.name, query) === 'matched');
+const result = (rows, query, reason, pending = false, known = knownSharePaths(), channelPages = false) => {
+  const available = ranked(rows, query).filter(row => !known.has(row));
+  const found = available.slice(0, 30).sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+  const results = found.filter(row => classifyQuarkCandidate(row.name, query) === 'matched')
+    .map(row => known.includeCodeDates && row.password ? { ...row, passwordAt: row[passwordDate] } : row);
   const unverified = found.filter(row => classifyQuarkCandidate(row.name, query) === 'unknown').slice(0, 10).map(row => ({ ...row, name: row.name || '未提供资源标题' }));
-  const body = JSON.stringify({ results, ...(unverified.length ? { unverified } : {}), ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs: 1500 } : {}) });
+  const moreAvailable = !pending && (channelPages || available.length > found.length);
+  const body = JSON.stringify({ results, ...(moreAvailable ? { moreAvailable: true } : {}), ...(unverified.length ? { unverified } : {}), ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs: 1500 } : {}) });
   return Object.assign(Readable.from([body]), { statusCode: 200, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
 };
 
@@ -198,25 +216,34 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
     const job = Promise.resolve().then(work); jobs.add(job);
     job.then(() => jobs.delete(job), () => jobs.delete(job)); return job;
   }
-  async function slot(deadline) {
+  async function slot(deadline, signal) {
     if (stopping || deadline <= now()) throw failure('公开搜索已停止或超时', 503, true);
     if (active < 2) { active++; return; }
     if (waiting.length >= 16) throw failure('公开搜索繁忙，请稍后重试', 503, true);
     await new Promise((resolve, reject) => {
-      const entry = { resolve: () => { clearTimeout(entry.timer); resolve(); }, reject: error => { clearTimeout(entry.timer); reject(error); } };
-      entry.timer = setTimeout(() => { const index = waiting.indexOf(entry); if (index >= 0) waiting.splice(index, 1); entry.reject(failure('公开搜索排队超时', 504, true)); }, Math.max(1, deadline - now()));
+      const cleanup = () => { clearTimeout(entry.timer); signal?.removeEventListener('abort', abort); };
+      const entry = { resolve: () => { cleanup(); resolve(); }, reject: error => { cleanup(); reject(error); } };
+      const cancel = reason => {
+        const index = waiting.indexOf(entry);
+        if (index >= 0) { waiting.splice(index, 1); entry.reject(reason); }
+      };
+      const abort = () => cancel(safeFailure(signal.reason));
+      entry.timer = setTimeout(() => cancel(failure('公开搜索排队超时', 504, true)), Math.max(1, deadline - now()));
       waiting.push(entry);
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
     });
   }
   function release() { const next = waiting.shift(); if (next) next.resolve(); else active--; }
-  function text(url, duration, transport = request, maxBytes = 2 * 1024 * 1024, deadline = now() + duration, followRedirects = false, signal) {
+  function text(url, duration, transport = request, maxBytes = 2 * 1024 * 1024, deadline = now() + duration, followRedirects = false, signal, onStart) {
     return track(async () => {
-      await slot(deadline);
+      await slot(deadline, signal);
       let response, timeout, abort, remaining = 0, reading = false, expired = false;
       try {
         signal?.throwIfAborted();
         if (stopping || deadline <= now()) throw failure('公开搜索已停止或超时', 503, true);
         remaining = Math.max(1, Math.min(duration, deadline - now()));
+        onStart?.(remaining);
         const work = (async () => {
           const browser = followRedirects && transport === request;
           response = await (browser ? webRequest : transport)(url, { method: 'GET', timeout: remaining, followRedirects, ...(signal ? { signal } : {}), headers: browser
@@ -403,23 +430,27 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         const keyword = (parsed.searchParams.get(webUrl ? 'q' : 'kw') || '').replace(/\s+site:pan\.quark\.cn\/s\b/gi, '').trim().slice(0, 1000);
         if (!keyword) throw failure('搜索关键词不能为空', 400);
         const qasTelegram = _options.qasTelegram === true;
-        const query = queryTerms(keyword, _options.aliases, _options.year), known = knownSharePaths(_options.knownShares), cacheKey = JSON.stringify([base, keyword, query.words, query.year, web, qasTelegram]);
+        const query = queryTerms(keyword, _options.aliases, _options.year), known = knownSharePaths(_options.knownShares, _options.knownShareCodeDates), cacheKey = JSON.stringify([base, keyword, query.words, query.year, web, qasTelegram]);
         const activeKey = JSON.stringify([webUrl ? SIDECAR : base, keyword, query.words, query.year, qasTelegram]), running = activeQueries.get(activeKey), cached = recent.get(cacheKey);
-        if (_options.poll === true) { const snapshot = running || cached; return snapshot && snapshot.expires > now() ? result([...snapshot.rows.values()], query, snapshot.reason, snapshot.pending || !!snapshot.fast, known) : result([], query, '公开搜索检查已结束，请重试搜索'); }
+        const snapshot = (entry, pending = entry.pending) => result([...entry.rows.values()], query, entry.reason, pending, known, entry.channelPages);
+        if (_options.poll === true) {
+          const existing = running || cached;
+          return existing && existing.expires > now() ? snapshot(existing, existing.pending || !!existing.fast) : result([], query, '公开搜索检查已结束，请重试搜索');
+        }
         if (running) {
           running.webRequested ||= web; recent.set(cacheKey, running);
           if (web) running.startRender?.();
           while (recent.size > 32) recent.delete(recent.keys().next().value);
           await running.foreground;
           if (stopping) throw failure('公开搜索已停止', 503, true);
-          return result([...running.rows.values()], query, running.reason, running.pending, known);
+          return snapshot(running);
         }
         const forceRefresh = _options.forceRefresh === true;
         const restart = forceRefresh && web && !qasTelegram && _options.restart === true;
         if (cached && cached.expires > now() && (cached.fast || cached.pending || !forceRefresh && cached.rows.size)) {
           if (cached.fast) await cached.foreground;
           if (stopping) throw failure('公开搜索已停止', 503, true);
-          return result([...cached.rows.values()], query, cached.reason, cached.pending, known);
+          return snapshot(cached);
         }
         if (activeQueries.size >= 32) throw failure('公开搜索繁忙，请稍后重试', 503, true);
         currentPrimary = web ? undefined : base;
@@ -457,13 +488,14 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         const merge = rows => {
           if (stopping || entry.controller.signal.aborted || entry.expires <= now()) return;
           for (const row of rows) {
-            if (!share(row.url, row.password || '') || classifyQuarkCandidate(row.name, query) === 'unrelated') continue;
+            const link = share(row.url, row.password || '');
+            if (!link || classifyQuarkCandidate(row.name, query) === 'unrelated') continue;
             const { publishedAt: rawDate, ...item } = row, publishedAt = timestamp(rawDate, now());
-            const previous = entry.rows.get(new URL(row.url).pathname);
-            mergeShare(entry.rows, { ...item, ...(publishedAt ? { publishedAt } : {}), ...(row[quarkPasswordDate] === undefined ? {} : { [passwordDate]: row[quarkPasswordDate] }) });
-            if (relevance(row, query) && !relevance(previous || {}, query)) entry.rows.get(new URL(row.url).pathname).name = row.name;
+            const key = sharePath(link.url), previous = entry.rows.get(key);
+            mergeShare(entry.rows, { ...item, ...(publishedAt ? { publishedAt } : {}), ...(row[quarkPasswordDate] === undefined ? {} : { [passwordDate]: row[quarkPasswordDate] }) }, link);
+            if (relevance(row, query) && !relevance(previous || {}, query)) entry.rows.get(key).name = row.name;
           }
-          entry.rows = new Map(ranked(entry.rows.values(), query).slice(0, 128).map(row => [new URL(row.url).pathname, row]));
+          entry.rows = new Map(ranked(entry.rows.values(), query).slice(0, 128).map(row => [sharePath(row.url), row]));
         };
         entry.startRender = () => render(entry, query, merge, report, forceRefresh);
         entry.foreground = Promise.race([entry.fast, new Promise(resolve => { foregroundTimer = setTimeout(() => {
@@ -496,9 +528,10 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
               for (let batch = 0; batch < 6 && !entry.controller.signal.aborted && now() < limit; batch++) {
                 const rows = await telegramSearch(query.title, { aliases: query.aliases, year: query.year, page: (forceRefresh && !restart) || batch ? 1 : 0, now, deadline: limit, signal: entry.controller.signal,
                   onResults: merge,
-                  read: (url, duration, maxBytes, deadline, readSignal) => text(url, duration, request, maxBytes, Math.min(limit, deadline ?? limit), true,
-                    readSignal ? AbortSignal.any([entry.controller.signal, readSignal]) : entry.controller.signal) });
+                  read: (url, duration, maxBytes, deadline, readSignal, deferTimer) => text(url, duration, request, maxBytes, Math.min(limit, deadline ?? limit), true,
+                    readSignal ? AbortSignal.any([entry.controller.signal, readSignal]) : entry.controller.signal, deferTimer?.()) });
                 merge(rows);
+                entry.channelPages = rows.pending === true;
                 if (rows.reason) report('公开频道搜索：' + rows.reason);
                 if (!rows.pending) break;
               }
@@ -520,7 +553,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
                 const links = compatible(await text(apiUrl(row.url, word, forceRefresh), API_TIMEOUT, request, 2 * 1024 * 1024, apiDeadline, false, entry.controller.signal), now());
                 if (links === undefined) throw failure('搜索接口响应格式不兼容'); answered = true; checked(row, links);
                 merge(links);
-                const fresh = links.filter(link => !known.has(shareIdentity(link.url)) && relevance(link, query));
+                const fresh = links.filter(link => !known.has(link) && relevance(link, query));
                 if (fresh.length) return fresh;
                 // Leave room for one full alternate title after a slow valid response.
                 if (!index && row.url === SIDECAR) apiDeadline = Math.min(entry.deadline, now() + API_TIMEOUT);
@@ -544,7 +577,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           if (first.length) {
             await Promise.allSettled(attempts);
             if (stopping) throw failure('公开搜索已停止', 503, true);
-            if (!entry.webRequested) return result([...entry.rows.values()], query, entry.reason, false, known);
+            if (!entry.webRequested) return snapshot(entry, false);
           }
           const webDeadline = Math.min(entry.deadline, now() + 10000);
           const pages = await Promise.allSettled([
@@ -558,12 +591,12 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             else report(name + safeFailure(page.reason).quarkPoolReason);
           }
           if (entry.webRequested || ![...entry.rows.values()].some(row => relevance(row, query))) entry.startRender();
-          return result([...entry.rows.values()], query, entry.reason, entry.pending, known);
+          return snapshot(entry);
         } catch (cause) { if (!stopping) report(safeFailure(cause).quarkPoolReason); }
         finally { entry.apiPending = false; delete entry.fast; settle(entry); finish(); } });
         await entry.foreground;
         if (stopping) throw failure('公开搜索已停止', 503, true);
-        return result([...entry.rows.values()], query, entry.reason, entry.pending, known);
+        return snapshot(entry);
       });
     },
     status, discover,

@@ -82,23 +82,38 @@ export function classifyQuarkCandidate(value, { title, aliases = [], year = '', 
   return !normalize(label) || resourceWords.test(normalize(label)) || /^https?:\/\/pan\.quark\.cn\/s\/\S+$/i.test(label) ? 'unknown' : 'unrelated';
 }
 
+// HTTP validation drops fragments. Restore only Quark's folder selector so
+// links to two movies in the same collection remain distinct.
+function searchTarget(value) {
+  const url = validateUrl(value);
+  if (url.hostname === 'pan.quark.cn') {
+    const hash = new URL(value).hash;
+    if (hash) {
+      const folder = /^#\/list\/share\/(0|[a-f0-9]{32})\/?$/i.exec(hash)?.[1];
+      if (!folder) throw new Error('分享子目录无效');
+      if (folder !== '0') url.hash = '/list/share/' + folder.toLowerCase();
+    }
+  }
+  return url;
+}
+
 function target(value, base, allowGoogleGoto = false) {
   try {
-    let url = validateUrl(new URL(value, base).href);
+    let url = searchTarget(new URL(value, base).href);
     if (allowGoogleGoto) {
       const source = validateUrl(base);
       if (source.protocol === 'https:' && !source.port && /^www\.google\.(?:com|[a-z]{2}|(?:com|co)\.[a-z]{2})$/i.test(source.hostname) && source.pathname === '/search' && url.origin === source.origin && url.pathname === '/goto' && [...url.searchParams.keys()].length === 1 && /^[a-z0-9_-]{16,2048}$/i.test(url.searchParams.get('url') || '')) return url;
     }
-    if (googleHost(url.hostname) && url.pathname === '/url') url = validateUrl(url.searchParams.get('q') || url.searchParams.get('url'));
+    if (googleHost(url.hostname) && url.pathname === '/url') url = searchTarget(url.searchParams.get('q') || url.searchParams.get('url'));
     if (bingHost(url.hostname) && url.pathname === '/ck/a') {
       const encoded = url.searchParams.get('u') || '';
-      url = validateUrl(encoded.startsWith('a1') ? Buffer.from(encoded.slice(2), 'base64url').toString('utf8') : encoded);
+      url = searchTarget(encoded.startsWith('a1') ? Buffer.from(encoded.slice(2), 'base64url').toString('utf8') : encoded);
     }
     if (googleHost(url.hostname) || bingHost(url.hostname) || !/[.:]/.test(url.hostname) || [...url.searchParams.keys()].some(key => /cookie|authorization|password|secret|api.?key|(?:^|_)token(?:$|_)/i.test(key))) return null;
     for (const key of ['url', 'target', 'redirect', 'redirect_url', 'u', 'to']) {
       const nested = url.searchParams.get(key);
       if (!nested) continue;
-      try { const direct = validateUrl(nested); if (share(direct)) return direct; } catch { /* Only a canonical share can be unwrapped without a request. */ }
+      try { const direct = searchTarget(nested); if (share(direct)) return direct; } catch { /* Only a canonical share can be unwrapped without a request. */ }
     }
     return url;
   } catch { return null; }
@@ -109,7 +124,7 @@ function share(url, context = '') {
   if (url.hostname !== 'pan.quark.cn' || url.port || !match) return null;
   const pwd = url.searchParams.get('pwd') || /(?:提取码|访问码|密码)\s*[:：]?\s*([a-z0-9]{1,16})(?![a-z0-9])/i.exec(context)?.[1] || '';
   if (!/^[a-z0-9]{0,16}$/i.test(pwd)) return null;
-  return `https://pan.quark.cn/s/${match[1]}${pwd ? '?pwd=' + encodeURIComponent(pwd) : ''}`;
+  return `https://pan.quark.cn/s/${match[1]}${pwd ? '?pwd=' + encodeURIComponent(pwd) : ''}${url.hash}`;
 }
 
 function published(html, now, body = html, query) {
@@ -193,9 +208,11 @@ export function extractQuarkSearchResults(raw, { engine = 'Google', url = engine
     if (!candidate || results.length >= 40) return;
     const direct = share(candidate, name);
     if (!direct && candidate.origin === 'https://www.sina.cn' && /^\/news\/detail\/\d+\.html$/.test(candidate.pathname) && name.includes('🔥')) {
-      const section = name.split('🔥').map(value => value.split(/百度|夸克|https?:\/\/|提取码/)[0].trim()).find(value =>
+      const blocks = name.split('🔥');
+      const section = blocks.map(value => value.split(/百度|夸克|https?:\/\/|提取码/)[0].trim()).find(value =>
         datedMovieHeading(value) && classifyQuarkCandidate(value, { ...query, requireYear: true }) === 'matched');
       if (section) name = section;
+      else if (blocks.length > 2) return; // Never borrow a year from the next film.
     }
     const identity = classifyQuarkCandidate(name, query);
     if (identity === 'unrelated' || identity === 'unknown' && !direct) return;
@@ -264,23 +281,34 @@ function nextQuarkResources(html, query, base) {
   return rows;
 }
 
-const datedMovieHeading = name => /^[^:：]{1,180}[(（](?:19|20)\d{2}[)）]/.test(name);
+function datedMovieHeading(name) {
+  const prefix = /^(.{1,180}?)[(（](?:19|20)\d{2}[)）]/.exec(name)?.[1];
+  if (!prefix) return false;
+  if (!/[:：]/.test(prefix)) return true;
+  // A subtitle can follow a colon. A provider field or URL is not a film
+  // boundary, even if its link label repeats the dated movie title.
+  if (/(?:夸克|百度|网盘|资源|链接|地址|下载|提取码|访问码|密码|https?)\s*[:：]|[:：]\s*\/\//i.test(prefix)) return false;
+  return prefix.split(/[:：]/).every(part => /[\p{L}\p{N}]/u.test(part));
+}
 
 function scopedArticle(body, query, url, date) {
   // A roundup's blank-line boundaries also isolate neighbouring films without a year.
   const blocks = articleBody(body, true).replace(/[\r\n]+/g, ' ').split(/(?:<br\b[^>]*>\s*){2,}/i);
   const opening = block => text(block.split(/<br\b[^>]*>/i)[0]).slice(0, 300);
-  if (blocks.filter(block => /^🔥/.test(opening(block))).length < 2 || !blocks.some(block => /^🔥/.test(opening(block)) && datedMovieHeading(opening(block)))) return null;
+  // Never fall back to the page title for an undated multi-film post.
+  if (blocks.filter(block => /^🔥/.test(opening(block))).length < 2) return null;
+  const matchesFilm = name => classifyQuarkCandidate(name, { ...query, requireYear: true }) === 'matched';
   const rows = [], shortLinks = [], seen = new Set();
   let matched = false;
   for (const block of blocks) {
     const name = opening(block);
-    if (!/^🔥/.test(name) || !datedMovieHeading(name) || classifyQuarkCandidate(name, { ...query, requireYear: true }) !== 'matched') continue;
+    if (!/^🔥/.test(name) || !datedMovieHeading(name) || !matchesFilm(name)) continue;
     matched = true;
     for (const line of block.split(/<br\b[^>]*>/i).slice(1)) {
       const label = text(line);
       if (/^🔥/.test(label) || datedMovieHeading(label)) break;
-      if (!/^夸克(?:网盘)?\s*[:：]/i.test(label)) continue;
+      const linkTitle = label.replace(/^夸克(?:网盘)?\s*[:：]\s*/i, '');
+      if (linkTitle === label || datedMovieHeading(linkTitle) && !matchesFilm(linkTitle)) continue;
       const values = [...line.matchAll(/<a\b([^>]*)>/gi)].map(match => attribute(match[1], 'href'));
       values.push(...[...label.matchAll(/https?:\/\/[^\s<>"'，。]+/gi)].map(match => match[0]));
       for (const value of values) {
@@ -326,7 +354,7 @@ export function extractQuarkArticle(html, { url, title, aliases = [], year, requ
       if (candidate && classifyQuarkCandidate(label, query) !== 'unrelated') add(share(candidate, context), relevant(label) ? label : name);
     }
     const plain = entities(section.replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, '').replace(/<br\b[^>]*>|<\/(?:p|div|li|tr|h[1-6])\s*>/gi, '\n').replace(/<[^>]*>/g, ' '));
-    for (const match of plain.matchAll(/https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:\?[^\s<>"'，。]*)?/gi)) {
+    for (const match of plain.matchAll(/https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:[?#][^\s<>"'，。]*)?/gi)) {
       const prefix = plain.slice(plain.lastIndexOf('\n', match.index) + 1, match.index).trim();
       if (classifyQuarkCandidate(prefix, query) === 'unrelated') continue;
       const candidate = target(match[0], url);

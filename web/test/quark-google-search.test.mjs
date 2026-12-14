@@ -183,6 +183,34 @@ test('Sina roundup SERP admission selects a strict dated heading rather than an 
   ]) assert.deepEqual(webSearch.extractQuarkSearchResults(link(url, name), roundupQuery), []);
 });
 
+test('Sina roundup titles keep internal colons and never borrow the year of a neighbouring movie', () => {
+  const query = { title: '生化危机:爆发夜', aliases: ['Resident Evil'], year: '2026' };
+  for (const title of ['生化危机：爆发夜', '生化危机: 爆发夜', '生化危机 ： 爆发夜 Resident Evil']) {
+    const wanted = title + '（2026）';
+    const heading = '🔥前一部（2026）夸克 🔥' + wanted + ' 夸克 🔥后一部（2026）';
+    const rows = webSearch.extractQuarkSearchResults(link(roundupUrl, heading), query);
+    assert.deepEqual(rows.map(row => row.name), [wanted]);
+  }
+  for (const first of ['生化危机：爆发夜', '生化危机：爆发夜 (2025)', '生化危机：另一部 (2026)', '下载：生化危机：爆发夜（2026）']) {
+    const heading = '🔥' + first + ' 夸克 🔥其他影片（2026）夸克';
+    assert.deepEqual(webSearch.extractQuarkSearchResults(link(roundupUrl, heading), query), [], first);
+  }
+});
+
+test('a colon in a film heading establishes its own block, including an adjacent unmarked film boundary', () => {
+  const query = { title: '生化危机：爆发夜', year: '2026', url: roundupUrl };
+  const html = '<title>生化危机：爆发夜（2026）</title><article>🔥上一部<br>夸克：https://pan.quark.cn/s/prev0001<br><br>'
+    + '🔥生化危机: 爆发夜（2026）<br>夸克：<a href="https://pan.quark.cn/s/right001">生化危机：爆发夜（2026）</a>'
+    + '<br>夸克：<a href="https://pan.quark.cn/s/wrong001">另一部：电影（2026）</a>'
+    + '<br>夸克：<a href="https://pan.quark.cn/s/wrong002">生化危机：爆发夜（2021）</a>'
+    + '<br>另一部：副标题（2026）<br>夸克：https://pan.quark.cn/s/next0001<br><br>'
+    + '🔥后一部<br>夸克：https://pan.quark.cn/s/next0002</article>';
+  assert.deepEqual(webSearch.extractQuarkArticle(html, query).rows.map(row => row.url), ['https://pan.quark.cn/s/right001']);
+  assert.deepEqual(webSearch.extractQuarkArticle(html.replace('爆发夜（2026）<br>', '爆发夜（2025）<br>'), query).rows, []);
+  const undated = '<title>生化危机：爆发夜（2026）</title><article>🔥生化危机：爆发夜<br>夸克：https://pan.quark.cn/s/old00001<br><br>🔥另一部：电影<br>夸克：https://pan.quark.cn/s/next0001</article>';
+  assert.deepEqual(webSearch.extractQuarkArticle(undated, query).rows, []);
+});
+
 test('static search discovers a roundup and resolves only the selected short link within the shared budget', async () => {
   const f = fixture(link(roundupUrl, '🔥其他电影 (2026) 夸克资源 🔥八仙！ (2026)（1080P）'), {
     [roundupUrl]: roundup, 'http://t.cn/Quark001': { url: 'https://pan.quark.cn/s/static26', html: '' },

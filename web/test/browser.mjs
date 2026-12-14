@@ -2351,6 +2351,31 @@ try {
       assert.equal(reads()[3].query.web, '1');
       assert.deepEqual(reads().map(row => row.query.restart), [undefined, undefined, undefined, '1']);
     });
+    for (const success of [true, false]) await withCloudFixture(async open => {
+      const before = quarkRequests.length, prepares = quarkCount('/api/quark/prepare');
+      quarkAssets.set(cloudAssetId('saved-expand', 'version-1'), { name: '已转存版本.mkv', body: { source: cloudFilm.source, id: cloudFilm.id, line: 0, episode: 0 } });
+      let attempts = 0;
+      const reads = () => quarkRequests.slice(before).filter(row => row.path === '/api/quark/resources');
+      quarkResourceReply = url => {
+        if (!url.searchParams.has('poll')) attempts++;
+        if (attempts === 1 && !url.searchParams.has('poll')) return { resources: [], pending: true, hiddenCount: 17, retryAfterMs: 1500 };
+        if (attempts === 2 && success) return { resources: [{ id: 'share-new', name: '当前片新增公开资源', url: 'https://pan.quark.cn/s/new123456' }] };
+        return { resources: [], resourceSnapshot: true, hiddenCount: 30, reason: '已隐藏 30 条分享' };
+      };
+      const { page: p } = await open({ clock: true }), panel = p.locator('#quark-resources');
+      await panel.getByRole('button', { name: '播放此文件', exact: true }).waitFor();
+      assert.equal(reads().length, 0);
+      const summary = panel.locator('.quark-discovery > summary');
+      await summary.click();
+      await panel.getByText(/已排除 17 条不可用分享/).waitFor();
+      await p.clock.fastForward(1600);
+      await panel.getByText(success ? /找到新增1条可用分享/ : /未找到可用版本，已检查 30 条分享/).waitFor();
+      if (success) assert.equal(await p.getByLabel('夸克分享资源', { exact: true }).isVisible(), true);
+      await summary.click(); await summary.click(); await p.clock.fastForward(100000);
+      assert.deepEqual(reads().map(row => row.query.poll), [undefined, '1', undefined]);
+      assert.ok(reads().every(row => row.query.web === '1' && !row.query.qas && !row.query.restart));
+      assert.equal(quarkCount('/api/quark/prepare'), prepares);
+    });
     await withCloudFixture(async open => {
       const prepares = quarkCount('/api/quark/prepare');
       quarkAssets.set(cloudAssetId('saved-search', 'version-1'), { name: '已转存版本.mkv', body: { source: cloudFilm.source, id: cloudFilm.id, line: 0, episode: 0 } });

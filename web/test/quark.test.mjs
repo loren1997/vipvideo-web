@@ -2001,6 +2001,93 @@ test('polling at and after retry preserves verified resources while merging new 
   assert.equal(state.saved, 0);
 });
 
+test('a long search does not rescan failed links on each poll, but explicit retry and new candidates still work', async t => {
+  const { service, state } = await fixture(t);
+  const film = { ...detail, title: '我，许可', quarkShares: [] };
+  const link = { name: '我许可 (2026)', url: 'https://pan.quark.cn/s/unavailable01' };
+  const fresh = { ...link, url: 'https://pan.quark.cn/s/anothercode01' };
+  let attempts = 0, restored = false;
+  state.beforeRequest = call => {
+    if (!call.path.endsWith('/token') || call.body.pwd_id !== 'unavailable01') return;
+    attempts++;
+    if (!restored) return reply(null, { status: 404, code: 41001 });
+  };
+  state.searchBody = JSON.stringify({ results: [link], pending: true });
+  assert.equal((await service.resources(film, { webSearch: true })).hiddenCount, 1);
+  state.clock += 35000;
+  state.searchBody = JSON.stringify({ results: [fresh], moreAvailable: true });
+  const polled = await service.resources(film, { webSearch: true, poll: true });
+  assert.equal(attempts, 1);
+  assert.equal(polled.moreAvailable, true);
+  assert.deepEqual(polled.resources.map(row => row.url), [fresh.url]);
+  restored = true;
+  const retried = await service.resources(film, { webSearch: true, restart: true });
+  assert.equal(attempts, 2);
+  assert.equal(retried.resources.length, 2);
+});
+
+test('a later code unlocks a known share before its negative cache expires and keeps its own publication date', async t => {
+  const film = { ...detail, title: '生化危机：爆发夜', quarkShares: [] };
+  const url = 'https://pan.quark.cn/s/example123', providerCalls = [];
+  const { service, store, state } = await fixture(t, {
+    defaultSearchApi: 'https://mock.example/api/search', searchRequest: (address, options) => pool.request(address, options),
+  });
+  const at = state.clock, source = (offset, password) => ({ title: film.title + ' 2026', url, publishedAt: at + offset, password });
+  let results = [source(-1000)];
+  const pool = createQuarkSearchPool({ store, now: () => state.clock,
+    request: async (address, options) => { providerCalls.push({ address, options }); return textReply(JSON.stringify({ results })); },
+    webRequest: async () => textReply('<rss><channel></channel></rss>'), googleSearch: async () => [], renderSearch: async () => [],
+  });
+  t.after(() => pool.stop());
+  state.beforeRequest = call => {
+    if (call.path.endsWith('/token') && !call.body.passcode) return reply(null, { status: 404, code: 41001 });
+  };
+  const search = async () => {
+    const snapshot = await service.resources(film, { webSearch: true, restart: true });
+    await turn();
+    return snapshot.pending ? service.resources(film, { webSearch: true, poll: true }) : snapshot;
+  };
+  const first = await search();
+  assert.equal(first.hiddenCount, 1); assert.deepEqual(first.resources, []);
+  state.clock += 5000;
+  results = [source(-5000, 'A1')];
+  const unlocked = await search();
+  assert.equal(unlocked.resources.length, 1);
+  assert.equal(new URL(unlocked.resources[0].url).searchParams.get('pwd'), 'A1');
+  assert.equal(unlocked.resources[0].publishedAt, at - 1000);
+  assert.equal(Object.hasOwn(unlocked.resources[0], 'passwordAt'), false);
+  results = [source(-3000, 'B2')];
+  const updated = await search();
+  assert.equal(updated.resources[0].id, unlocked.resources[0].id);
+  assert.equal(new URL(updated.resources[0].url).searchParams.get('pwd'), 'B2');
+  results = [source(-4000, 'C3')];
+  assert.equal(new URL((await search()).resources[0].url).searchParams.get('pwd'), 'B2');
+  assert.ok(providerCalls.every(({ options }) => !options.knownShares && !options.knownShareCodeDates));
+  assert.equal(state.saved, 0);
+});
+
+test('a scoped public result validates only the selected Quark folder, never the empty root', async t => {
+  const film = { ...detail, title: '生化危机：爆发夜', quarkShares: [] };
+  const folder = 'b'.repeat(32), url = 'https://pan.quark.cn/s/example123?pwd=A1#/list/share/' + folder;
+  const { service, store, state } = await fixture(t, {
+    defaultSearchApi: 'https://mock.example/api/search', searchRequest: (address, options) => pool.request(address, options),
+  });
+  const pool = createQuarkSearchPool({ store, now: () => state.clock,
+    request: async () => textReply(JSON.stringify({ results: [{ name: film.title + ' 2026', url }] })),
+    webRequest: async () => textReply('<rss><channel></channel></rss>'), googleSearch: async () => [], renderSearch: async () => [],
+  });
+  t.after(() => pool.stop());
+  const folders = [];
+  state.beforeRequest = call => {
+    if (!call.path.endsWith('/detail')) return;
+    const parent = new URL(call.value).searchParams.get('pdir_fid'); folders.push(parent);
+    return reply({ list: parent === folder ? [{ ...sourceVideo('vid', film.title + '.mkv'), pdir_fid: folder }] : [] });
+  };
+  const found = await service.resources(film, { webSearch: true });
+  assert.deepEqual(found.resources.map(row => row.url), [url]);
+  assert.deepEqual(folders, [folder]); assert.equal(state.saved, 0);
+});
+
 test('more admits fresh candidates after thirty historical rows without repeating negative probes and expired negatives recover', async t => {
   const { service, state } = await fixture(t), film = { ...detail, quarkShares: [] };
   const rows = (prefix, count) => Array.from({ length: count }, (_, index) => ({ name: '影片 2026', url: `https://pan.quark.cn/s/${prefix}${String(index).padStart(6, '0')}` + (prefix === 'oldshare' && !index ? '?pwd=AB12' : '') }));

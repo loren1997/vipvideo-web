@@ -20,6 +20,13 @@ test('extracts same-post Quark links at different positions and sorts real publi
   assert.equal(result.nextBefore, '10');
 });
 
+test('public channel links retain independent movie folders and never broaden malformed folders to root', () => {
+  const folder = suffix => link + '#/list/share/' + suffix;
+  const a = folder('a'.repeat(32)), b = folder('b'.repeat(32));
+  const html = post(10, '希望 (2026)', a + '<br/><a href="' + b + '">夸克</a><br/>' + folder('bad'));
+  assert.deepEqual(new Set(extract(html).rows.map(row => row.url)), new Set([a, b]));
+});
+
 test('does not borrow a matching film title from descriptions, other posts or the channel header', () => {
   const html = `<h1>希望 (2026)</h1>` + post(10, '阳光女子合唱团 (2026)', `故事充满希望 ${link}`) + post(11, '希望 (2026)', '暂无链接') + `<aside>${link}</aside>`;
   assert.deepEqual(extract(html).rows, []);
@@ -56,6 +63,17 @@ test('keeps links, years and extraction codes inside each separately labelled fi
   assert.deepEqual(extract(post(10, '首部影片 (2026)', body)).rows.map(row => row.url), [link]);
   for (const field of ['片名：', '🎬名称：', '【名称】', '资源名称：', '影片名称：', '<a href="https://t.me/s/Quark_Movies">片名：</a>']) {
     assert.deepEqual(extract(post(10, '希望 (2026)', field + '另一部电影 (2026)<br/>' + other)).rows, [], field);
+  }
+});
+
+test('isolates a dated film with an internal colon in a multi-film Telegram post', () => {
+  const options = { title: '生化危机:爆发夜', aliases: ['Resident Evil'] };
+  for (const title of ['生化危机：爆发夜', '生化危机: 爆发夜', '生化危机：爆发夜 Resident Evil']) {
+    const body = '🔥' + title + '（2026）<br>夸克：' + link
+      + '<br><br>🔥生化危机：其他电影（2026）<br>夸克：' + link.replace('abc', 'def');
+    const html = post(10, '🔥上一部（2026）', body);
+    assert.deepEqual(extract(html, options).rows.map(row => row.url), [link], title);
+    assert.deepEqual(extract(html.replace(title + '（2026）', title + '（2021）'), options).rows, [], title);
   }
 });
 
@@ -139,6 +157,23 @@ test('internal punctuation uses the compact full title as the second bounded que
   } });
   assert.deepEqual(calls, ['我,许可', '我许可']);
   assert.deepEqual(rows.map(row => row.url), [link]);
+});
+
+test('more can reach an official name beyond the first two punctuation variants and restart resets the cursor', async () => {
+  const calls = [], search = createQuarkTelegramSearch();
+  const options = { aliases: ['Resident Evil'], year: 2026, now: () => now, read: async value => {
+    const q = new URL(value).searchParams.get('q'); calls.push(q);
+    return q === 'Resident Evil' ? post(10, 'Resident Evil (2026)', link)
+      + post(11, 'Resident Evil (2002)', link.replace('abc', 'def')) : '';
+  } };
+  const title = '生化危机:爆发夜';
+  assert.equal((await search(title, options)).length, 0);
+  assert.deepEqual(calls, [title, '生化危机爆发夜']);
+  const second = await search(title, { ...options, page: 1 });
+  assert.deepEqual(second.map(row => row.url), [link]);
+  assert.equal(calls[2], 'Resident Evil');
+  await search(title, options);
+  assert.deepEqual(calls.slice(-2), [title, '生化危机爆发夜']);
 });
 
 test('find more follows same-query before cursors instead of rereading only the first page', async () => {

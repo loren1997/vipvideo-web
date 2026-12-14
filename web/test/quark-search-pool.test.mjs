@@ -16,6 +16,33 @@ const response = (body, statusCode = 200) => Object.assign(Readable.from([body])
 const rss = (url, title = '电影') => `<rss><channel><item><title>${title}</title><link>${url || 'https://example.org'}</link></item></channel></rss>`;
 const flush = async () => { for (let index = 0; index < 5; index++) await new Promise(done => setImmediate(done)); };
 
+test('an unfinished public channel cursor survives the six-batch limit for the next search', async () => {
+  const pages = [];
+  const f = fixture({
+    request: async () => response(JSON.stringify({ results: [] })),
+    telegramSearch: async (title, { page }) => {
+      pages.push(page);
+      return pages.length < 7 ? Object.assign([], { pending: true }) : [{ name: title + ' (2026)', url: quarkUrl }];
+    },
+  });
+  const address = 'https://manual.example/api/search?kw=' + encodeURIComponent('我,许可');
+  const run = async options => JSON.parse(await readText(await f.pool.request(address, { year: '2026', ...options })));
+  try {
+    await run({});
+    await flush();
+    const first = await run({ poll: true });
+    assert.equal(pages.length, 6);
+    assert.equal(first.moreAvailable, true);
+    assert.equal(first.pending, undefined);
+    await run({ webSearch: true, forceRefresh: true });
+    await flush();
+    const next = await run({ webSearch: true, poll: true });
+    assert.equal(next.results[0].url, quarkUrl);
+    assert.equal(next.moreAvailable, undefined);
+    assert.deepEqual(pages, [0, 1, 1, 1, 1, 1, 1]);
+  } finally { await f.pool.stop(); }
+});
+
 test('only explicit archived Telegram searches start QAS and its candidates stay in that search', async () => {
   const address = 'https://manual.example/api/search?kw=希望';
   const archived = 'https://pan.quark.cn/s/archived26';
@@ -144,11 +171,37 @@ test('a registered folder hint never hides a root candidate or a candidate from 
       await readText(await f.pool.request(address, { year: '2026' }));
       for (const folder of [folderA, folderA.toUpperCase()]) {
         const result = JSON.parse(await readText(await f.pool.request(address, { year: '2026', poll: true, knownShares: [quarkUrl + '#/list/share/' + folder] })));
-        assert.deepEqual(result.results.map(row => row.url.split('?')[0]), [quarkUrl]);
+        const expected = new URL(source); expected.searchParams.set('pwd', '1234');
+        assert.deepEqual(result.results.map(row => row.url), [expected.href]);
       }
       assert.equal(f.calls.length, 1);
     } finally { await f.pool.stop(); }
   });
+});
+
+test('root and sibling folders stay independent across merging, ranking and known-share filtering', async () => {
+  const address = 'https://manual.example/api/search?kw=希望';
+  const a = '#/list/share/' + 'a'.repeat(32), b = '#/list/share/' + 'b'.repeat(32);
+  const rows = [quarkUrl + '#/list/share/0/', quarkUrl + a, quarkUrl + '?pwd=B1' + b, quarkUrl + '?pwd=A1#/list/share/' + 'A'.repeat(32) + '/'];
+  const f = fixture({ request: async () => response(JSON.stringify({ results: rows.map(url => ({ name: '希望 (2026)', url })) })) });
+  try {
+    const initial = JSON.parse(await readText(await f.pool.request(address, { year: '2026' })));
+    assert.deepEqual(initial.results.map(row => row.url), [quarkUrl, quarkUrl + '?pwd=A1' + a, quarkUrl + '?pwd=B1' + b]);
+    const other = JSON.parse(await readText(await f.pool.request(address, { year: '2026', poll: true, knownShares: [quarkUrl, quarkUrl + a] })));
+    assert.deepEqual(other.results.map(row => row.url), [quarkUrl + '?pwd=B1' + b]);
+    assert.equal(f.calls.length, 1);
+  } finally { await f.pool.stop(); }
+});
+
+test('unrecognized candidate fragments cannot fall back to the root share', async () => {
+  const invalid = ['#junk', '#/list/share/00', '#/list/share/' + 'f'.repeat(31), '#/list/share/' + 'g'.repeat(32), '#/list/share/0/child', '#/list/share/' + 'a'.repeat(32) + '/child'];
+  const f = fixture({ request: async () => response(JSON.stringify({ results: invalid.map(suffix => ({ name: '希望', url: quarkUrl + suffix })) })),
+    webRequest: async () => response('<rss><channel></channel></rss>'), googleSearch: async () => [] });
+  try {
+    const initial = JSON.parse(await readText(await f.pool.request('https://manual.example/api/search?kw=希望')));
+    assert.deepEqual(initial.results, []);
+    assert.equal(initial.unverified, undefined);
+  } finally { await f.pool.stop(); }
 });
 
 test('an explicit root-folder hint is equivalent to the root and does not remove it from shared storage', async () => {

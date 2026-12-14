@@ -499,10 +499,11 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
   function addShare(info, link, label) {
     const parsed = share(link?.url || link, link?.password || link?.pwd || ''); if (!parsed) return null;
     const publishedAt = Number.isSafeInteger(link?.publishedAt) && link.publishedAt >= 0 && link.publishedAt <= now() + DAY ? link.publishedAt : undefined;
+    const passwordAt = Number.isSafeInteger(link?.passwordAt) && link.passwordAt >= 0 && link.passwordAt <= (publishedAt ?? 0) ? link.passwordAt : publishedAt ?? 0;
     const duplicate = [...shares.values()].find(value => value.detail === info.key && value.pwdId === parsed.pwdId && (value.folder || '0') === parsed.folder);
     const row = duplicate || { id: id(), detail: info.key, ...parsed };
     if (!duplicate || !row.name || publishedAt !== undefined && publishedAt > (row.publishedAt ?? -1)) row.name = name(label || link?.name || link?.title) || info.title;
-    if (parsed.password && (!row.password || publishedAt !== undefined && publishedAt > (row.passwordAt ?? -1))) { row.password = parsed.password; row.url = parsed.url; row.passwordAt = publishedAt ?? -1; }
+    if (parsed.password && (!row.password || passwordAt > (row.passwordAt ?? -1))) { row.password = parsed.password; row.url = parsed.url; row.passwordAt = passwordAt; }
     if (publishedAt !== undefined && publishedAt > (row.publishedAt ?? -1)) row.publishedAt = publishedAt;
     row.expires = now() + 10 * 60000; shares.set(row.id, row);
     while (shares.size > 128) shares.delete(shares.keys().next().value);
@@ -525,7 +526,11 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       if (!historical && !roundPaths.has(path) && roundPaths.size >= 30) continue;
       const row = addShare(info, link, label); if (row) { rows.set(row.id, row); if (!historical) roundPaths.add(path); }
     }
-    let reason, pending = false, retryAfterMs;
+    let reason, pending = false, retryAfterMs, moreAvailable = false;
+    // A slow search can outlive the negative validation cache. Keep its own
+    // failed checks for polling only, never for a retry or a changed passcode.
+    const checks = new Map();
+    const previousChecks = options.poll === true && cached?.pending && cached.expires > now() ? cached.checks : undefined;
     if (cached && cached.expires > now()) reason = cached.reason;
     if (cached && cached.expires > now() && cached.pending === true) { pending = true; retryAfterMs = cached.retryAfterMs; }
     if (cached && cached.expires > now()) for (const row of cached.rows) { const existing = shares.get(row.id); if (existing) { const fresh = addShare(info, existing, existing.name); rows.set(fresh.id, fresh); } }
@@ -538,12 +543,20 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
         const target = configured ? new URL(searchUrl(configured)) : new URL('https://www.bing.com/search');
         if (configured) { target.searchParams.set('kw', info.searchTitle); target.searchParams.set('cloud_types', 'quark'); target.searchParams.set('res', 'results'); target.searchParams.set('conc', '2'); }
         else { target.searchParams.set('q', info.searchTitle + ' site:pan.quark.cn/s'); target.searchParams.set('format', 'rss'); }
-        const knownShares = [...rows.values()].map(row => shares.get(row.id)).filter(row => row?.detail === info.key).slice(0, 128).map(row => { const url = new URL(row.url); url.search = ''; return url.href; });
+        const knownShares = [], knownShareCodeDates = new Map();
+        for (const { id } of rows.values()) {
+          const row = shares.get(id);
+          if (row?.detail !== info.key) continue;
+          const url = new URL(row.url); url.search = '';
+          knownShares.push(url.href);
+          knownShareCodeDates.set(url.pathname + url.hash, row.password ? row.passwordAt ?? 0 : -1);
+          if (knownShares.length >= 128) break;
+        }
         const fetch = limited(async () => {
           if (expired) throw failure('公开夸克搜索超时', 504);
           if (qasTelegram) options.valid?.();
           response = await searchRequest(target.href, {
-            method: 'GET', timeout: 8000, year: info.year, aliases: info.aliases, knownShares,
+            method: 'GET', timeout: 8000, year: info.year, aliases: info.aliases, knownShares, knownShareCodeDates,
             webSearch: options.webSearch === true, forceRefresh: force, ...(qasTelegram ? { qasTelegram: true } : {}),
             ...(force && options.restart === true ? { restart: true } : {}),
             ...(options.poll === true ? { poll: true } : {}), headers: { accept: configured ? 'application/json' : 'application/rss+xml, application/xml' },
@@ -569,19 +582,40 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           else if (Array.isArray(value)) value.slice(0, 500).forEach(item => visit(item, label, depth + 1, forceUnverified));
           else if (value && typeof value === 'object') {
             const title = name(value.work_title || value.title || value.name || value.file_name) || label || name(value.note);
-            if (!value.type || value.type === 'quark') collect({ url: value.url || value.link, password: value.password || '', name: title, publishedAt: value.publishedAt }, forceUnverified);
+            if (!value.type || value.type === 'quark') collect({ url: value.url || value.link, password: value.password || '', passwordAt: value.passwordAt, name: title, publishedAt: value.publishedAt }, forceUnverified);
             for (const [field, item] of Object.entries(value).slice(0, 30)) if (['links', 'results', 'unverified', 'data', 'merged_by_type', 'quark', 'list'].includes(field)) visit(item, field === 'unverified' ? '' : title, depth + 1, forceUnverified || field === 'unverified');
           }
         };
-        try { const result = JSON.parse(body); visit(result); if (typeof result?.reason === 'string') reason = name(result.reason); if (result?.pending === true) { pending = true; retryAfterMs = Number.isFinite(result.retryAfterMs) ? Math.min(5000, Math.max(500, result.retryAfterMs)) : 1500; } } catch { visit(body); }
+        try {
+          const result = JSON.parse(body);
+          visit(result);
+          if (typeof result?.reason === 'string') reason = name(result.reason);
+          moreAvailable = result?.moreAvailable === true && !qasTelegram;
+          if (result?.pending === true) {
+            pending = true;
+            retryAfterMs = Number.isFinite(result.retryAfterMs) ? Math.min(5000, Math.max(500, result.retryAfterMs)) : 1500;
+          }
+        } catch { visit(body); }
         for (const key of rows.keys()) if (!shares.has(key)) rows.delete(key);
-        if (pending || rows.size || unverified.size || !reason) searches.set(cacheKey, { rows: [...rows.values()], unverified: [...unverified.values()], roundPaths: [...roundPaths], ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs } : {}), expires: now() + 60000 });
+        if (pending || rows.size || unverified.size || !reason) searches.set(cacheKey, { rows: [...rows.values()], unverified: [...unverified.values()], roundPaths: [...roundPaths], checks, ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs } : {}), expires: now() + 60000 });
         else searches.delete(cacheKey);
         while (searches.size > 64) searches.delete(searches.keys().next().value);
       } catch (cause) { reason = publicReason(cause); }
       finally { expired = true; clearTimeout(timeout); response?.destroy(); }
     }
-    const inspect = resource => { const entry = shareValidator.inspect(resource); return force && entry.status === 'valid' && !entry.pending ? shareValidator.inspect(resource, { force: true }) : entry; };
+    const inspect = resource => {
+      const prior = previousChecks?.get(resource?.url);
+      if (prior && prior.until > now() && !prior.entry.pending && prior.entry.status !== 'valid') {
+        checks.set(resource.url, prior);
+        return prior.entry;
+      }
+      let entry = shareValidator.inspect(resource);
+      if (force && !entry.pending && (entry.status === 'valid' || options.restart === true)) {
+        entry = shareValidator.inspect(resource, { force: true });
+      }
+      if (resource?.url) checks.set(resource.url, { entry, until: now() + 100000 });
+      return entry;
+    };
     const checked = [...rows.values()].map(row => ({ row, entry: inspect(shares.get(row.id)) }));
     const unknown = [...unverified.values()].map(row => ({ row, entry: inspect(share(row.url)) }));
     const checking = [...checked, ...unknown].filter(value => value.entry.pending);
@@ -606,7 +640,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       reason = (qasTelegram ? [reason, message] : [message, reason]).filter(Boolean).join('；');
     }
     if (validationPending) reason = [reason, '正在检查分享是否可访问并包含视频'].filter(Boolean).join('；');
-    return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true, ...(hidden.length ? { hiddenCount: hidden.length } : {}), ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };
+    return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true, ...(moreAvailable ? { moreAvailable: true } : {}), ...(hidden.length ? { hiddenCount: hidden.length } : {}), ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };
   }
   async function resources(detail, options = {}) {
     const key = detailInfo(detail, options).key + ':' + providedScope(detail) + ':' + (config.searchApi || defaultSearchApi) + ':' + (options.qasTelegram === true ? 'qas' : options.webSearch === true ? 'web' : 'normal') + (options.poll === true ? ':poll' : '');

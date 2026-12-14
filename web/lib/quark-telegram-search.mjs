@@ -49,13 +49,13 @@ function postSections(body) {
 }
 
 function mergeRow(rows, row) {
-  const url = new URL(row.url), previous = rows.get(url.pathname);
+  const url = new URL(row.url), key = url.pathname + url.hash, previous = rows.get(key);
   const codeDate = row[quarkPasswordDate] ?? row.publishedAt ?? 0, previousCodeDate = previous?.[quarkPasswordDate] ?? previous?.publishedAt ?? 0;
   const replace = !previous || url.searchParams.has('pwd') && (!new URL(previous.url).searchParams.has('pwd') || codeDate > previousCodeDate);
   const selected = { ...(replace ? row : previous) }, date = Math.max(row.publishedAt || 0, previous?.publishedAt || 0);
   if (new URL(selected.url).searchParams.has('pwd')) selected[quarkPasswordDate] = replace ? codeDate : previousCodeDate;
   if (date) selected.publishedAt = date;
-  rows.set(url.pathname, selected);
+  rows.set(key, selected);
 }
 
 function divs(html, name, limit = 100) {
@@ -114,7 +114,7 @@ export function extractQuarkTelegramResults(html, { url, title, aliases = [], ye
     const postRows = [];
     for (const { heading, lines } of postSections(body)) {
       if (!heading) continue;
-      const links = lines.join('<br/>').replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>|<[^>]*>|https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:\?[^\s<>"'，。]*)?/gi, value => value.startsWith('<') ? value : `<a href="${value}">夸克链接</a>`);
+      const links = lines.join('<br/>').replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>|<[^>]*>|https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:[?#][^\s<>"'，。]*)?/gi, value => value.startsWith('<') ? value : `<a href="${value}">夸克链接</a>`);
       const result = extractQuarkArticle(`<article><h1>${heading}</h1>${links}${date}</article>`, { url: postUrl, title, aliases, year, requireYear: /^(?:19|20)\d{2}$/.test(String(year)), now });
       postRows.push(...result.rows);
       if (postRows.length >= 40) break;
@@ -131,7 +131,13 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
     const rows = new Map(), end = Math.min(Number.isFinite(deadline) ? deadline : Infinity, now() + 35_000);
     if (typeof keyword !== 'string' || !keyword.trim() || keyword.length > 1000 || typeof read !== 'function' || now() >= end) return [];
     signal?.throwIfAborted();
-    const title = keyword.trim(), names = [...new Set([...quarkSearchTitleVariants(title), ...(Array.isArray(aliases) ? aliases.slice(0, 10) : []).filter(value => typeof value === 'string' && value.trim() && value.length <= 300).map(value => value.trim())])].slice(0, 2);
+    const title = keyword.trim(), variants = quarkSearchTitleVariants(title);
+    const alternate = (Array.isArray(aliases) ? aliases.slice(0, 10) : [])
+      .filter(value => typeof value === 'string' && value.trim() && value.length <= 300 && !/[\u0000-\u001f\u007f]/.test(value))
+      .map(value => value.trim());
+    // Keep the first two lookups stable. Further batches can reach official
+    // names even when punctuation has already used both slots.
+    const names = [...new Set([...variants.slice(0, 2), ...alternate.slice(0, 2), ...variants.slice(2)])].slice(0, variants.length > 2 ? 6 : 2);
     const key = JSON.stringify([title, names, year]);
     for (const [key, value] of cache) if (!value.users && value.expires <= now()) cache.delete(key);
     let entry = cache.get(key);
@@ -172,20 +178,33 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       for (const [index, name] of names.entries()) for (const channel of active) {
         if (!queries.some(query => query.channel === channel && query.name === name)) queries.push({ channel, name, index, depth: 0, before: undefined, exhausted: false, attempted: false });
       }
-      const maximum = Math.min(8, active.size === 1 ? Number(page) > 0 && reset ? 3 : names.length : 8);
+      const maximum = active.size === 1 ? Number(page) > 0 && reset ? 3 : Math.min(2, names.length) : 8;
       const available = () => queries.filter(query => active.has(query.channel) && !query.exhausted && !failed.has(query.channel));
       const snapshot = () => [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-      let readFailure = '';
+      let readFailure = '', queueBlocked = false;
       const fetchQuery = async query => {
         const duration = Math.max(1, Math.min(3000, end - now())), controller = new AbortController();
-        const abort = () => controller.abort(signal.reason), timeout = setTimeout(() => controller.abort(new Error('公开频道搜索超时')), duration);
+        const abort = () => controller.abort(signal.reason), expire = () => controller.abort(new Error('公开频道搜索超时'));
+        let timeout = setTimeout(expire, duration), queued = false;
+        // Pool readers share two slots with the APIs. Only the overall deadline
+        // runs in the queue. Standalone readers keep their immediate timeout.
+        const deferTimer = () => {
+          queued = true;
+          clearTimeout(timeout);
+          timeout = setTimeout(expire, Math.max(1, end - now()));
+          return remaining => {
+            queued = false;
+            clearTimeout(timeout);
+            timeout = setTimeout(expire, Math.min(duration, remaining));
+          };
+        };
         let onReadAbort;
         signal?.addEventListener('abort', abort, { once: true });
         const address = `https://t.me/s/${query.channel}?` + new URLSearchParams({ q: query.name, ...(query.before ? { before: query.before } : {}) });
         try {
           const result = await Promise.race([Promise.resolve().then(() => {
             signal?.throwIfAborted();
-            return read(address, duration, MAX_BODY, end, controller.signal);
+            return read(address, duration, MAX_BODY, end, controller.signal, deferTimer);
           }), new Promise((_, reject) => {
             onReadAbort = () => reject(controller.signal.reason);
             controller.signal.addEventListener('abort', onReadAbort, { once: true });
@@ -203,14 +222,21 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
           if (!query.exhausted) query.before = parsed.nextBefore;
           if (parsed.rows.length && typeof onResults === 'function') onResults(snapshot());
         } catch (error) {
-          signal?.throwIfAborted(); query.attempted = true; failed.add(query.channel);
+          signal?.throwIfAborted();
+          if (queued) {
+            // No request was sent. Leave this cursor available for "more".
+            queueBlocked = true;
+            reason = now() >= end ? '公开频道搜索排队超时' : '公开频道搜索排队繁忙，请稍后重试';
+            return;
+          }
+          query.attempted = true; failed.add(query.channel);
           readFailure = /超时|timeout|timed out/i.test(error?.message || '') ? '公开频道搜索超时' : '公开频道暂时无法读取';
         } finally {
           clearTimeout(timeout); signal?.removeEventListener('abort', abort);
           controller.signal.removeEventListener('abort', onReadAbort);
         }
       };
-      for (let requests = 0; requests < maximum && now() < end;) {
+      for (let requests = 0; requests < maximum && !queueBlocked && now() < end;) {
         signal?.throwIfAborted();
         const remaining = available(), rank = query => query.depth * names.length + query.index;
         const first = Math.min(...remaining.map(rank)), wave = remaining.filter(query => rank(query) === first).slice(0, Math.min(2, maximum - requests));

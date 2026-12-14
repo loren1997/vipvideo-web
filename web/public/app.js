@@ -2488,7 +2488,9 @@ function mountQuark(current) {
       try {
         const url = new URL(row.url), match = /^\/s\/([a-z0-9]{6,32})\/?$/i.exec(url.pathname), pwd = url.searchParams.get('pwd') || '';
         if (url.protocol !== 'https:' || url.hostname !== 'pan.quark.cn' || url.port || url.username || url.password || !match || !/^[A-Za-z0-9]{0,16}$/.test(pwd)) continue;
-        const safe = `https://pan.quark.cn/s/${match[1]}${pwd ? `?pwd=${pwd}` : ''}`;
+        const folder = /^#\/list\/share\/([a-f0-9]{32})\/?$/i.exec(url.hash)?.[1];
+        if (/^#\/list\//i.test(url.hash) && !folder && url.hash !== '#/list/share/0') continue;
+        const safe = `https://pan.quark.cn/s/${match[1]}${pwd ? `?pwd=${pwd}` : ''}${folder ? '#/list/share/' + folder : ''}`;
         links.set(safe, externalLink(typeof row.name === 'string' && row.name.trim() ? row.name.slice(0, 240) : '未标注片名的分享', safe, 'button subtle small'));
       } catch { /* 忽略不符合公开分享格式的外链。 */ }
     }
@@ -2512,6 +2514,10 @@ function mountQuark(current) {
   choices.setAttribute('aria-label', '查找并转存其他版本');
   const discovery = node('details', undefined, 'quark-discovery'), discoverySummary = node('summary', '搜索资源'); discovery.open = true;
   discovery.append(discoverySummary, feedback, choices, searchActions, telegramNote, accountNote, unverified); panel.append(discovery);
+  let searchOnOpen = false;
+  discovery.addEventListener('toggle', () => {
+    if (discovery.open && searchOnOpen && !loading && valid()) void load({ webSearch: true, automatic: false });
+  });
   let savedVersion = 0, savedLoaded = false;
   const savedButtons = [];
   const playbackStatus = assetId => assetId === (current.quarkSelectedAsset || current.quarkAsset) ? current.quarkPlaybackStatus : undefined;
@@ -2671,6 +2677,7 @@ function mountQuark(current) {
   shareSelect.addEventListener('change', () => { current.cancelQuarkSearch(); delete state.selectionRequired; void loadFiles(autoTransfer); }); fileSelect.addEventListener('change', () => { current.cancelQuarkSearch(); clearTimeout(current.quarkTimer); state.version++; delete state.ready; delete state.selection; result.replaceChildren(); clearPreparedSubtitles(); const file = state.files.find(value => value.id === fileSelect.value); transfer.disabled = !canTransfer || !file; fileSelect.title = file?.name || '请选择当前集视频'; const resource = state.resources.find(value => value.id === shareSelect.value); if (autoTransfer && resource && file) void prepare(resource, file); });
   async function load({ webSearch = false, restart = false, automatic = true, qas = false } = {}) {
     if (loading) return;
+    if (webSearch || qas) searchOnOpen = false;
     if (webSearch || qas) discovery.open = true;
     current.cancelQuarkSearch(); loading = true;
     const search = searchVersion; let configured = false, pendingSearch = false, searchLimitMs = 60000; more.disabled = retry.disabled = telegram.disabled = true;
@@ -2695,9 +2702,13 @@ function mountQuark(current) {
       autoTransfer = canTransfer && settings.autoSave === true;
       if (!canTransfer && !current.quarkOnly) { feedback.textContent = '连接并启用夸克后，可为当前单集准备网盘版本。'; choices.replaceChildren(button('设置夸克账号', () => goto('settings'), 'button small')); return; }
       configured = current.quarkOnly || canTransfer;
-      if (savedCount > 0 && automatic && !webSearch && !state.ready?.assetId) { feedback.textContent = '可播放已转存文件，也可继续搜索其他版本。'; return; }
-      if (state.ready && !webSearch && !qas) { if (shareSelect.options.length) choices.replaceChildren(shareField, fileField, actions); ready(state.ready); feedback.textContent = current.quarkAsset === state.ready.assetId ? quarkPlaybackMessage(current) : '当前文件已准备，可点击夸克播放。'; if (!state.ready.resume || current.quarkAsset) return; }
+      if (savedCount > 0 && automatic && !webSearch && !qas) {
+        searchOnOpen = !state.resources.length && !discovery.open;
+        if (!state.ready?.assetId) { feedback.textContent = '可播放已转存文件，也可继续搜索其他版本。'; return; }
+      }
+      if (state.ready && !webSearch && !qas) { if (shareSelect.options.length) choices.replaceChildren(shareField, fileField, actions); ready(state.ready); feedback.textContent = current.quarkAsset === state.ready.assetId ? quarkPlaybackMessage(current) : '当前文件已准备，可点击夸克播放。'; if (savedCount || !state.ready.resume || current.quarkAsset) return; }
       let autoSaveAvailable = autoTransfer && automatic && !webSearch && !qas && !state.ready?.assetId && current.flow.quarkAutomatic !== false;
+      let extended = false;
       async function update(poll = false) {
         if (!currentSearch()) return;
         loading = true; more.disabled = retry.disabled = telegram.disabled = true;
@@ -2721,18 +2732,30 @@ function mountQuark(current) {
             filePlaceholder('所选分享已不可用，请选择其他分享'); renderShareOptions();
           }
           const unverifiedCount = showUnverified(state.unverified), pending = data.pending === true || data.validationPending === true, wasPending = pendingSearch;
+          const hidden = Number.isSafeInteger(data.hiddenCount) && data.hiddenCount > 0 ? data.hiddenCount : 0;
+          const counts = [state.resources.length ? '已找到 ' + state.resources.length + ' 条可用分享' : '',
+            hidden ? '已排除 ' + hidden + ' 条不可用分享' : ''].filter(Boolean).join('，');
           retry.hidden = qas || !pending && (!!state.resources.length || !data.reason);
           pendingSearch = pending;
           if (!qas && !webSearch && !pending && !state.resources.length && Date.now() - startedAt < searchLimitMs) {
             webSearch = true; poll = false; autoSaveAvailable = false;
+            extended = true;
             feedback.textContent = '暂未找到可用视频，正在继续查询 Google 和公开网页…';
+            continue;
+          }
+          // A search started from a saved movie already runs in web mode.
+          // If every candidate failed, advance once instead of replaying page one.
+          if (webSearch && !qas && !extended && !pending && !state.resources.length && !unverifiedCount &&
+              (hidden || data.moreAvailable === true) && Date.now() - startedAt < searchLimitMs) {
+            extended = true; restart = false; poll = false; autoSaveAvailable = false; searchLimitMs = 100000;
+            feedback.textContent = (counts ? counts + '。' : '') + '正在查找下一批公开资源…';
             continue;
           }
           if (state.resources.length) {
             shareSelect.disabled = false;
             if (before !== JSON.stringify(state.resources) || !shareSelect.options.length) renderShareOptions(selected);
             if (!choices.contains(shareField)) choices.replaceChildren(shareField, fileField, actions);
-            if (!selected && !state.selectionRequired) { const runAutomatic = autoSaveAvailable; autoSaveAvailable = false; void loadFiles(runAutomatic, !state.ready?.resume); }
+            if (!selected && !state.selectionRequired) { const runAutomatic = autoSaveAvailable; autoSaveAvailable = false; void loadFiles(runAutomatic, !state.ready?.resume && !savedCount); }
           } else if (!pending) {
             feedback.textContent = data.reason || `暂未找到“${current.detail.title}”的夸克分享，普通播放不受影响。`; choices.replaceChildren();
           }
@@ -2743,6 +2766,7 @@ function mountQuark(current) {
               else if (!data.reason) notes.push('本轮未发现新增可用分享。');
             }
             else if (webSearch && added) notes.unshift(`找到新增${added}条可用分享，请核对当前集。`);
+            else if (webSearch && !state.resources.length && hidden) notes.unshift('未找到可用版本，已检查 ' + hidden + ' 条分享。');
             else if (webSearch && !data.hiddenCount && !unverifiedCount) notes.push('本轮未发现新增可用资源。');
             else if (wasPending && state.resources.length) notes.push('公开资源查找完成，可选择分享和当前集。');
             if (unverifiedCount) notes.push(`找到${unverifiedCount}条待确认链接，请展开后自行核对片名。`);
@@ -2751,6 +2775,8 @@ function mountQuark(current) {
           }
           if (pending) {
             feedback.textContent = qas ? '正在等待 Telegram 资源结果…' : current.quarkOnly ? '正在继续查找公开资源…' : '正在继续查找公开资源，普通播放不受影响…';
+            if (extended && !qas) feedback.textContent += ' 正在检查下一批。';
+            if (!qas && counts) feedback.textContent += ' ' + counts + '。';
             if (data.validationPending) feedback.textContent += ' 正在核验分享目录中的视频…';
             if (Date.now() - startedAt < searchLimitMs) {
               const delay = Number.isFinite(data.retryAfterMs) ? Math.min(5000, Math.max(500, data.retryAfterMs)) : 1500;
