@@ -76,7 +76,7 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
     // 仅复用同一组已验证公网 IP 的连接，DNS 候选变化仍需重新校验并建连。
     agent.getName = function (options) { return `${getName.call(this, options)}:${options.validatedAddress}`; };
   }
-  return async function safeRequest(value, { headers = {}, timeout = 8000, method = 'GET', body, followRedirects = true, signal, addressFallback = false, verifiedDnsOrigins } = {}) {
+  return async function safeRequest(value, { headers = {}, timeout = 8000, method = 'GET', body, followRedirects = true, signal, addressFallback = false, verifiedDnsOrigins, retrySlowRange = false } = {}) {
     if (!['GET', 'HEAD', 'POST'].includes(method)) throw failure('不支持的请求方法', 400);
     if (typeof followRedirects !== 'boolean') throw failure('重定向设置无效', 400);
     if (typeof addressFallback !== 'boolean') throw failure('地址备选设置无效', 400);
@@ -141,13 +141,24 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
             response.setTimeout?.(timeout, () => response.destroy(sourceTimeout('body', 'body', connectionAttempts())));
             resolve(response);
           });
-          const headerTimer = setTimeout(() => outgoing.destroy(sourceTimeout('headers', transportStage, connectionAttempts())), Math.max(1, deadline - Date.now()));
+          // An active encoder can run out of buffered video before a stalled range
+          // gets its first byte. Share the existing retry and deadline with TLS recovery.
+          const remainingMs = Math.max(1, deadline - Date.now());
+          const earlyRetry = retrySlowRange && addressFallback && method === 'GET' && /^bytes=\d+-\d+$/.test(attemptHeaders.range) &&
+            !retried && remainingMs > 10_000;
+          const headerTimer = setTimeout(() => outgoing.destroy(sourceTimeout('headers', transportStage, connectionAttempts())), earlyRetry ? 5000 : remainingMs);
           const cleanup = () => { clearTimeout(headerTimer); outgoing.off('socket', assigned); socket?.off('connect', connected); socket?.off('secureConnect', secured); };
           outgoing.once('socket', assigned);
           outgoing.once('response', cleanup);
           outgoing.once('error', error => {
             cleanup();
             if (!retried && !received && ['GET', 'HEAD'].includes(method) && !signal?.aborted && Date.now() < deadline) {
+              if (earlyRetry && error.code === 'MEDIA_SOURCE_TIMEOUT') {
+                retried = true;
+                const alternate = pinned.find(row => row.address !== (connectedAddress || pinned[0].address));
+                resolve(send(alternate ? [alternate] : pinned, true, connectionAttempts()));
+                return;
+              }
               if (outgoing.reusedSocket === true && error.code === 'ECONNRESET') {
                 retried = true;
                 resolve(send(pinned, true, connectionAttempts()));

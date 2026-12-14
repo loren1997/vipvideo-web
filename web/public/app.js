@@ -3109,7 +3109,12 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   });
   const full = button('全屏', async () => {
     try { if (document.fullscreenElement) await document.exitFullscreen(); else if (frame.requestFullscreen) await frame.requestFullscreen(); else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen(); else notify('当前浏览器不支持全屏。'); }
-    catch (error) { current.updateClock?.(); notify(error.message, true); }
+    catch (error) {
+      if (player !== current) return;
+      current.showFilmControls?.();
+      current.updateClock?.();
+      notify(current.transcoded && !document.fullscreenElement ? '浏览器未进入全屏。请确认播放窗口已激活，再点击“全屏”。' : error.message, true);
+    }
   });
   const qualityBar = node('div', undefined, 'player-toolbar player-quality-controls'); qualityBar.style.padding = '0'; qualityBar.style.minWidth = '0';
   const playbackMode = node('span', undefined, 'playback-mode'); playbackMode.setAttribute('aria-label', '当前播放方式'); playbackMode.setAttribute('aria-live', 'polite');
@@ -3119,8 +3124,14 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     if (player !== current) return;
     if (current.transcoded) {
       const height = Number(qualitySelect.value.replace('transcode-', '')); if (![720, 1080, 2160].includes(height)) return;
+      const switching = height !== (current.transcodeQuality || 720);
       current.transcodeQuality = height; refreshPlaybackQuality(current);
-      if (!playbackPaused(current)) void startCompatibility(current); return;
+      if (playbackPaused(current)) return;
+      const position = playPosition(current);
+      // Release the previous reader before the cloud source is inspected for the next resolution.
+      if (switching && current.quarkAsset && current.transcodeId) pauseCompatibility(current, { id: current.transcodeId, position });
+      void startCompatibility(current, position);
+      return;
     }
     if (current.quarkQualities?.length) {
       const id = qualitySelect.value, option = id === '-1' ? current.quarkDefault : current.quarkQualities.find(option => option.id === id);
@@ -3210,19 +3221,32 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     const { left, top, right, bottom } = filmControls.getBoundingClientRect();
     return clientX >= left && clientX < right && clientY >= top && clientY < bottom;
   };
+  let lastPointerX, lastPointerY;
   const pointerActivity = event => {
     const fullscreen = fullscreenCompatibility();
-    // Fullscreen hit targets change when a hidden toolbar becomes visible under the pointer.
-    if (fullscreen && (event.type === 'pointerenter' || event.type === 'mouseenter') && event.target !== frame) return;
+    // A layout change can retarget a stationary pointer after the controls disappear.
+    const entering = event.type === 'pointerenter' || event.type === 'mouseenter';
+    // Pointer events carry fractional pixels while matching mouse events use integers.
+    const x = Math.floor(event.clientX), y = Math.floor(event.clientY);
+    if (fullscreen && entering && event.target !== frame && pointerInside &&
+        lastPointerX === x && lastPointerY === y) return;
+    lastPointerX = x;
+    lastPointerY = y;
     pointerInside = true;
-    controlsHovered = event.pointerType !== 'touch' && (filmControls.contains(event.target) || (fullscreen && pointerInFilmControls(event)));
+    controlsHovered = event.pointerType !== 'touch' && (fullscreen ? pointerInFilmControls(event) : filmControls.contains(event.target));
     showControls(false);
   };
-  for (const event of ['pointermove', 'pointerenter', 'mousemove', 'mouseenter']) frame.addEventListener(event, pointerActivity, { ...controlOptions, capture: true });
+  const onPointerMove = event => {
+    if (fullscreenCompatibility()) {
+      if (event.clientX < 0 || event.clientY < 0 || event.clientX >= innerWidth || event.clientY >= innerHeight) return;
+    } else if (!(event.target instanceof Node) || !frame.contains(event.target)) return;
+    pointerActivity(event);
+  };
+  for (const event of ['pointermove', 'mousemove']) window.addEventListener(event, onPointerMove, { ...controlOptions, capture: true });
+  for (const event of ['pointerenter', 'mouseenter']) frame.addEventListener(event, pointerActivity, { ...controlOptions, capture: true });
   frame.addEventListener('focus', () => showControls(), controlOptions);
   window.addEventListener('focus', () => showControls(), controlOptions);
   for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, () => { pointerInside = false; controlsHovered = false; hideControls(); }, controlOptions);
-  filmControls.addEventListener('pointerenter', pointerActivity, controlOptions);
   filmControls.addEventListener('pointerleave', event => {
     if (fullscreenCompatibility() && pointerInFilmControls(event)) return;
     controlsHovered = false; scheduleControls();

@@ -409,6 +409,54 @@ test('header timeout diagnostics distinguish queued, TCP, TLS and connected wait
   }
 });
 
+test('slow sequential ranges share a single fresh retry and the original header deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const settings = { headers: { range: 'bytes=8388608-16777215' }, timeout: 20_000, addressFallback: true, retrySlowRange: true };
+  for (const stall of [false, true]) {
+    const calls = [];
+    const request = createRequest({ lookup: async () => [{ address: '8.8.8.8', family: 4 }, { address: '1.1.1.1', family: 4 }],
+      httpsRequest: resetTransport([{ stall: true }, { stall, status: 206 }], calls) });
+    const pending = request('https://cdn.example/video', settings);
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(4999);
+    assert.equal(calls.length, 1);
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].outgoing.destroyed, true);
+    assert.equal(calls[1].options.agent.keepAlive, false);
+    assert.equal(calls[1].options.validatedAddress, '1.1.1.1');
+    assert.equal(calls[1].options.headers.range, settings.headers.range);
+    if (stall) {
+      t.mock.timers.tick(14999);
+      assert.ok(!calls[1].outgoing.destroyed);
+      t.mock.timers.tick(1);
+      await assert.rejects(pending, { code: 'MEDIA_SOURCE_TIMEOUT' });
+    } else assert.equal((await pending).statusCode, 206);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('slow range recovery never retries an HTTP rejection, cancellation or a non-range request', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  for (const mode of ['denied', 'cancelled', 'ordinary']) {
+    const calls = [], controller = new AbortController();
+    const request = createRequest({ lookup: async () => [{ address: '8.8.8.8', family: 4 }],
+      httpsRequest: resetTransport([{ stall: mode !== 'denied', status: 403 }], calls) });
+    const pending = request('https://cdn.example/video', { signal: controller.signal, timeout: 20_000, addressFallback: true,
+      retrySlowRange: true, headers: mode === 'ordinary' ? {} : { range: 'bytes=10-20' } });
+    await new Promise(resolve => setImmediate(resolve));
+    if (mode === 'denied') assert.equal((await pending).statusCode, 403);
+    else {
+      if (mode === 'ordinary') t.mock.timers.tick(6000);
+      assert.ok(!calls[0].outgoing.destroyed);
+      controller.abort();
+      await assert.rejects(pending, error => error.cause?.code === 'ABORT_ERR');
+    }
+    assert.equal(calls.length, 1);
+  }
+});
+
 test('reused GET and HEAD resets retry once on a fresh bounded agent with the same pinned address and Range', async () => {
   for (const method of ['GET', 'HEAD']) {
     const calls = []; let lookups = 0;

@@ -1006,6 +1006,11 @@ try {
       quarkMode = 'requires'; transcodeMode = 'enabled'; transcodeDuration = 1200;
       const { page: p } = await open({ viewport: { width: 1280, height: 800 } }); await installRealHls(p);
       const video = await startCloudHls(p), frame = p.locator('.player-frame');
+      await frame.evaluate(el => { el.requestFullscreen = () => Promise.reject(new TypeError('Permissions check failed')); });
+      await p.getByRole('button', { name: '全屏', exact: true }).click();
+      await p.getByText('浏览器未进入全屏。请确认播放窗口已激活，再点击“全屏”。', { exact: true }).waitFor();
+      assert.equal(await frame.evaluate(el => document.fullscreenElement === el), false);
+      await frame.evaluate(el => { delete el.requestFullscreen; });
       await p.getByRole('button', { name: '全屏', exact: true }).click();
       await until(() => frame.evaluate(el => document.fullscreenElement === el), '真实兼容视频进入全屏');
       const controls = p.locator('#full-film-controls');
@@ -1045,6 +1050,18 @@ try {
       assert.equal(await controls.isHidden(), true, '真实全屏兼容播放闲置时隐藏控制条');
       await video.dispatchEvent('pointerenter', { bubbles: false, pointerType: 'mouse', clientX: 641, clientY: 400 });
       assert.equal(await controls.isHidden(), true, '全屏内部元素的命中目标变化不能唤醒控制条');
+      await video.dispatchEvent('pointerenter', { bubbles: false, pointerType: 'mouse', clientX: 645, clientY: 405 });
+      assert.equal(await controls.isVisible(), true, '鼠标从新位置移入全屏视频时立即显示控制条');
+      await p.clock.fastForward(3001);
+      for (const [target, type] of [['window', 'mousemove'], ['document', 'pointermove']]) {
+        assert.equal(await controls.isHidden(), true, '全屏控制条恢复闲置隐藏');
+        await p.evaluate(({ target, type }) => {
+          const Mouse = type === 'pointermove' ? PointerEvent : MouseEvent;
+          (target === 'window' ? window : document).dispatchEvent(new Mouse(type, { clientX: 651, clientY: 401 }));
+        }, { target, type });
+        assert.equal(await controls.isVisible(), true, `全屏期间 ${target} 收到 ${type} 时唤醒控制条`);
+        await p.clock.fastForward(3001);
+      }
       await video.dispatchEvent('waiting'); assert.equal(await controls.isHidden(), true, '首帧后的缓冲不能唤醒隐藏的全屏控制条');
       const bottom = await controls.evaluate(el => { const { left, width, bottom } = el.getBoundingClientRect(); return { x: left + width / 2, y: bottom - 4 }; });
       await p.mouse.move(bottom.x, bottom.y); assert.equal(await controls.isVisible(), true, '直接移入隐藏控制条的位置会显示控制条');
@@ -2990,7 +3007,16 @@ try {
       assert.equal(transcodeStarts.at(-1).quality, 2160); assert.equal(transcodeStarts.at(-1).position, 7);
       await until(() => p.getByLabel('当前播放方式', { exact: true }).textContent().then(text => /软件兼容播放.*\d+×\d+/.test(text)), '兼容播放显示实际尺寸');
       assert.doesNotMatch(await p.getByLabel('当前播放方式', { exact: true }).textContent(), /4K/, '低分辨率样例不能冒充4K输出');
-      await quality.selectOption('transcode-1080'); await until(() => transcodeStarts.at(-1).quality === 1080, '播放中明确切换1080上限');
+      const previousStarts = transcodeStarts.length, previousStops = transcodeStops.length;
+      holdTranscodeStop = true;
+      await quality.selectOption('transcode-1080');
+      await until(() => typeof releaseTranscodeStop === 'function', '播放中切档先停止旧任务');
+      assert.equal(transcodeStarts.length, previousStarts, '旧任务停止前不能并发探测下一档');
+      assert.equal(transcodeStops.length, previousStops + 1);
+      assert.equal(await p.evaluate(() => window.cloudHlsInstances.at(-1).stopLoads), 1, '切档停止旧清单轮询');
+      holdTranscodeStop = false; releaseTranscodeStop(); releaseTranscodeStop = null;
+      await until(() => transcodeStarts.at(-1).quality === 1080, '播放中明确切换1080上限');
+      await until(() => video.evaluate(v => v.readyState >= 2 && !v.paused), '新画质从切换位置恢复播放');
     });
     await withCloudFixture(async open => {
       quarkQualityFixture = 'official'; transcodeMode = 'enabled'; const { page: p } = await open({ clock: true }); await prepareCloudFile(p); await playCloudFile(p);

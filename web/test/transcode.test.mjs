@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
-import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { createServer } from 'node:http';
@@ -152,7 +152,7 @@ test('hardware video can begin with three buffered fragments while live playback
   } finally { await f.close(); }
 });
 
-test('1080p VAAPI startup waits for twelve seconds of distinct, nonempty fragments', { timeout: 2000 }, async t => {
+for (const quality of [1080, 2160]) test(`${quality}p VAAPI startup waits for twelve seconds of distinct, nonempty fragments`, { timeout: 2000 }, async t => {
   let lastFragmentReady = false;
   const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { now: () => 1000 }, run: async ({ args, child }) => {
     const playlist = args.at(-1), dir = join(playlist, '..');
@@ -173,14 +173,17 @@ test('1080p VAAPI startup waits for twelve seconds of distinct, nonempty fragmen
     await writeFile(join(dir, 'segment000003.ts'), fragment);
   } });
   try {
-    const task = await start(f.service, { quality: 1080, signal: t.signal });
+    const task = await start(f.service, { quality, signal: t.signal });
     assert.equal(task.acceleration, 'vaapi');
     assert.equal(lastFragmentReady, true);
   } finally { await f.close(); }
 });
 
-for (const [limit, startupTimeout, waitLimit] of [['startup deadline', 600, 500], ['reserve wait limit', 20_000, 8000]]) {
-  test(`1080p VAAPI startup releases playable video at the ${limit}`, { timeout: 2000 }, async t => {
+for (const [quality, limit, startupTimeout, waitLimit] of [
+  [1080, 'startup deadline', 600, 500], [1080, 'reserve wait limit', 20_000, 8000],
+  [2160, 'startup deadline', 600, 500], [2160, 'reserve wait limit', 30_000, 10_000],
+]) {
+  test(`${quality}p VAAPI startup releases playable video at the ${limit}`, { timeout: 2000 }, async t => {
     let clock = 1000;
     const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { startupTimeout, now: () => clock }, run: async ({ write }) => {
       await write();
@@ -190,12 +193,30 @@ for (const [limit, startupTimeout, waitLimit] of [['startup deadline', 600, 500]
       clock += 1;
     } });
     try {
-      const task = await start(f.service, { quality: 1080, signal: t.signal });
+      const task = await start(f.service, { quality, signal: t.signal });
       assert.equal(task.acceleration, 'vaapi');
       assert.equal(clock, 1000 + waitLimit);
     } finally { await f.close(); }
   });
 }
+
+test('4K VAAPI on demand allows a slow cold start without extending the live deadline', { timeout: 2000 }, async t => {
+  let clock = 1000;
+  const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { startupTimeout: undefined, now: () => clock }, run: async ({ args, child }) => {
+    const playlist = args.at(-1);
+    clock += 21_000;
+    await new Promise(done => setTimeout(done, 15));
+    if (child.finished) return;
+    await writeFile(join(playlist, '..', 'segment000000.ts'), Buffer.alloc(752, 0x47));
+    await writeFile(playlist, manifest + '#EXT-X-ENDLIST\n');
+  } });
+  try {
+    const task = await start(f.service, { quality: 2160, signal: t.signal });
+    assert.equal(task.acceleration, 'vaapi');
+    await f.service.cancel(task.id, 'device-a');
+    await assert.rejects(start(f.service, { quality: 2160, live: true, signal: t.signal }), statusError(504));
+  } finally { await f.close(); }
+});
 
 test('1080p VAAPI startup releases a short finished video', { timeout: 2000 }, async t => {
   const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, di: { now: () => 1000 }, run: async ({ args }) => {
@@ -222,6 +243,53 @@ test('trusted original Dolby proof avoids duplicate inspection and keeps encoder
     assert.equal(f.calls.filter(call => call.args.includes('-show_entries')).length, 0);
     assert.deepEqual(source.calls, ['bytes=0-8388607']);
   } finally { await f.close(); }
+});
+
+test('4K recovery is confined to consecutive encoder reads and diagnostics omit source details', async () => {
+  const reads = [], warnings = [];
+  let input, playlist;
+  const media = createMedia({ request: async (_url, { headers, retrySlowRange }) => {
+    reads.push([headers.range, Boolean(retrySlowRange)]);
+    const range = headers.range.slice(6);
+    return Object.assign(Readable.from([Buffer.alloc(4)]), { statusCode: 206,
+      headers: { 'content-range': `bytes ${range}/64`, 'content-length': '4' } });
+  } });
+  const read = async range => {
+    const response = await fetch(input, { headers: { range } });
+    assert.equal((await response.arrayBuffer()).byteLength, 4);
+  };
+  const f = await fixture({ media, gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' },
+    di: { logger: { warn: (...args) => warnings.push(args), error: console.error } },
+    run: async ctx => {
+      input = ctx.input; playlist = ctx.args.at(-1);
+      await read('bytes=0-3');
+      await read('bytes=4-7');
+      await ctx.write();
+      await writeFile(playlist + '.tmp', manifest + '#EXTINF:10,\nsegment000001.ts\n');
+      await rename(playlist + '.tmp', playlist);
+    },
+  });
+  let server;
+  try {
+    const task = await start(f.service, { quality: 2160, episode: { ...rawDolby, sourceColorSpace: 'dolby-vision' }, trustedColorProbe: trustedDolbyProof });
+    await read('bytes=8-11');
+    await read('bytes=24-27');
+    assert.deepEqual(reads, [['bytes=0-3', false], ['bytes=4-7', false], ['bytes=8-11', true], ['bytes=24-27', false]]);
+    server = await assetServer(f.service, task.id);
+    const old = new Date(Date.now() - 10_000);
+    await utimes(playlist, old, old);
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(server.origin + '/index.m3u8');
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+    assert.equal(warnings.length, 1);
+    const detail = JSON.parse(warnings[0][1]);
+    assert.equal(detail.bytes, 16);
+    assert.equal(detail.openReads, 0);
+    assert.ok(detail.playlistAgeMs >= 6000);
+    assert.doesNotMatch(JSON.stringify(warnings), /http|token|original\.mkv/);
+  } finally { await server?.close(); await f.close(); }
 });
 
 test('trusted original Dolby proof never substitutes missing RPU or a different stream kind', async () => {

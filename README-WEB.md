@@ -163,6 +163,18 @@ docker compose -f docker-compose.yml -f compose.gpu.yaml exec -T web \
 
 Intel 核显 NAS 推荐直接使用上面的 [单文件部署](#intel-核显-nas-单文件部署)，其中已包含本节的核显、夸克搜索和资源保护配置。
 
+**4K 硬件点播的可选内存设置**
+
+如果在 4K 转码时看到 Docker 记录了 `oom` 和退出码 137，确认宿主机有足够余量后，可以把 [compose.4k.yaml](compose.4k.yaml) 放在现有配置列表的最后。它仅将 web 容器的内存和内存加交换空间上限都设为 1536 MiB，保留原来的 CPU、核显和临时目录设置。以后重建容器时也要带上此文件。
+
+使用单文件部署时可以这样启动已有服务。
+
+```sh
+RENDER_GID="$(stat -c %g /dev/dri/renderD128)" docker compose -f docker-compose.nas.yml -f compose.4k.yaml up -d --no-deps web
+```
+
+4K 核显点播启动时会尝试准备 12 秒的可播分片，额外等待最多 10 秒。若播放中出现持续缓冲，可用 `docker logs --since 10m vipvideo-web-web-1 2>&1 | grep '4K 转码出片延迟'` 查看清单停更时长和原片读取情况。清单超过 6 秒没有更新时，服务每 20 秒最多记录一次。原片启用分段读取时，`openReads` 表示未完成的读取数，`firstByteMs` 表示最近一段读到首字节的用时，`lastReadAgoMs` 表示距上次读到数据的时间。没有相关数据时显示 `null`。
+
 启用 [compose.plex-safe.yaml](compose.plex-safe.yaml)：本应用限制为 1 核 CPU、768 MiB 内存、128 个进程，禁用 swap，降低 CPU / 磁盘竞争权重；转码分片放在 128 MiB 内存临时目录。软件编码与 CPU 回退关闭，硬件不可用时提示失败；直连和普通媒体转发仍可使用。可选 PanSou 配置降低至 0.25 核、单后台 worker、384 MiB 内存。
 
 保护模式将影视接口后台检测和公开订阅发现改为每 60 分钟，订阅刷新保持每 6 小时；直播后台每轮结束至少等待 60 秒，一轮最多 5 条、单并发，直播页面每 30 秒刷新检测结果。手动检测、更新、搜索和点开频道仍保留主动验证能力。减少后台扫描会延长首次发现频道和新订阅的时间。

@@ -55,7 +55,7 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
       return { url, type: episode.type, proxyUrl: proxyUrl(url, episode.type) };
     },
 
-    async serve(req, res, token) {
+    async serve(req, res, token, { retrySlowRange = false } = {}) {
       const data = verify(token);
       const headers = {};
       if (req.headers.range) {
@@ -79,7 +79,7 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
       res.once('close', cancel);
       try {
         if (req.aborted || res.destroyed) { cancel(); return; }
-        upstream = await request(data.url, { headers, method: req.method || 'GET', timeout: 8000, signal: controller.signal });
+        upstream = await request(data.url, { headers, method: req.method || 'GET', timeout: 8000, signal: controller.signal, ...(retrySlowRange ? { retrySlowRange } : {}) });
         if (req.aborted || res.destroyed) { cancel(); return; }
         if (![200, 206, 304, 416].includes(upstream.statusCode)) {
           const status = Number.isInteger(upstream.statusCode) && upstream.statusCode >= 400 && upstream.statusCode <= 599 ? upstream.statusCode : 502;

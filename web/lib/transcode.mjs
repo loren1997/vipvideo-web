@@ -60,7 +60,7 @@ export function supportsDolbyMapping(proof) {
     proof.rpuSeen === true && proof.blPresent === true && proof.elPresent === false;
 }
 
-export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeSetPriority, platform = process.platform, env = process.env, now = Date.now, tmpRoot = tmpdir(), device = '/dev/dri/renderD128', startupTimeout = 20_000, probeTimeout = 6000, killTimeout = 1500, idleTimeout = 120_000, pollInterval = 50, logger = console } = {}) {
+export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeSetPriority, platform = process.platform, env = process.env, now = Date.now, tmpRoot = tmpdir(), device = '/dev/dri/renderD128', startupTimeout, probeTimeout = 6000, killTimeout = 1500, idleTimeout = 120_000, pollInterval = 50, logger = console } = {}) {
   const enabled = String(env.TRANSCODE_ENABLED ?? 'true').toLowerCase() !== 'false';
   const preference = ['auto', 'software', 'vaapi'].includes(env.TRANSCODE_ACCEL) ? env.TRANSCODE_ACCEL : 'auto';
   const allowSoftware = String(env.TRANSCODE_ALLOW_SOFTWARE ?? 'true').toLowerCase() !== 'false';
@@ -246,6 +246,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     if (window <= 0 || !Number.isSafeInteger(start + window - 1) || scope.total !== undefined && start >= scope.total) throw reject('request-range');
     const end = Math.min(start + window - 1, wantedEnd ?? Infinity, scope.total === undefined ? Infinity : scope.total - 1);
     req.headers.range = `bytes=${start}-${end}`;
+    if (encoder) {
+      scope.requestAt = now();
+      scope.firstByteAt = null;
+    }
     scope.requests++; scope.responses.add(res);
     let reserved = req.method === 'HEAD' ? 0 : end - start + 1, left = reserved, checked = false, released = false;
     scope.reserved += reserved;
@@ -276,7 +280,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       const size = typeof chunk === 'string' ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined) : chunk?.byteLength || 0;
       if (size > left || !encoder && scope.bytes + size > 16 * 1024 * 1024) { reject('excess-body'); return false; }
       left -= size; reserved -= size; scope.reserved -= size; scope.bytes += size;
-      if (size > 0) scope.lastReadAt = now();
+      if (size > 0) {
+        scope.lastReadAt = now();
+        if (encoder) scope.firstByteAt ??= scope.lastReadAt;
+      }
       return true;
     };
     const writeHead = res.writeHead.bind(res), write = res.write.bind(res), endResponse = res.end.bind(res), destroy = res.destroy.bind(res);
@@ -292,6 +299,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (res.destroyed) return res;
       if (!headers(res.statusCode) || chunk && !count(chunk, encoding)) return res;
       if (req.method !== 'HEAD' && left !== 0) { reject('truncated-body'); return res; }
+      if (encoder && req.method === 'GET') scope.nextStart = start + Number(res.getHeader('content-length'));
       return endResponse(chunk, encoding, callback);
     };
     return sourceFailed;
@@ -325,7 +333,9 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
           return end(body, encoding, callback);
         };
         sourceFailed = guardSourceRead(task, req, res);
-        await task.media.serve(req, res, parsed.searchParams.get('token'));
+        const retrySlowRange = task.acceleration === 'vaapi' && task.quality === 2160 && !task.live &&
+          task.encoderReads?.nextStart > 0 && req.headers.range?.startsWith(`bytes=${task.encoderReads.nextStart}-`);
+        await task.media.serve(req, res, parsed.searchParams.get('token'), { retrySlowRange });
       } catch (error) {
         if (res.destroyed) return;
         if (!valid(task) || req.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') { res.destroy(); return; }
@@ -527,7 +537,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   }
   async function ready(task, deadline, acceleration) {
     const bufferHardwareVideo = acceleration === 'vaapi' && !task.live;
-    const bufferFullHd = bufferHardwareVideo && task.quality === 1080;
+    const reserveWaitMs = task.quality === 2160 ? 10_000 : task.quality === 1080 ? 8000 : 2500;
     let bufferUntil;
     while (now() < deadline) {
       assertValid(task);
@@ -542,10 +552,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         if (buffered.length >= required && (await Promise.all(buffered.slice(0, required).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) {
           task.produced = true;
           if (!bufferHardwareVideo || ended) return;
-          // Build a reserve for 1080p read stalls while keeping it within the existing startup deadline.
-          bufferUntil ??= Math.min(now() + (bufferFullHd ? 8000 : 2500), deadline - Math.max(100, pollInterval));
+          // Bound the wait even when a slow input cannot fill the reserve in time.
+          bufferUntil ??= Math.min(now() + reserveWaitMs, deadline - Math.max(100, pollInterval));
           if (now() >= bufferUntil) return;
-          const reserve = bufferFullHd ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
+          const reserve = task.quality >= 1080 ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
           if (reserve.length && (await Promise.all(reserve.map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) return;
         }
       } catch (error) { if (!['ENOENT'].includes(error.code)) throw error; }
@@ -610,7 +620,8 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
           catch { if (preference === 'vaapi' || !allowSoftware) throw failure('GPU 不可访问，已停止兼容播放以避免软件编码，请检查核显映射与权限', 503); }
         }
         if (acceleration === 'software' && !allowSoftware) throw failure('软件兼容编码已关闭，请使用可用的核显或切换播放线路', 503);
-        const deadline = now() + startupTimeout;
+        const uhdOnDemand = acceleration === 'vaapi' && quality === 2160 && !live;
+        const deadline = now() + (startupTimeout ?? (uhdOnDemand ? 30_000 : 20_000));
         await checkResumeRange(task, deadline); assertValid(task);
         // Only the server's current original-file lease supplies this proof.
         if (task.type !== 'hls' && task.colorSpace === 'dolby-vision' && task.sourceColorSpace === 'dolby-vision' &&
@@ -661,6 +672,20 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       catch (error) { if (error.code === 'ENOENT') throw failure('兼容播放分片尚未生成或已过期', 404); throw error; }
       if (!info.isFile()) throw failure('媒体文件无效', 403);
       assertValid(task); armIdle(task);
+      if (file === 'index.m3u8' && task.quality === 2160 && !task.live && !task.attempt.done) {
+        const age = Math.round(Date.now() - info.mtimeMs);
+        if (age >= 6000 && (task.lastSlowLog == null || now() - task.lastSlowLog >= 20_000)) {
+          const input = task.encoderReads;
+          task.lastSlowLog = now();
+          logger.warn?.('4K 转码出片延迟', JSON.stringify({
+            acceleration: task.acceleration, playlistAgeMs: age,
+            openReads: input?.responses.size ?? null, bytes: input?.bytes ?? null,
+            requestAgeMs: input?.requestAt == null ? null : task.lastSlowLog - input.requestAt,
+            firstByteMs: input?.firstByteAt == null ? null : input.firstByteAt - input.requestAt,
+            lastReadAgoMs: input?.lastReadAt == null ? null : task.lastSlowLog - input.lastReadAt,
+          }));
+        }
+      }
       let start = 0, end = info.size - 1;
       if (req.headers?.range && file !== 'index.m3u8') {
         const match = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);

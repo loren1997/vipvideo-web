@@ -1,0 +1,4 @@
+services:
+  web:
+    mem_limit: 1536m
+    memswap_limit: 1536m
