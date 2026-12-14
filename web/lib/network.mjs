@@ -67,6 +67,15 @@ export function validateUrl(value) {
   return url;
 }
 
+export function matchingRange(status, header, start, end) {
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(header('content-range') || ''));
+  if (status !== 206 || !match) return false;
+  const [first, last, size] = match.slice(1).map(Number), length = header('content-length');
+  return [first, last, size].every(Number.isSafeInteger) && first === start && last >= first && size > last &&
+    (end === undefined || last === Math.min(end, size - 1)) &&
+    (length === undefined || length === null || /^\d+$/.test(String(length)) && Number(length) === last - first + 1);
+}
+
 export function createRequest({ lookup = dnsLookup, httpRequest = http.request, httpsRequest = https.request } = {}) {
   const pools = keepAlive => ({ 'http:': new http.Agent({ keepAlive, maxSockets: 6, maxTotalSockets: 24, maxFreeSockets: 2, timeout: 15000 }),
     'https:': new https.Agent({ keepAlive, maxSockets: 6, maxTotalSockets: 24, maxFreeSockets: 2, timeout: 15000 }) });
@@ -95,7 +104,7 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
         const literalFamily = isIP(hostname);
         const records = await Promise.race([
           literalFamily ? [{ address: hostname, family: literalFamily }] : lookup(hostname, { all: true, verbatim: true }, {
-            origin: url.origin, standardHttps: url.protocol === 'https:' && !url.port, verifiedDnsOrigins,
+            origin: url.origin, standardHttps: url.protocol === 'https:' && !url.port, verifiedDnsOrigins, deadline, signal,
           }),
           new Promise((_, reject) => { timer = setTimeout(() => reject(sourceTimeout('dns')), remaining); }),
         ]).finally(() => clearTimeout(timer));
@@ -128,6 +137,13 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
             socket.once('connect', connected); socket.once('secureConnect', secured);
           };
           const addressKey = pinned.length === 1 ? pinned[0].address : pinned.map(record => `${record.family}/${record.address}`).join(',');
+          const activeRange = retrySlowRange && addressFallback && method === 'GET' && !retried &&
+            /^bytes=(\d+)-(\d+)$/.exec(attemptHeaders.range);
+          const retryRange = () => {
+            retried = true;
+            const alternate = pinned.find(row => row.address !== (connectedAddress || pinned[0].address));
+            resolve(send(alternate ? [alternate] : pinned, true, connectionAttempts()));
+          };
           const outgoing = transport(url, {
             method, agent: (fresh ? retryAgents : agents)[url.protocol], validatedAddress: addressKey, signal,
             autoSelectFamily: pinned.length > 1,
@@ -138,14 +154,21 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
               : process.nextTick(callback, null, pinned[0].address, pinned[0].family),
           }, response => {
             received = true;
+            // Only retry before exposing any bytes. A second bad range still
+            // reaches the bridge's fail-closed validation, never the decoder.
+            if (activeRange && !retried && [200, 206].includes(response.statusCode) && !signal?.aborted && Date.now() < deadline &&
+                !matchingRange(response.statusCode, key => response.headers[key], Number(activeRange[1]), Number(activeRange[2]))) {
+              response.destroy();
+              retryRange();
+              return;
+            }
             response.setTimeout?.(timeout, () => response.destroy(sourceTimeout('body', 'body', connectionAttempts())));
             resolve(response);
           });
           // An active encoder can run out of buffered video before a stalled range
           // gets its first byte. Share the existing retry and deadline with TLS recovery.
           const remainingMs = Math.max(1, deadline - Date.now());
-          const earlyRetry = retrySlowRange && addressFallback && method === 'GET' && /^bytes=\d+-\d+$/.test(attemptHeaders.range) &&
-            !retried && remainingMs > 10_000;
+          const earlyRetry = activeRange && remainingMs > 10_000;
           const headerTimer = setTimeout(() => outgoing.destroy(sourceTimeout('headers', transportStage, connectionAttempts())), earlyRetry ? 5000 : remainingMs);
           const cleanup = () => { clearTimeout(headerTimer); outgoing.off('socket', assigned); socket?.off('connect', connected); socket?.off('secureConnect', secured); };
           outgoing.once('socket', assigned);
@@ -153,10 +176,9 @@ export function createRequest({ lookup = dnsLookup, httpRequest = http.request, 
           outgoing.once('error', error => {
             cleanup();
             if (!retried && !received && ['GET', 'HEAD'].includes(method) && !signal?.aborted && Date.now() < deadline) {
-              if (earlyRetry && error.code === 'MEDIA_SOURCE_TIMEOUT') {
-                retried = true;
-                const alternate = pinned.find(row => row.address !== (connectedAddress || pinned[0].address));
-                resolve(send(alternate ? [alternate] : pinned, true, connectionAttempts()));
+              if ((earlyRetry && error.code === 'MEDIA_SOURCE_TIMEOUT') ||
+                  (activeRange && ['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(error.code))) {
+                retryRange();
                 return;
               }
               if (outgoing.reusedSocket === true && error.code === 'ECONNRESET') {
@@ -213,32 +235,44 @@ const QUARK_DRIVE_HOSTS = new Set(['drive.quark.cn', 'drive-h.quark.cn']);
 const EMPTY_DNS_ERRORS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']);
 export const isQuarkHostname = hostname => ['quark.cn', 'uc.cn'].some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
 
-function createPublicDnsRequest(allowFallback, { lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}) {
+function createPublicDnsRequest(allowFallback, { lookup = dnsLookup, dohRequest = request, now = Date.now, httpRequest, httpsRequest } = {}, { retryDns = false } = {}) {
   const cache = new Map(), flights = new Map();
+  const dnsTimeout = 2200;
 
-  async function resolvePublic(hostname) {
+  async function queryPublic(hostname) {
+    const query = new URLSearchParams({ name: hostname, type: 'A' });
+    const signal = AbortSignal.timeout(dnsTimeout);
+    let response;
+    try {
+      // The literal resolver address avoids another lookup through the same NAS DNS.
+      response = await dohRequest(`https://1.1.1.1/dns-query?${query}`, {
+        headers: { accept: 'application/dns-json' }, followRedirects: false, timeout: dnsTimeout, signal,
+      });
+      if (response.statusCode !== 200) return { transient: [500, 502, 503, 504].includes(response.statusCode) };
+      const answer = JSON.parse(await readText(response, 16 * 1024));
+      if (answer.Status !== 0 || !Array.isArray(answer.Answer)) return { transient: answer.Status === 2 };
+      const addresses = answer.Answer.filter(row => row?.type === 1 && isIP(row.data) === 4 && isPublicAddress(row.data));
+      let ttl = 30;
+      for (const row of addresses) if (Number.isInteger(row.TTL) && row.TTL >= 0) ttl = Math.min(ttl, row.TTL);
+      return { records: addresses.map(row => ({ address: row.data, family: 4 })), ttl };
+    } catch (error) {
+      const code = error.transportCode ?? error.cause?.code ?? error.code;
+      return { transient: signal.aborted || code === 'MEDIA_SOURCE_TIMEOUT' || RETRYABLE_CONNECTION_ERRORS.has(code) };
+    } finally { response?.destroy(); }
+  }
+
+  async function resolvePublic(hostname, { deadline, signal }) {
     const cached = cache.get(hostname);
     if (cached?.until > now()) return cached.records;
     if (!flights.has(hostname)) {
-      const query = new URLSearchParams({ name: hostname, type: 'A' });
-      const signal = AbortSignal.timeout(2200);
       const flight = (async () => {
-        let response, records = [], ttl = 30;
-        try {
-          // The literal resolver address avoids another lookup through the same NAS DNS.
-          response = await dohRequest(`https://1.1.1.1/dns-query?${query}`, {
-            headers: { accept: 'application/dns-json' }, followRedirects: false, timeout: 2200, signal,
-          });
-          if (response.statusCode === 200) {
-            const answer = JSON.parse(await readText(response, 16 * 1024));
-            if (answer.Status === 0 && Array.isArray(answer.Answer)) {
-              const addresses = answer.Answer.filter(row => row?.type === 1 && isIP(row.data) === 4 && isPublicAddress(row.data));
-              records = addresses.map(row => ({ address: row.data, family: 4 }));
-              for (const row of addresses) if (Number.isInteger(row.TTL) && row.TTL >= 0) ttl = Math.min(ttl, row.TTL);
-            }
-          }
-        } catch { /* Preserve the explicit public DNS failure at the catalog boundary. */ }
-        finally { response?.destroy(); }
+        // Retry only DNS before opening the API connection. Never replay a Quark POST.
+        let result = await queryPublic(hostname);
+        if (retryDns && result.transient && !signal?.aborted && deadline - Date.now() > dnsTimeout) {
+          result = await queryPublic(hostname);
+        }
+        // Coalesce bursts, but let the player's 700 ms startup retry query DNS again.
+        const { records = [], ttl = retryDns && result.transient ? 0.5 : 30 } = result;
         cache.delete(hostname);
         cache.set(hostname, { records, until: now() + ttl * 1000 });
         if (cache.size > 128) cache.delete(cache.keys().next().value);
@@ -258,7 +292,7 @@ function createPublicDnsRequest(allowFallback, { lookup = dnsLookup, dohRequest 
       records = [];
     }
     if (!known || records.some(record => isPublicAddress(record.address))) return records;
-    const publicRecords = await resolvePublic(hostname);
+    const publicRecords = await resolvePublic(hostname, context);
     if (publicRecords.length) return publicRecords;
     throw Object.assign(failure('域名未能通过系统或备用 DNS 解析到公网地址', 403), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE', stage: 'dns', transportStage: 'dns' });
   } });
@@ -271,7 +305,7 @@ export function createCatalogSourceRequest(options) {
 export const requestCatalogSource = createCatalogSourceRequest();
 
 export function createQuarkDriveRequest(options) {
-  const request = createPublicDnsRequest(hostname => QUARK_DRIVE_HOSTS.has(hostname), options);
+  const request = createPublicDnsRequest(hostname => QUARK_DRIVE_HOSTS.has(hostname), options, { retryDns: true });
   return async (value, settings) => {
     const url = validateUrl(value);
     if (url.protocol !== 'https:' || url.port || !QUARK_DRIVE_HOSTS.has(url.hostname) || !url.pathname.startsWith('/1/clouddrive/')) {
@@ -285,7 +319,7 @@ export const requestQuarkDrive = createQuarkDriveRequest();
 
 export function createQuarkMediaRequest(options) {
   return createPublicDnsRequest((hostname, { standardHttps, origin, verifiedDnsOrigins }) => standardHttps &&
-    (isQuarkHostname(hostname) || verifiedDnsOrigins instanceof Set && verifiedDnsOrigins.has(origin)), options);
+    (isQuarkHostname(hostname) || verifiedDnsOrigins instanceof Set && verifiedDnsOrigins.has(origin)), options, { retryDns: true });
 }
 
 export const requestQuarkMedia = createQuarkMediaRequest();

@@ -150,6 +150,67 @@ test('Quark Drive reads recover a public API address without sending credentials
   assert.deepEqual(resolutions, ['https://1.1.1.1/dns-query?name=drive.quark.cn&type=A', 'https://1.1.1.1/dns-query?name=drive-h.quark.cn&type=A']);
 });
 
+test('Quark recovers a temporary DNS failure before sending a single authenticated API POST', async () => {
+  const target = 'https://drive.quark.cn/1/clouddrive/file/v2/play';
+  const connections = [], queries = [];
+  const request = createQuarkDriveRequest({
+    lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    dohRequest: async (url, options) => {
+      queries.push({ url, headers: options.headers, body: options.body });
+      if (queries.length === 1) throw Object.assign(new Error('DNS timeout'), { code: 'MEDIA_SOURCE_TIMEOUT' });
+      return response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '127.0.0.1' }, { type: 1, data: '8.8.4.4' }] }));
+    },
+    httpsRequest: transport({ [target]: () => response('ok') }, connections),
+  });
+  const options = { method: 'POST', headers: { cookie: 'test-only' }, body: '{"fid":"fixture"}' };
+  assert.equal(await readText(await request(target, options)), 'ok');
+  assert.equal(connections.length, 1);
+  assert.deepEqual(connections[0].addresses, [{ address: '8.8.4.4', family: 4 }]);
+  assert.equal(connections[0].body, options.body);
+  assert.deepEqual(queries, Array(2).fill({ url: 'https://1.1.1.1/dns-query?name=drive.quark.cn&type=A',
+    headers: { accept: 'application/dns-json' }, body: undefined }));
+});
+
+test('Quark media coalesces DNS failures but allows a new lookup on the 700 ms player retry', async () => {
+  const target = 'https://media.pds.quark.cn/file?signature=fixture';
+  let clock = 1000, queries = 0;
+  const connections = [];
+  const request = createQuarkMediaRequest({ now: () => clock, lookup: async () => [],
+    dohRequest: async () => {
+      queries++;
+      if (queries === 1) return response('', 503);
+      if (queries === 2) return response('{"Status":2}');
+      return response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '8.8.8.8' }] }));
+    }, httpsRequest: transport({ [target]: () => response('ok') }, connections),
+  });
+  const fail = () => assert.rejects(request(target), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE', stage: 'dns' });
+  await Promise.all([fail(), fail()]);
+  await fail();
+  assert.equal(queries, 2); assert.equal(connections.length, 0);
+  clock += 700;
+  assert.equal(await readText(await request(target)), 'ok');
+  assert.equal(queries, 3); assert.equal(connections.length, 1);
+});
+
+test('Quark DNS recovery respects cancellation, short budgets, rate limits and nonpublic answers', async () => {
+  for (const mode of ['aborted', 'short', 'denied', 'limited', 'private', 'nxdomain']) {
+    let queries = 0;
+    const controller = new AbortController();
+    const request = createQuarkDriveRequest({ lookup: async () => [],
+      dohRequest: async () => {
+        queries++;
+        if (mode === 'aborted') controller.abort();
+        if (mode === 'private') return response('{"Status":0,"Answer":[{"type":1,"data":"10.0.0.1"}]}');
+        if (mode === 'nxdomain') return response('{"Status":3}');
+        return response('', mode === 'denied' ? 403 : mode === 'limited' ? 429 : 503);
+      }, httpsRequest: () => assert.fail('no unverified address may reach the transport'),
+    });
+    await assert.rejects(request('https://drive.quark.cn/1/clouddrive/file/sort',
+      { timeout: mode === 'short' ? 1000 : 8000, signal: controller.signal }));
+    assert.equal(queries, 1, mode);
+  }
+});
+
 test('address fallback uses at most two distinct public candidates and isolates changed DNS sets', async () => {
   let records = [{ address: '127.0.0.1', family: 4 }, { address: '8.8.8.8', family: 4 }, { address: '8.8.8.8', family: 4 }, { address: '1.1.1.1', family: 4 }, { address: '9.9.9.9', family: 4 }];
   const calls = [], url = 'https://cdn.example/video', request = createRequest({ lookup: async () => records, httpsRequest: transport({ [url]: () => response('ok') }, calls) });
@@ -434,6 +495,51 @@ test('slow sequential ranges share a single fresh retry and the original header 
       await assert.rejects(pending, { code: 'MEDIA_SOURCE_TIMEOUT' });
     } else assert.equal((await pending).statusCode, 206);
     assert.equal(calls.length, 2);
+  }
+});
+
+test('an active range can recover once from a fresh socket reset or invalid headers before delivering bytes', async () => {
+  const options = { headers: { range: 'bytes=8-9' }, timeout: 20_000, retrySlowRange: true, addressFallback: true };
+  const valid = { status: 206, headers: { 'content-range': 'bytes 8-9/100', 'content-length': '2' } };
+  for (const first of [
+    { error: 'ECONNRESET' }, { error: 'EPIPE' },
+    { incoming: response('not the requested bytes', 200) },
+    { incoming: response('xx', 206, { 'content-range': 'bytes 0-1/100' }) },
+    { incoming: response('xx', 206, { 'content-range': 'bytes 8-9/100', 'content-length': '3' }) },
+  ]) {
+    const calls = [];
+    const request = createRequest({ lookup: async () => [{ address: '8.8.8.8', family: 4 }],
+      httpsRequest: resetTransport([first, valid], calls) });
+    const incoming = await request('https://cdn.example/video', options);
+    assert.equal(incoming.statusCode, 206);
+    assert.equal(await readText(incoming), 'ok');
+    assert.equal(calls.length, 2);
+    if (first.incoming) assert.equal(first.incoming.destroyed, true);
+    assert.equal(calls[1].options.agent.keepAlive, false);
+    assert.equal(calls[1].options.headers.range, options.headers.range);
+    assert.equal(calls[1].options.validatedAddress, '8.8.8.8');
+  }
+});
+
+test('range recovery shares one retry across resets and malformed replies, leaving final validation to the bridge', async () => {
+  const settings = { headers: { range: 'bytes=8-9' }, timeout: 20_000, retrySlowRange: true, addressFallback: true };
+  for (const steps of [
+    [{ error: 'ECONNRESET' }, { status: 200 }], [{ status: 200 }, { status: 200 }],
+    [{ status: 416 }], [{ status: 206, headers: { 'content-range': 'bytes 8-9/10' } }],
+    [{ error: 'CERT_HAS_EXPIRED' }],
+  ]) {
+    const calls = [];
+    const request = createRequest({ lookup: async () => [{ address: '8.8.8.8', family: 4 }, { address: '1.1.1.1', family: 4 }],
+      httpsRequest: resetTransport(steps, calls) });
+    const pending = request('https://cdn.example/video', settings);
+    if (steps[0].error === 'CERT_HAS_EXPIRED') await assert.rejects(pending, { transportCode: 'CERT_HAS_EXPIRED' });
+    else {
+      const incoming = await pending;
+      assert.equal(incoming.statusCode, steps.at(-1).status);
+      incoming.destroy();
+    }
+    assert.equal(calls.length, steps.length);
+    if (steps.length === 2) assert.equal(calls[1].options.validatedAddress, '1.1.1.1');
   }
 });
 

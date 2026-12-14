@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { setPriority as nodeSetPriority, tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { validateUrl } from './network.mjs';
+import { matchingRange, validateUrl } from './network.mjs';
 
 const speeds = new Set([0.5, 0.75, 1, 1.25, 1.5, 2, 3]);
 const qualities = new Map([[720, { width: 1280, bitrate: 2500, maxrate: 3500 }], [1080, { width: 1920, bitrate: 5000, maxrate: 7000 }], [2160, { width: 3840, bitrate: 14000, maxrate: 18000 }]]);
@@ -16,7 +16,7 @@ const bitmapFormats = new Map([['hdmv_pgs_subtitle', 'PGS'], ['dvd_subtitle', 'V
 const validBitmapIndex = index => Number.isSafeInteger(index) && index >= 0 && index <= 1023;
 const colorSpaces = new Set(['sdr', 'pq', 'hlg', 'dolby-vision', 'hdr', 'unknown', 'browser-default']);
 const sourceTransportHints = new Map([
-  ['ECONNRESET', '媒体连接被断开'], ['ECONNREFUSED', '媒体连接被拒绝'], ['ETIMEDOUT', '媒体连接超时'],
+  ['ECONNRESET', '媒体连接被断开'], ['EPIPE', '媒体连接已关闭'], ['ECONNREFUSED', '媒体连接被拒绝'], ['ETIMEDOUT', '媒体连接超时'],
   ['EHOSTUNREACH', '媒体服务器不可达'], ['ENETUNREACH', '媒体网络不可达'],
   ['ENOTFOUND', '媒体域名解析失败'], ['EAI_AGAIN', '媒体域名暂时无法解析'],
   ['ERR_TLS_CERT_ALTNAME_INVALID', '媒体连接证书与域名不匹配'], ['CERT_HAS_EXPIRED', '媒体连接证书已过期'],
@@ -45,15 +45,6 @@ function segmentsForReserve(lines, seconds) {
   }
   return [];
 }
-function matchingRange(status, header, start, end) {
-  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(String(header('content-range') || ''));
-  if (status !== 206 || !match) return false;
-  const [first, last, size] = match.slice(1).map(Number), length = header('content-length');
-  return [first, last, size].every(Number.isSafeInteger) && first === start && last >= first && size > last &&
-    (end === undefined || last === Math.min(end, size - 1)) &&
-    (length === undefined || length === null || /^\d+$/.test(String(length)) && Number(length) === last - first + 1);
-}
-
 export function supportsDolbyMapping(proof) {
   return proof?.codec === 'hevc' && ((proof.dolbyVisionProfile === 5 && proof.dolbyVisionCompatibilityId === 0) ||
     (proof.dolbyVisionProfile === 8 && proof.dolbyVisionCompatibilityId === 1)) && proof.rpuPresent === true &&
@@ -196,7 +187,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     const scope = task.probeReads || task.encoderReads;
     if (!scope) return;
     const encoder = scope.encoding === true, windowLimit = (encoder ? 8 : 2) * 1024 * 1024;
-    const reject = (issue, error) => {
+    const reject = (issue, error, details = {}) => {
       if (!scope.error) {
         scope.error = error || (encoder
           ? Object.assign(failure('杜比原片的媒体范围响应无效，已停止兼容播放', 502), { code: 'TRANSCODE_INPUT_READ_FAILED' })
@@ -204,7 +195,8 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         scope.failed?.();
         if (encoder) {
           task.inputError = scope.error; lastError = scope.error.message;
-          recordRuntimeFailure(task, 'input-range', scope.error.message, { issue, requests: scope.requests, bytes: scope.bytes });
+          recordRuntimeFailure(task, issue === 'transport' ? 'input-transport' : 'input-range', scope.error.message,
+            { issue, requests: scope.requests, bytes: scope.bytes, ...details });
           void cleanup(task).catch(error => logger.error('停止杜比媒体失败', diagnostics(error.message)));
         }
       }
@@ -212,7 +204,8 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       return scope.error;
     };
     const sourceFailed = error => {
-      if (encoder || scope.closed || !valid(task) || req.aborted || res.destroyed || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return false;
+      if (scope.closed || !valid(task) || req.aborted || res.destroyed || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return false;
+      if (encoder && error?.code === 'MEDIA_SOURCE_HTTP_ERROR') return false;
       const cause = error?.code === 'MEDIA_SOURCE_TIMEOUT' ? error : error?.cause || error, timeout = cause?.code === 'MEDIA_SOURCE_TIMEOUT';
       const received = res.getHeader('content-range') !== undefined;
       const stage = error?.stage ?? cause?.stage, transportStage = error?.transportStage ?? cause?.transportStage;
@@ -224,11 +217,21 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       const hint = upstreamStatus >= 400 && upstreamStatus <= 599 ? `媒体源返回 HTTP ${upstreamStatus}`
         : sourceTransportHints.get(transportCode) || (!timeout && upstreamStage === 'dns' ? '媒体域名解析失败' : '');
       const status = timeout ? 504 : Number.isInteger(error?.status) && error.status > 401 && error.status < 500 ? error.status : 502;
-      reject(undefined, Object.assign(failure(`原文件读取${timeout ? '超时' : '失败'}${hint ? `（${hint}）` : ''}，已停止色彩检查，请稍后重试或更换版本`, status), {
-        code: timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED', upstreamStage, upstreamStatus,
+      const details = {
+        upstreamStage, upstreamStatus,
         transportStage: ['dns', 'queued', 'connect', 'tls', 'headers', 'body'].includes(transportStage) ? transportStage : null,
         transportCode,
         connectionAttempts: Number.isSafeInteger(connectionAttempts) && connectionAttempts >= 0 && connectionAttempts <= 4 ? connectionAttempts : null,
+      };
+      const message = `原文件读取${timeout ? '超时' : '失败'}${hint ? `（${hint}）` : ''}`;
+      if (encoder) {
+        // A local error page must never pass through the 206 response guard.
+        reject('transport', Object.assign(failure(`${message}，请重试兼容播放`, status), { code: 'TRANSCODE_INPUT_READ_FAILED' }),
+          { ...details, transportCode: timeout ? 'MEDIA_SOURCE_TIMEOUT' : transportCode });
+        return true;
+      }
+      reject(undefined, Object.assign(failure(`${message}，已停止色彩检查，请稍后重试或更换版本`, status), {
+        code: timeout ? 'QUARK_COLOR_SOURCE_TIMEOUT' : 'QUARK_COLOR_SOURCE_FAILED', ...details,
         sourceReadBytes: scope.bytes, sourceReadRequests: scope.requests,
         colorProbe: { colorSpace: 'unknown' },
       }));
@@ -252,6 +255,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     }
     scope.requests++; scope.responses.add(res);
     let reserved = req.method === 'HEAD' ? 0 : end - start + 1, left = reserved, checked = false, released = false;
+    let nextByte = start;
     scope.reserved += reserved;
     const release = () => {
       if (released) return;
@@ -261,7 +265,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     const headers = status => {
       if (scope.closed || scope.error) return false;
       if (checked) return true;
-      if (!matchingRange(status, name => res.getHeader(name), start, end)) { reject('response-range'); return false; }
+      if (!matchingRange(status, name => res.getHeader(name), start, end)) {
+        reject('response-range', undefined, { upstreamStatus: status, hasContentRange: res.hasHeader('content-range') });
+        return false;
+      }
       const range = /^bytes \d+-(\d+)\/(\d+)$/.exec(String(res.getHeader('content-range')));
       const total = Number(range[2]);
       if (scope.total !== undefined && scope.total !== total) { reject('file-size-changed'); return false; }
@@ -282,7 +289,12 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       left -= size; reserved -= size; scope.reserved -= size; scope.bytes += size;
       if (size > 0) {
         scope.lastReadAt = now();
-        if (encoder) scope.firstByteAt ??= scope.lastReadAt;
+        if (encoder) {
+          scope.firstByteAt ??= scope.lastReadAt;
+          // FFmpeg may reconnect in the middle of a window after a socket reset.
+          nextByte += size;
+          scope.nextStart = nextByte;
+        }
       }
       return true;
     };
@@ -299,7 +311,6 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (res.destroyed) return res;
       if (!headers(res.statusCode) || chunk && !count(chunk, encoding)) return res;
       if (req.method !== 'HEAD' && left !== 0) { reject('truncated-body'); return res; }
-      if (encoder && req.method === 'GET') scope.nextStart = start + Number(res.getHeader('content-length'));
       return endResponse(chunk, encoding, callback);
     };
     return sourceFailed;

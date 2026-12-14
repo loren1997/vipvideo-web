@@ -1375,8 +1375,11 @@ async function startCompatibility(current, position = current.seekPreview?.posit
         if (current.seekPreview) { current.position = current.seekPreview.from; delete current.seekPreview; }
         if (Number.isFinite(current.quarkRestartPosition)) { current.position = current.quarkRestartPosition; delete current.quarkRestartPosition; }
         current.compatibilityErrorCode = error.code;
-        current.compatibilityPhase = current.transcodeResumeCancelled ? 'paused' : 'failed';
-        current.note.textContent = current.transcodeResumeCancelled ? '已暂停' : `兼容播放未启动：${error.message}`;
+        const interrupted = current.quarkAsset && current.transcoded && current.mediaPlayed;
+        current.compatibilityPhase = current.transcodeResumeCancelled ? 'paused' : interrupted ? 'interrupted' : 'failed';
+        current.note.textContent = current.transcodeResumeCancelled ? '已暂停' : interrupted
+          ? `兼容播放已中断。点击播放器内的“播放”重试。${error.message}`
+          : `兼容播放未启动：${error.message}`;
         current.note.className = current.transcodeResumeCancelled ? 'player-note' : 'player-note error-message'; console.warn('兼容播放启动失败', error.message);
         if (!current.transcodeResumeCancelled) setQuarkPlaybackStatus(current, 'error');
         if (current.catalog) { renderSources(current.detail, current.detail.candidates || []); renderEpisodes(current.detail); }
@@ -2558,7 +2561,9 @@ function mountQuark(current) {
     finally { if (valid() && version === savedVersion) { savedRefresh.disabled = false; if (preserveFocus && focusTarget && (focused === savedRefresh || !focused.isConnected) && [focused, document.body].includes(document.activeElement)) focusTarget.focus(); } }
   }
   function ready(data) {
-    state.ready = data; result.replaceChildren(node('p', `${data.name || '当前集'}：${data.status === 'ready' ? '已准备好' : data.status === 'pending' ? '正在准备' : '准备未完成'}${data.saved ? ' · 已转存' : ''}`, 'muted'));
+    state.ready = data;
+    const fileStatus = data.status === 'ready' ? (data.saved ? '文件已转存' : '文件已准备好') : data.status === 'pending' ? '正在准备' : '准备未完成';
+    result.replaceChildren(node('p', `${data.name || '当前集'}：${fileStatus}`, 'muted'));
     if (data.renameReason) result.append(node('p', data.renameReason, 'muted'));
     if (data.status === 'ready' && data.assetId) {
       if (!current.video) mountSubtitles(current, panel, data.assetId);
@@ -3149,7 +3154,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   current.updatePlaybackMode = () => {
     if (player !== current) return;
     const phase = current.transcodeLoading && current.transcodeResumeCancelled ? 'paused' : current.compatibilityPhase;
-    const status = { preparing: '正在准备兼容播放', retrying: '正在重试兼容播放', failed: '兼容播放未启动', interrupted: '兼容播放中断，点击播放重试', paused: '兼容播放已暂停' }[phase];
+    const status = { preparing: '正在准备兼容播放', retrying: '正在重试兼容播放', failed: '兼容播放未启动', interrupted: isFullscreen() ? '兼容播放中断，点击播放重试' : '兼容播放中断', paused: '兼容播放已暂停' }[phase];
     const dimensions = !status && (!current.transcoded || current.transcodeReady) && video.videoWidth > 0 && video.videoHeight > 0 ? ` · ${video.videoWidth}×${video.videoHeight}` : '';
     const label = status || `${current.transcoded ? dimensions ? compatibilityLabel(current) : '兼容转码播放' : current.quarkAsset ? '夸克官方播放' : '直接播放'}${dimensions}`;
     if (playbackMode.textContent !== label) playbackMode.textContent = label;
@@ -3196,12 +3201,15 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     mute.textContent = video.muted ? '取消静音' : '静音'; volume.value = String(video.volume);
   };
   for (const event of ['play', 'pause', 'volumechange']) video.addEventListener(event, updateTransport);
-  frame.addEventListener('fullscreenchange', () => { full.textContent = document.fullscreenElement === frame ? '退出全屏' : '全屏'; current.alignSubtitleMenu?.(); });
   let pendingTimelinePosition, controlsTimer, feedbackTimer, controlsPointer = null, pointerInside = null, controlsHovered = false, keyboardControls = false, controlsBuffering = false, controlsLoading = false;
   const controlEvents = new AbortController(), controlOptions = { signal: controlEvents.signal };
-  const fullscreenCompatibility = () => current.transcoded && document.fullscreenElement === frame;
-  const fullscreenPlaying = () => fullscreenCompatibility() && current.mediaPlayed;
-  const canHideControls = () => (!current.subtitlePanel || current.subtitlePanel.hidden) && !playbackPaused(current) && !video.ended && !video.error && !current.transcodeLoading && (!controlsBuffering || fullscreenPlaying()) && !controlsHovered && controlsPointer === null && !(keyboardControls && filmControls.contains(document.activeElement));
+  function isFullscreen() { return document.fullscreenElement === frame; }
+  const canHideControls = () => {
+    if (controlsPointer !== null || keyboardControls && filmControls.contains(document.activeElement) ||
+        current.subtitlePanel && !current.subtitlePanel.hidden || video.ended || video.error || current.transcodeLoading || current.failed) return false;
+    // Fullscreen follows mouse activity even when the cursor rests on a button.
+    return isFullscreen() || !playbackPaused(current) && !controlsBuffering && !controlsHovered;
+  };
   const hideControls = () => {
     clearTimeout(controlsTimer);
     if (player !== current || !canHideControls()) return;
@@ -3224,13 +3232,9 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     if (controlsPointer !== event.pointerId) return;
     controlsPointer = null; showControls(false);
   };
-  const pointerInFilmControls = ({ clientX, clientY }) => {
-    const { left, top, right, bottom } = filmControls.getBoundingClientRect();
-    return clientX >= left && clientX < right && clientY >= top && clientY < bottom;
-  };
   let lastPointerX, lastPointerY;
   const pointerActivity = event => {
-    const fullscreen = fullscreenCompatibility();
+    const fullscreen = isFullscreen();
     // A layout change can retarget a stationary pointer after the controls disappear.
     const entering = event.type === 'pointerenter' || event.type === 'mouseenter';
     // Pointer events carry fractional pixels while matching mouse events use integers.
@@ -3240,12 +3244,14 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     lastPointerX = x;
     lastPointerY = y;
     pointerInside = true;
-    controlsHovered = event.pointerType !== 'touch' && (fullscreen ? pointerInFilmControls(event) : filmControls.contains(event.target));
+    controlsHovered = !fullscreen && event.pointerType !== 'touch' && filmControls.contains(event.target);
     showControls(false);
   };
   const onPointerMove = event => {
-    if (fullscreenCompatibility()) {
+    if (isFullscreen()) {
       if (event.clientX < 0 || event.clientY < 0 || event.clientX >= innerWidth || event.clientY >= innerHeight) return;
+      // Native dropdowns can consume the pointerup that ended an interaction.
+      if (event.buttons === 0 && event.pointerType !== 'touch') controlsPointer = null;
     } else if (!(event.target instanceof Node) || !frame.contains(event.target)) return;
     pointerActivity(event);
   };
@@ -3254,8 +3260,8 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   frame.addEventListener('focus', () => showControls(), controlOptions);
   window.addEventListener('focus', () => showControls(), controlOptions);
   for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, () => { pointerInside = false; controlsHovered = false; hideControls(); }, controlOptions);
-  filmControls.addEventListener('pointerleave', event => {
-    if (fullscreenCompatibility() && pointerInFilmControls(event)) return;
+  filmControls.addEventListener('pointerleave', () => {
+    if (isFullscreen()) return;
     controlsHovered = false; scheduleControls();
   }, controlOptions);
   frame.addEventListener('pointerdown', event => {
@@ -3273,15 +3279,19 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   window.addEventListener('blur', () => { pointerInside = false; controlsPointer = null; controlsHovered = false; keyboardControls = false; hideControls(); }, controlOptions);
   filmControls.addEventListener('focusin', () => showControls(), controlOptions);
   filmControls.addEventListener('focusout', scheduleControls, controlOptions);
-  filmControls.addEventListener('click', event => {
-    if (fullscreenCompatibility() && event.detail > 0 && event.pointerType !== 'touch') controlsHovered = pointerInFilmControls(event);
-    showControls(false);
+  filmControls.addEventListener('click', () => showControls(false), controlOptions);
+  frame.addEventListener('fullscreenchange', () => {
+    full.textContent = isFullscreen() ? '退出全屏' : '全屏';
+    current.updatePlaybackMode();
+    current.alignSubtitleMenu?.();
+    controlsHovered = false; controlsPointer = null; showControls();
   }, controlOptions);
-  frame.addEventListener('fullscreenchange', () => { if (fullscreenCompatibility()) controlsHovered = false; showControls(); }, controlOptions);
   for (const event of ['play', 'pause', 'playing', 'canplay', 'waiting', 'loadstart', 'ended', 'error']) video.addEventListener(event, () => {
     if (event === 'waiting' || event === 'loadstart') controlsBuffering = true;
     else if (event === 'playing' || event === 'canplay' || event === 'ended' || event === 'error') controlsBuffering = false;
-    if (fullscreenPlaying() && ['waiting', 'canplay', 'playing'].includes(event)) return;
+    // Late pause/play and buffering events aren't mouse activity. User actions
+    // already wake the controls, including keyboard and remote shortcuts.
+    if (isFullscreen() && event !== 'ended' && event !== 'error') return;
     refreshControls();
   }, controlOptions);
   current.showFilmControls = showControls;

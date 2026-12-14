@@ -5,7 +5,8 @@ import { PassThrough, Readable } from 'node:stream';
 import { mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { createRequest } from '../lib/network.mjs';
 import { createTranscoder, supportsDolbyMapping } from '../lib/transcode.mjs';
 import { createMedia } from '../lib/media.mjs';
 
@@ -290,6 +291,56 @@ test('4K recovery is confined to consecutive encoder reads and diagnostics omit 
     assert.ok(detail.playlistAgeMs >= 6000);
     assert.doesNotMatch(JSON.stringify(warnings), /http|token|original\.mkv/);
   } finally { await server?.close(); await f.close(); }
+});
+
+test('4K resumes a broken body at the next byte, discards a bad reply and stops on persistent mismatches', { timeout: 6000 }, async t => {
+  const ranges = [];
+  let input, partial;
+  const upstream = createServer((req, res) => {
+    ranges.push(req.headers.range);
+    if (ranges.length === 1) {
+      partial = res;
+      res.writeHead(206, { 'Content-Range': 'bytes 0-3/64', 'Content-Length': '4' });
+      res.write('ab');
+      return;
+    }
+    const good = ranges.length === 3;
+    res.writeHead(206, { 'Content-Range': good ? 'bytes 2-5/64' : 'bytes 0-3/64', 'Content-Length': '4' });
+    res.end(good ? 'cdef' : 'junk');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+  });
+  const request = createRequest({ lookup: async () => [{ address: '8.8.8.8', family: 4 }],
+    httpRequest: (_url, options, callback) => httpRequest({ ...options, hostname: '127.0.0.1', port: upstream.address().port }, callback),
+  });
+  const media = createMedia({ request: (url, options) => request(url, { ...options, timeout: 20_000, addressFallback: true }) });
+  const f = await fixture({ media, gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' },
+    run: async ctx => {
+      input = ctx.input;
+      await ctx.write();
+      await writeFile(ctx.args.at(-1), manifest + '#EXTINF:10,\nsegment000001.ts\n');
+    },
+  });
+  try {
+    await start(f.service, { quality: 2160, episode: { ...rawDolby, url: 'http://movies.example/original.mkv', sourceColorSpace: 'dolby-vision' }, trustedColorProbe: trustedDolbyProof });
+    const response = await fetch(input, { headers: { range: 'bytes=0-3' } });
+    const reader = response.body.getReader();
+    assert.equal(Buffer.from((await reader.read()).value).toString(), 'ab');
+    partial.destroy();
+    await assert.rejects(reader.read());
+    assert.deepEqual(ranges, ['bytes=0-3']);
+    const resumed = await fetch(input, { headers: { range: 'bytes=2-5' } });
+    assert.equal(await resumed.text(), 'cdef');
+    assert.equal((await f.service.status()).running, true);
+    assert.equal(f.logs.length, 0);
+    await assert.rejects(fetch(input, { headers: { range: 'bytes=6-9' } }));
+    assert.deepEqual(ranges, ['bytes=0-3', 'bytes=2-5', 'bytes=2-5', 'bytes=6-9', 'bytes=6-9']);
+    assert.match(f.logs[0], /"issue":"response-range".*"bytes":6.*"upstreamStatus":206/);
+    assert.equal((await f.service.status()).running, false);
+  } finally { await f.close(); }
 });
 
 test('trusted original Dolby proof never substitutes missing RPU or a different stream kind', async () => {
@@ -602,6 +653,37 @@ test('Dolby encoder windows can exceed both probe lifetime quotas without enlarg
   } finally { await f.close(); }
 });
 
+test('Dolby encoder header failures are not mistaken for a malformed upstream byte range', { timeout: 5000 }, async () => {
+  for (const timeout of [false, true]) {
+    let input;
+    const media = createMedia({ request: async () => {
+      throw Object.assign(new Error('private-token https://private.invalid/'), {
+        stage: 'headers', transportStage: timeout ? 'headers' : 'tls', status: 502, connectionAttempts: 2,
+        ...(timeout ? { code: 'MEDIA_SOURCE_TIMEOUT' } : { transportCode: 'ECONNRESET' }),
+      });
+    } });
+    const f = await fixture({ media, colorProbe: dolbyProbe(), di: { probeTimeout: 3000 },
+      run: async ctx => { input = ctx.input; await ctx.write(); },
+    });
+    try {
+      await start(f.service, { episode: rawDolby });
+      await assert.rejects(fetch(input, { headers: { Range: 'bytes=8-9' } }));
+      const state = await f.service.status();
+      assert.equal(state.running, false);
+      assert.match(state.error, timeout ? /超时/ : /媒体连接被断开/);
+      assert.equal(f.logs.length, 1);
+      const report = JSON.parse(f.logs[0].slice(f.logs[0].indexOf('{')));
+      assert.equal(report.reason, 'input-transport');
+      assert.equal(report.upstreamStatus, null);
+      assert.equal(report.upstreamStage, 'headers');
+      assert.equal(report.transportStage, timeout ? 'headers' : 'tls');
+      assert.equal(report.transportCode, timeout ? 'MEDIA_SOURCE_TIMEOUT' : 'ECONNRESET');
+      assert.equal(report.connectionAttempts, 2);
+      assert.doesNotMatch(JSON.stringify([f.logs, state.error]), /private|https|response-range/);
+    } finally { await f.close(); }
+  }
+});
+
 test('an invalid Dolby encoder response stops an already-started process instead of reconnecting forever', { timeout: 5000 }, async () => {
   const source = probeRangeMedia();
   let trigger, stopped;
@@ -620,6 +702,7 @@ test('an invalid Dolby encoder response stops an already-started process instead
     assert.match(state.error, /媒体范围响应无效/);
     assert.equal(f.logs.length, 1);
     assert.match(f.logs[0], /兼容播放运行中断.*"reason":"input-range".*"issue":"response-range"/);
+    assert.match(f.logs[0], /"upstreamStatus":200/);
     assert.ok(f.children.at(-1).signals.includes('SIGTERM'));
     assert.equal(source.calls.length, 1);
   } finally { trigger(); await f.close(); }

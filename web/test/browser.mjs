@@ -916,8 +916,12 @@ try {
       await waitPanel(false, '持续真实timeupdate时全屏控制条闲置隐藏');
       await p.screenshot({ path: join(output, 'direct-fullscreen-controls-idle.png') });
       await p.mouse.move(690, 320); await waitPanel(true, '鼠标移动唤醒全屏控制条');
-      await p.getByRole('button', { name: '暂停', exact: true }).hover();
-      await p.waitForTimeout(3500); assert.equal(await controls.isVisible(), true, '鼠标悬停控件时不能隐藏');
+      const pauseButton = p.getByRole('button', { name: '暂停', exact: true });
+      await pauseButton.hover();
+      const pauseBox = await pauseButton.boundingBox();
+      await p.waitForTimeout(3500); assert.equal(await controls.isHidden(), true, '全屏直放停在按钮上也应隐藏');
+      await p.mouse.move(Math.floor(pauseBox.x + pauseBox.width / 2) + 1, Math.floor(pauseBox.y + pauseBox.height / 2));
+      await waitPanel(true, '停在按钮上隐藏后轻移一像素立即唤醒');
       await p.mouse.move(690, 320); await waitPanel(false, '移出控件回到画面后重新按闲置时间隐藏');
       await p.mouse.move(700, 330); await waitPanel(true, '再次唤醒');
       await p.mouse.move(-10, -10); await waitPanel(false, '真实鼠标移出全屏视口后隐藏播放中控件');
@@ -928,7 +932,8 @@ try {
       await p.mouse.move(650, 310); await waitPanel(true, '失焦后鼠标活动重新唤醒控件');
       await video.click(); await until(() => video.evaluate(v => v.paused), '单击画面暂停');
       assert.equal(await p.getByRole('button', { name: '播放', exact: true }).isEnabled(), true, '画面暂停后播放按钮不能变灰');
-      await p.mouse.move(-10, -10); await p.waitForTimeout(3500); assert.equal(await controls.isVisible(), true, '暂停后移出视口仍显示控件');
+      await p.waitForTimeout(3500); assert.equal(await controls.isHidden(), true, '全屏暂停时鼠标静止也隐藏控件');
+      await p.mouse.move(645, 300); await waitPanel(true, '暂停时移动鼠标也立即显示控件');
       await p.mouse.move(640, 300); await video.click(); await until(() => video.evaluate(v => !v.paused), '再次单击画面继续播放');
       await p.getByRole('button', { name: '暂停', exact: true }).click();
       assert.equal(await video.evaluate(v => v.paused), true, '按钮点击只暂停一次，不能冒泡触发继续播放');
@@ -1006,7 +1011,14 @@ try {
     };
     await withCloudFixture(async open => {
       quarkMode = 'requires'; transcodeMode = 'enabled'; transcodeDuration = 1200;
-      const { page: p } = await open({ viewport: { width: 1280, height: 800 } }); await installRealHls(p);
+      const viewport = fullscreenControlsOnly ? { width: 1706, height: 898 } : { width: 1280, height: 800 };
+      const { page: p } = await open({ viewport });
+      if (fullscreenControlsOnly) {
+        const cdp = await p.context().newCDPSession(p);
+        await cdp.send('Emulation.setDeviceMetricsOverride', { ...viewport, deviceScaleFactor: 1.5, mobile: false });
+        assert.equal(await p.evaluate(() => devicePixelRatio), 1.5);
+      }
+      await installRealHls(p);
       const video = await startCloudHls(p), frame = p.locator('.player-frame');
       await frame.evaluate(el => { el.requestFullscreen = () => Promise.reject(new TypeError('Permissions check failed')); });
       await p.getByRole('button', { name: '全屏', exact: true }).click();
@@ -1067,7 +1079,22 @@ try {
       await video.dispatchEvent('waiting'); assert.equal(await controls.isHidden(), true, '首帧后的缓冲不能唤醒隐藏的全屏控制条');
       const bottom = await controls.evaluate(el => { const { left, width, bottom } = el.getBoundingClientRect(); return { x: left + width / 2, y: bottom - 4 }; });
       await p.mouse.move(bottom.x, bottom.y); assert.equal(await controls.isVisible(), true, '直接移入隐藏控制条的位置会显示控制条');
-      await p.clock.fastForward(3001); assert.equal(await controls.isVisible(), true, '指针停在刚唤醒的控制条时不会消失');
+      await p.clock.fastForward(2000); assert.equal(await controls.isVisible(), true, '静止不足三秒保持显示');
+      await p.mouse.move(bottom.x + 1, bottom.y);
+      await p.clock.fastForward(1500); assert.equal(await controls.isVisible(), true, '控制条内的移动也重新计算静止时间');
+      await p.clock.fastForward(1600); assert.equal(await controls.isHidden(), true, '在控制条内静止三秒后自动隐藏');
+      await video.dispatchEvent('pointerenter', { pointerType: 'mouse', clientX: bottom.x + 1, clientY: bottom.y });
+      assert.equal(await controls.isHidden(), true, '控制条隐藏后露出的视频不能立即唤醒控制条');
+      await p.mouse.move(bottom.x + 2, bottom.y);
+      assert.equal(await controls.isVisible(), true, '底部轻移一像素立即重新唤醒');
+      const volume = await controls.getByLabel('音量', { exact: true }).boundingBox();
+      await p.mouse.move(volume.x + volume.width / 2, volume.y + volume.height / 2);
+      await p.mouse.down();
+      await p.clock.fastForward(3500);
+      assert.equal(await controls.isVisible(), true, '拖动全屏音量时保持显示');
+      await p.mouse.up();
+      await p.clock.fastForward(3100);
+      assert.equal(await controls.isHidden(), true, '松开滑块后停在原地也会隐藏');
       await p.mouse.move(640, 400); await p.clock.fastForward(3001);
       assert.equal(await controls.isHidden(), true, '离开控制条后即使缓冲也按闲置时间隐藏');
       await video.dispatchEvent('canplay'); await video.dispatchEvent('playing');
@@ -1233,13 +1260,25 @@ try {
       await until(() => transcodeStops.length > stops || p.locator('.player-note').getByText('已暂停', { exact: true }).isVisible(), '暂停当前兼容任务');
       await p.unroute('**/api/transcode/start');
       let rejected = 0;
-      await p.route('**/api/transcode/start', route => { rejected++; return route.fulfill({ status: 503, json: { error: '固定持续不可用' } }); });
+      await p.route('**/api/transcode/start', route => { rejected++; return route.fulfill({ status: 502, json: { error: '夸克接口连接失败（域名未能通过系统或备用 DNS 解析到公网地址），请稍后重试' } }); });
+      const offset = await video.evaluate(v => v.currentTime);
+      const frame = p.locator('.player-frame');
+      await frame.getByRole('button', { name: '全屏', exact: true }).click();
+      await until(() => frame.evaluate(el => document.fullscreenElement === el), '进入全屏测试重连失败');
       await p.getByRole('button', { name: '播放', exact: true }).click();
-      await p.locator('.player-note').getByText(/兼容播放未启动：固定持续不可用/).waitFor();
-      assert.equal(await p.getByLabel('当前播放方式', { exact: true }).textContent(), '兼容播放未启动', '旧兼容画面的分辨率不能冒充失败任务的输出');
+      await frame.getByText('兼容播放中断，点击播放重试', { exact: true }).waitFor();
+      assert.match(await p.locator('.player-note').textContent(), /兼容播放已中断.*备用 DNS/);
+      assert.equal(await video.evaluate(v => v.paused), true);
       assert.equal(rejected, 2, '连续启动失败达到两次后停止');
       await p.clock.install(); await p.clock.fastForward(30000);
       assert.equal(rejected, 2, '不能在后台无限启动杜比转码');
+      assert.equal(await video.evaluate(v => v.currentTime), offset);
+      await p.unroute('**/api/transcode/start');
+      await frame.getByRole('button', { name: '播放', exact: true }).click();
+      await until(() => video.evaluate(v => v.readyState >= 2 && !v.paused), 'DNS 恢复后全屏点播放继续');
+      await assertVideoFrames(video, '全屏手动重试恢复解码');
+      assert.equal(await frame.evaluate(el => document.fullscreenElement === el), true);
+      assert.doesNotMatch(await p.locator('.player-note').textContent(), /兼容播放已中断|备用 DNS/);
     });
     await withCloudFixture(async open => {
       quarkMode = 'requires'; transcodeMode = 'enabled';
@@ -2791,12 +2830,13 @@ try {
         await p.mouse.move(box.x + box.width * .55, box.y + box.height / 3);
         await p.getByRole('button', { name: '静音', exact: true }).click();
         assert.equal(await video.evaluate(v => v.paused), false, '兼容全屏静音点击不能误暂停');
-        await p.clock.fastForward(3001); await shown('鼠标仍停在控件内时保留控制条');
+        await p.clock.fastForward(3001); await hidden('全屏鼠标点击后静止在按钮上也隐藏控制条');
         await p.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
         await p.clock.fastForward(3001); await hidden('离开控件后鼠标点击留下的焦点不能永久阻止隐藏');
         await video.click(); await until(() => video.evaluate(v => v.paused), '兼容全屏单击画面暂停'); await shown('暂停立即显示兼容控件');
         assert.equal(await p.getByRole('button', { name: '播放', exact: true }).isEnabled(), true, '兼容暂停后播放按钮可用');
-        await p.clock.fastForward(5000); await shown('暂停时控件保持显示');
+        await p.clock.fastForward(5000); await hidden('全屏暂停后鼠标静止隐藏控制条');
+        await p.mouse.move(box.x + box.width / 2 + 2, box.y + box.height / 3); await shown('全屏暂停后移动唤醒');
         await p.getByRole('button', { name: '取消静音', exact: true }).click();
         assert.equal(await video.evaluate(v => v.paused), true, '暂停中取消静音不能误恢复');
         await p.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
@@ -2804,7 +2844,10 @@ try {
         await video.click(); await until(() => video.evaluate(v => v.paused), '重复画面暂停不触发双次切换');
         await playControl(true);
         await p.clock.fastForward(3001); await hidden('键盘激活播放后仍按闲置时间隐藏');
-        await video.evaluate(v => v.pause()); await shown('键盘播放测试结束后暂停显示控件');
+        await video.evaluate(v => v.pause());
+        await video.dispatchEvent('pause');
+        await hidden('迟到的暂停事件不能在鼠标静止时唤醒控件');
+        await p.mouse.move(box.x + box.width * .45, box.y + box.height / 3); await shown('暂停后移动鼠标唤醒控件');
       }
       if (tv) {
         const tvOutput = resolve(process.env.TV_TEST_OUTPUT || '.test-output'); await mkdir(tvOutput, { recursive: true });
@@ -2941,7 +2984,7 @@ try {
       assert.ok(transcodeStarts.at(-1).position > 7115 && transcodeStarts.at(-1).position < 7116.05);
       transcodeMode = 'timeout'; holdTranscode = false; releaseTranscode(); releaseTranscode = null;
       await p.locator('.player-note').getByText(/正在重试一次/).waitFor(); await p.clock.fastForward(700);
-      await p.locator('.player-note').getByText(/兼容播放未启动：兼容播放启动超时/).waitFor();
+      await p.locator('.player-note').getByText(/兼容播放已中断.*兼容播放启动超时/).waitFor();
       assert.equal(await p.locator('#full-film-time').textContent(), prior, '定位失败撤回预览并保留实际播放位置');
       assert.equal(await p.locator('#full-film-preview').isHidden(), true, '定位失败隐藏浮动预览');
       assert.equal(quarkProgress.slice(failedProgress).some(row => row.position > 7115), false, '失败目标不写入观看进度');
@@ -3022,6 +3065,7 @@ try {
       try { await until(() => video.evaluate(v => v.currentSrc.includes('token=q2') && v.readyState >= 2 && v.paused && Math.abs(v.currentTime - 5) < .1).catch(() => false), '暂停中切官方HLS档保留暂停和位置'); }
       catch (error) { console.error('暂停切档诊断', { errors: errors.slice(-5), media: await p.evaluate(() => ({ events: window.qualityEvents, note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }
       await p.clock.fastForward(20000); assert.equal(await video.evaluate(v => v.paused), true); assert.equal(transcodeStarts.length, jobs); assert.equal(quarkCount('/api/quark/playback'), plays, '官方切档不重新转存/刷新账号播放或启动转码');
+      await p.mouse.move(160, 120);
       await p.getByRole('button', { name: '退出全屏', exact: true }).click(); await until(() => p.evaluate(() => !document.fullscreenElement), '退出官方画质全屏');
       quarkQualityFixture = 'single'; await p.locator('.player-toolbar').getByRole('button', { name: '重试夸克播放', exact: true }).click(); await until(() => quality.locator('option').count().then(n => n === 1), '单个官方档位如实可见');
       assert.equal(await quality.isVisible(), true); assert.deepEqual(await quality.locator('option').allTextContents(), ['720p']);
