@@ -133,6 +133,33 @@ test('a video in a nested paginated folder is found without reading any further 
   assert.deepEqual(f.calls.slice(1).map(call => [call.input.query.pdir_fid, call.input.query._page]), [['0', '1'], ['episodes', '1'], ['episodes', '2']]);
 });
 
+test('a missing child directory cannot hide a verified sibling or prove that the share is empty', async t => {
+  for (const hasVideo of [true, false]) {
+    const f = fixture(t, ({ query }) => {
+      if (query.pdir_fid === '0') return list([folder('gone'), folder('available')]);
+      if (query.pdir_fid === 'gone') throw Object.assign(new Error('private'), { quarkUpstreamStatus: 404 });
+      return list(hasVideo ? [video()] : []);
+    });
+    const entry = f.validator.inspect(resource()); await entry.promise;
+    assert.equal(entry.status, hasVideo ? 'valid' : 'unavailable');
+    assert.deepEqual(f.calls.slice(1).map(call => call.input.query.pdir_fid), ['0', 'gone', 'available']);
+    assert.doesNotMatch(JSON.stringify(entry), /private/);
+  }
+});
+
+test('missing selected roots and denied or throttled children stop validation immediately', async t => {
+  for (const status of [404, 401, 403, 429]) {
+    const f = fixture(t, ({ query }) => {
+      if (status !== 404 && query.pdir_fid === '0') return list([folder('denied'), folder('available')]);
+      if (query.pdir_fid === 'available') return list([video()]);
+      return { status, code: 1 };
+    });
+    const entry = f.validator.inspect(resource()); await entry.promise;
+    assert.equal(entry.status, 'unavailable');
+    assert.equal(f.calls.length, status === 404 ? 2 : 3);
+  }
+});
+
 test('incomplete, duplicate and malformed listings are unavailable instead of falsely classified as empty', async t => {
   const images = Array.from({ length: 100 }, (_, index) => image(index));
   for (const [label, reply] of [

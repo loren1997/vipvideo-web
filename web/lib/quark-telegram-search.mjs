@@ -15,8 +15,8 @@ const MAX_BODY = 512 * 1024;
 const channelNames = values => [...new Map((Array.isArray(values) ? values : []).slice(0, 128).filter(value => typeof value === 'string' && /^[a-z][a-z0-9_]{4,31}$/i.test(value)).map(value => [value.toLowerCase(), value])).values()];
 const attribute = (value, name) => new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(value)?.slice(1).find(value => value !== undefined) || '';
 const hasClass = (value, name) => attribute(value, 'class').split(/\s+/).includes(name);
-const titlePrefix = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]\s*)*(?:[【\[]\s*(?:片名|标题|(?:资源|影片)?名称)\s*[】\]]\s*[:：]?|(?:片名|标题|(?:资源|影片)?名称)\s*[:：])\s*/u;
-const yearLine = /^(?:年份\s*[:：]\s*((?:19|20)\d{2})年?|[（(]\s*((?:19|20)\d{2})\s*[)）])$/;
+const titlePrefix = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]\s*)*(?:[【\[]\s*(?:片名|标题|(?:资源|影片|电影)?名称)\s*[】\]]\s*[:：]?|(?:片名|标题|(?:资源|影片|电影)?名称)\s*[:：])\s*/u;
+const yearLine = /^(?:(?:[【\[]\s*(?:年份|年代)\s*[】\]]\s*[:：]?|(?:年份|年代)\s*[:：])\s*((?:19|20)\d{2})年?|[（(]\s*((?:19|20)\d{2})\s*[)）])$/;
 
 // Some upstream gateways return their error or verification page with HTTP 200.
 // Match the page heading, never a movie title or a phrase in an actual post.

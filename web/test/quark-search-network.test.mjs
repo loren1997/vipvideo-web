@@ -65,7 +65,7 @@ const dnsAnswer = (...addresses) => JSON.stringify({ Status: 0, Answer: addresse
 const resolver = name => 'https://1.1.1.1/dns-query?name=' + name + '&type=A';
 
 test('fixed HTTPS public movie indexes can use public DNS, without extending trust to links or other origins', async () => {
-  for (const host of ['squark.cc.cd', 'quark4k.com', 'www.quarktv.com']) {
+  for (const host of ['squark.cc.cd', 'quark4k.com', 'www.quarktv.com', 'houtupan.com']) {
     const input = fixture({ records: { [host]: '198.18.0.1', ['other.' + host]: '10.1.1.1' },
       routes: { [resolver(host)]: { body: dnsAnswer('127.0.0.1', '8.8.8.8') } } });
     for (const origin of ['http://' + host, 'https://' + host + ':444', 'https://other.' + host]) {

@@ -611,6 +611,33 @@ test('article links at the end accept generic action labels without borrowing re
   assert.deepEqual(webSearch.extractQuarkArticle(html, { url: 'https://posts.example/hope', title: '希望', year: '2026', now: time }), { matched: true, rows: [{ url: 'https://pan.quark.cn/s/lastlink1?pwd=AB12', name: '希望 (2026) 夸克网盘' }] });
 });
 
+test('a verified film heading can identify multiple edition links or an exact undated title', () => {
+  const options = { url: 'https://posts.example/movie', title: '我,许可', year: '2026', requireYear: true };
+  const name = '我，许可（2026）';
+  const labels = ['4K版', '【4K WEB-DL】', '1080P 高码率', '2160p 杜比视界', '资源1', '链接二', '我许可'];
+  const rows = labels.map((_, i) => ({ url: 'https://pan.quark.cn/s/edition' + i, name }));
+  const html = `<article><h1>${name}</h1>` + labels.map((label, i) => `<p><a href="${rows[i].url}">${label}</a></p>`).join('') + '</article>';
+  assert.deepEqual(webSearch.extractQuarkArticle(html, options).rows, rows);
+  for (const label of labels) assert.equal(webSearch.classifyQuarkCandidate(label, options), 'unrelated', label);
+});
+
+test('edition labels cannot establish film identity, override a year or cross to another heading', () => {
+  const options = { url: 'https://posts.example/movie', title: '我,许可', year: '2026', requireYear: true };
+  const extract = (header, label, query = options) => webSearch.extractQuarkArticle(`<article>${header}<a href="https://pan.quark.cn/s/edition1">${label}</a></article>`, query).rows;
+  const heading = '<h1>我，许可（2026）</h1>';
+  for (const label of ['我，许可（2025）', '另一影片 4K版', '我，许可2', 'WXK', '1080P 2025', '4K续集']) {
+    assert.deepEqual(extract(heading, label), [], label);
+  }
+  for (const header of ['', '<h1>我许可</h1>', '<h1>我许可（2025）</h1>', heading + '<h2>另一影片（2026）</h2>', heading + '<h2>我许可（2025）</h2>']) {
+    assert.deepEqual(extract(header, '4K版'), [], header);
+  }
+  for (const next of ['<p>其他影片（2026）</p>', '我许可（2025）<br>', '另一影片：', '其他我，许可（2026）<br>']) {
+    const prior = '<a href="https://pan.quark.cn/s/first001">1080P版</a><br>';
+    assert.deepEqual(extract(heading + prior + next, '4K版').map(row => row.url), ['https://pan.quark.cn/s/first001'], next);
+  }
+  assert.deepEqual(extract('<h1>我许可</h1>', '4K版', { ...options, requireYear: false }), []);
+});
+
 test('rendered Tencent post headings and labeled body hyperlinks bind the expected film to the actual share href', async () => {
   const name = '2026韩国电影希望Hope！科幻动作！k: 夸克网盘分享';
   const url = 'https://pd.qq.com/post/123456789', query = { title: '希望2026', now: time };

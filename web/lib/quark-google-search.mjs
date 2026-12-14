@@ -326,6 +326,17 @@ function scopedArticle(body, query, url, date) {
   return { rows, matched, shortLinks };
 }
 
+// These are link labels inside one dated film section, never evidence for
+// identifying a search result, a page heading or a different film section.
+function editionLabel(label, query) {
+  if (label.length > 300) return false;
+  const key = normalize(label);
+  if (/^(?:夸克(?:网盘)?)?(?:资源|链接|版本)[1-9一二三四五六七八九]$/.test(key)) return true;
+  if (/^(?:夸克(?:网盘)?)?(?:[48]k|(?:480|720|1080|2160)p)(?:webdl|bluray|remux|hdr(?:10)?|杜比视界|高码率?|臻彩|蓝光|原盘){0,4}(?:版|版本)?$/.test(key)) return true;
+  return [query.title, ...(Array.isArray(query.aliases) ? query.aliases.slice(0, 10) : [])]
+    .some(name => quarkSearchTitleVariants(name).includes(label));
+}
+
 export function extractQuarkArticle(html, { url, title, aliases = [], year, requireYear = false, now = Date.now(), includeShortLinks = false } = {}) {
   const rows = [], query = { title, aliases, year, requireYear }, relevant = name => classifyQuarkCandidate(name, query) === 'matched';
   if (typeof html !== 'string' || Buffer.byteLength(html) > MAX_BODY || blocked(html) || !target(url, url) || googleHost(new URL(url).hostname) || bingHost(new URL(url).hostname)) return { rows, matched: false };
@@ -349,9 +360,32 @@ export function extractQuarkArticle(html, { url, title, aliases = [], year, requ
   for (const section of body.replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, anchor => anchor.replace(/(<\/?)h[1-4](?=[\s>])/gi, '$1span')).split(/(?=<h[1-4]\b)/i)) {
     const heading = text(/^<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]\s*>/i.exec(section)?.[1] || '');
     if (heading && !relevant(heading) && classifyQuarkCandidate(heading, query) !== 'unknown' && !/^(?:剧情|影片|资源|视频)?(?:介绍|简介|详情|信息)$/.test(heading)) continue;
+    const sectionName = heading || name;
+    let verified = year && classifyQuarkCandidate(sectionName, { ...query, requireYear: true }) === 'matched';
+    let checkedUntil = 0;
     for (const match of section.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi)) {
       const candidate = target(attribute(match[1], 'href'), url), label = text(match[2]), context = text(section.slice(match.index, match.index + match[0].length + 100));
-      if (candidate && classifyQuarkCandidate(label, query) !== 'unrelated') add(share(candidate, context), relevant(label) ? label : name);
+      const direct = candidate && share(candidate, context);
+      if (!direct) continue;
+      const identity = classifyQuarkCandidate(label, query);
+      if (identity === 'unrelated') {
+        if (!verified || !editionLabel(label, query)) continue;
+        // Some roundups switch films with a plain dated line instead of an h2.
+        // Stop inheriting the heading there; scan each intervening range once.
+        const lines = section.slice(checkedUntil, match.index).split(/<br\b[^>]*>|<\/(?:p|div|li|h[1-4])\s*>|\r?\n/i).map(text);
+        checkedUntil = match.index + match[0].length;
+        if (lines.some(line => datedMovieHeading(line) && line !== sectionName &&
+            !(line.endsWith(sectionName) && /[:：】\]]\s*$/.test(line.slice(0, -sectionName.length))) &&
+            classifyQuarkCandidate(line, { ...query, requireYear: true }) !== 'matched')) {
+          verified = false;
+          continue;
+        }
+        const prefix = lines.at(-1);
+        if (/[:：]$/.test(prefix) && classifyQuarkCandidate(prefix, query) === 'unrelated') continue;
+      }
+      if (identity === 'unknown' && year && !/^https?:/i.test(label) &&
+          [...label.normalize('NFKC').matchAll(/(?<!\d)(?:19|20)\d{2}(?!\d)/g)].some(([stamp]) => stamp !== String(year))) continue;
+      add(direct, identity === 'matched' ? label : name);
     }
     const plain = entities(section.replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, '').replace(/<br\b[^>]*>|<\/(?:p|div|li|tr|h[1-6])\s*>/gi, '\n').replace(/<[^>]*>/g, ' '));
     for (const match of plain.matchAll(/https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:[?#][^\s<>"'，。]*)?/gi)) {

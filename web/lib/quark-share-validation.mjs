@@ -17,6 +17,31 @@ function identity(resource) {
   return typeof pwdId === 'string' && /^[a-z0-9]{6,32}$/i.test(pwdId) && typeof password === 'string' && /^[a-z0-9]{0,16}$/i.test(password) ? { pwdId, password, folder, key: pwdId + ':' + password + (folder === '0' ? '' : ':' + folder) } : null;
 }
 
+// Validation and selection must walk the same scoped tree, even when Quark
+// returns fewer than the requested 100 entries per page.
+export async function readShareDirectory(read, pwdId, stoken, folder) {
+  try {
+    return await read('/share/sharepage/detail', { method: 'GET', query: { pwd_id: pwdId, stoken, pdir_fid: folder.fid, _page: String(folder.page), _size: '100', _fetch_total: '1', ver: '2', force: '0' } });
+  } catch (cause) {
+    const status = cause?.quarkResponseStatus || cause?.quarkUpstreamStatus || cause?.status;
+    // Only children discovered under this share may disappear independently.
+    // A selected subtree is itself a root and must never fall back to another scope.
+    if (folder.depth > 0 && status === 404) return null;
+    throw cause;
+  }
+}
+
+export function shareDirectoryPage(folder, length, rawTotal) {
+  const total = rawTotal === undefined ? undefined : Number(rawTotal), count = (folder.count ?? 0) + length;
+  if (total === undefined) return folder.total !== undefined || length === 100
+    ? { reason: '分享目录分页信息不完整，暂时无法确认视频' } : { complete: true };
+  if (!(typeof rawTotal === 'number' || typeof rawTotal === 'string' && /^\d+$/.test(rawTotal)) ||
+      !Number.isSafeInteger(total) || total < count || folder.total !== undefined && folder.total !== total || !length && total > count) {
+    return { reason: '分享目录分页数量异常，暂时无法完整核验' };
+  }
+  return total === count ? { complete: true } : { next: { ...folder, page: folder.page + 1, count, total } };
+}
+
 export function createQuarkShareValidator({ read, now = Date.now, isVideo, isDirectory } = {}) {
   if (![read, isVideo, isDirectory].every(value => typeof value === 'function')) throw new TypeError('Share validation requires read and file predicates');
   const cache = new Map(), queue = [], active = new Set();
@@ -60,7 +85,8 @@ export function createQuarkShareValidator({ read, now = Date.now, isVideo, isDir
       let requests = 0, incomplete = false;
       while (folders.length && requests++ < 5) {
         const folder = folders.shift();
-        const result = await call('/share/sharepage/detail', { method: 'GET', query: { pwd_id: work.pwdId, stoken: token.data.stoken, pdir_fid: folder.fid, _page: String(folder.page), _size: '100', _fetch_total: '1', ver: '2', force: '0' } });
+        const result = await readShareDirectory(call, work.pwdId, token.data.stoken, folder);
+        if (result === null) { incomplete = true; continue; }
         const list = result?.data?.list;
         if (!Array.isArray(list) || list.length > 100) return unavailable('分享目录格式异常，暂时无法核验');
         for (const row of list) {
@@ -77,10 +103,9 @@ export function createQuarkShareValidator({ read, now = Date.now, isVideo, isDir
             incomplete = true;
           }
         }
-        const rawTotal = result.metadata?._total, total = rawTotal === undefined ? undefined : Number(rawTotal), count = folder.count + list.length;
-        if (total !== undefined && (!(typeof rawTotal === 'number' || typeof rawTotal === 'string' && /^\d+$/.test(rawTotal)) || !Number.isSafeInteger(total) || total < count || folder.total !== undefined && folder.total !== total || !list.length && total > count)) return unavailable('分享目录分页数量异常，暂时无法完整核验');
-        if (folder.total !== undefined && total === undefined || total === undefined && list.length === 100) return unavailable('分享目录分页信息不完整，暂时无法确认视频');
-        if (total !== undefined && total > count) folders.push({ ...folder, page: folder.page + 1, count, total });
+        const page = shareDirectoryPage(folder, list.length, result.metadata?._total);
+        if (page.reason) return unavailable(page.reason);
+        if (page.next) folders.push(page.next);
       }
       return folders.length || incomplete ? unavailable('分享目录超出本次检查范围，暂时无法确认视频') : { status: 'empty', reason: '分享目录为空或没有视频文件' };
     } catch (cause) {

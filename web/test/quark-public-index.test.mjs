@@ -6,7 +6,7 @@ import { createQuarkSearchPool } from '../lib/quark-search-pool.mjs';
 import { readText } from '../lib/network.mjs';
 
 const query = { title: '我,许可', year: '2026' };
-const tv = 'www.quarktv.com', forum = 'quark4k.com', api = 'squark.cc.cd';
+const tv = 'www.quarktv.com', forum = 'quark4k.com', api = 'squark.cc.cd', htp = 'houtupan.com';
 const name = '我，许可 (2026)';
 const share = 'https://pan.quark.cn/s/abcde1234567';
 const item = (title = name, url = share) => ({ title, links: [{ type: 'quark', url }] });
@@ -15,7 +15,7 @@ const topic = (title, id) => ({ type: 'discussions', attributes: { title }, rela
 const card = (title = name, host = tv) => '<article class="excerpt excerpt-1"><header><h2><a href="https://' + host + '/123.html">' + title + '</a></h2></header></article>';
 const page = cards => '<html><body>' + cards.join('') + '</body></html>';
 const options = { now: () => 0, deadline: 16000 };
-const empty = host => host === tv ? page([]) : '{"code":200,"data":[]}';
+const empty = host => host === tv || host === htp ? page([]) : '{"code":200,"data":[]}';
 const response = (body, statusCode = 200) => Object.assign(Readable.from([body]), { headers: {}, statusCode });
 async function search(reader, overrides = {}, provider = createQuarkPublicIndexSearch()) {
   const reads = [], rows = [];
@@ -32,9 +32,25 @@ test('indexes try full-width and compact names then alternate words within one U
       { ...options, page, read: async url => { const u = new URL(url); urls.push(u); return empty(u.host); } });
     return [result.more, Object.fromEntries(urls.map(u => [u.host, u.searchParams.get('s') || u.searchParams.get('kw') || u.searchParams.get('filter[q]')]))];
   };
-  assert.deepEqual(await run(0), [true, { [tv]: '生化危机爆发夜', [api]: '生化危机：爆发夜', [forum]: '生化危机：爆发夜' }]);
-  assert.deepEqual(await run(1), [true, { [tv]: '生化危机：爆发夜', [api]: '生化危机爆发夜', [forum]: '生化危机爆发夜' }]);
-  assert.deepEqual(await run(2), [false, { [tv]: 'Resident Evil', [api]: 'Resident Evil', [forum]: 'Resident Evil' }]);
+  assert.deepEqual(await run(0), [true, { [tv]: '生化危机爆发夜', [api]: '生化危机：爆发夜', [forum]: '生化危机：爆发夜', [htp]: '生化危机：爆发夜' }]);
+  assert.deepEqual(await run(1), [true, { [tv]: '生化危机：爆发夜', [api]: '生化危机爆发夜', [forum]: '生化危机爆发夜', [htp]: '生化危机爆发夜' }]);
+  assert.deepEqual(await run(2), [false, { [tv]: 'Resident Evil', [api]: 'Resident Evil', [forum]: 'Resident Evil', [htp]: 'Resident Evil' }]);
+});
+
+test('Houtupan binds a single explicit Quark excerpt to its own matching heading and never requests a result URL', async () => {
+  const own = 'https://houtupan.com/?p=582';
+  const entry = (title, note, target = own) => '<article class="excerpt"><header><h2><a href="' + target +
+    '">[夸克网盘]' + title + '</a></h2></header><p class="note">\n[夸克网盘]' + note + ' 导演: 测试</p></article>';
+  const folder = share + '?pwd=code#/list/share/' + 'a'.repeat(32);
+  const html = page([
+    entry('我，许可 (2025)', share), entry('其他电影 (2026)', share), entry('我，许可', share),
+    entry(name, share, 'https://houtupan.com.example/?p=582'), entry(name, share.replace('.cn', '.cn.example')),
+    entry(name, share + ' ' + share + '2'), entry(name, share + '...'), entry(name, share + '#/other'),
+    entry('我，<em>许可</em> (2026)剧情 / 喜剧 3.1G', folder), '<aside>' + share + '</aside>',
+  ]);
+  const result = await search(u => u.host === htp ? html : undefined);
+  assert.deepEqual(result.reads.filter(u => u.host === htp).map(u => u.href), ['https://houtupan.com/?s=' + encodeURIComponent('我，许可')]);
+  assert.deepEqual(result.rows, [{ name: '[夸克网盘]我，许可 (2026)剧情 / 喜剧 3.1G', url: folder }]);
 });
 
 test('TV index only requests a fixed same-site numeric post ID from a matching card and verifies it', async () => {
@@ -46,7 +62,7 @@ test('TV index only requests a fixed same-site numeric post ID from a matching c
   });
   const good = await run(123);
   assert.deepEqual(good.reads.filter(u => u.host === tv).map(u => u.pathname + u.search), ['/?s=' + encodeURIComponent('我许可'), '/wp-json/postkit/v1/pan_view?post_id=123']);
-  assert.equal(good.reads.length, 4);
+  assert.equal(good.reads.length, 5);
   assert.deepEqual(good.rows, [{ url: share, name: '我，许可.2026.高清' }]);
   assert.deepEqual((await run(456)).rows, []);
 });
@@ -104,10 +120,10 @@ test('failures stay local to the index, observe cooldown and cancellation and do
   assert.doesNotMatch((await run()).reason, /sensitive/);
   assert.equal((await run()).reads.length, 0);
   time = 31000;
-  assert.deepEqual((await run()).reads.map(u => u.host).sort(), [forum, tv]);
+  assert.deepEqual((await run()).reads.map(u => u.host).sort(), [htp, forum, tv]);
   await assert.rejects(run(AbortSignal.abort()), { name: 'AbortError' });
   time = 301000;
-  assert.equal((await run()).reads.length, 3);
+  assert.equal((await run()).reads.length, 4);
 });
 
 test('public indexes share pool slots, stream results, preserve code and folder, and never fire for archived-only queries', async () => {
@@ -120,7 +136,7 @@ test('public indexes share pool slots, stream results, preserve code and folder,
     publicIndexSearch: createQuarkPublicIndexSearch(),
     webRequest: async (url, opts) => {
       const u = new URL(url);
-      if (![tv, forum, api].includes(u.host)) return response('<html></html>');
+      if (![tv, forum, api, htp].includes(u.host)) return response('<html></html>');
       calls.push({ u, opts }); active++; peak = Math.max(peak, active);
       try {
         if (u.host === forum) await wait;
@@ -148,7 +164,7 @@ test('public indexes share pool slots, stream results, preserve code and folder,
     const complete = await read({ poll: true });
     assert.equal(complete.pending, undefined);
     assert.equal(complete.moreAvailable, true);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 4);
     assert.ok(peak <= 2);
     for (const { u, opts } of calls) {
       assert.equal(u.protocol, 'https:');

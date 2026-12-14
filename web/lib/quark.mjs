@@ -3,7 +3,7 @@ import { mkdir, open, readFile, chmod, lstat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { catalogTransportIssue, request as networkRequest, requestQuarkDrive, readText, readBuffer, validateUrl } from './network.mjs';
 import { classifyQuarkCandidate } from './quark-google-search.mjs';
-import { createQuarkShareValidator } from './quark-share-validation.mjs';
+import { createQuarkShareValidator, readShareDirectory, shareDirectoryPage } from './quark-share-validation.mjs';
 import { validQuarkTitleId } from './quark-catalog.mjs';
 
 const API = 'https://drive.quark.cn/1/clouddrive', SAVE_API = 'https://drive-h.quark.cn/1/clouddrive', REFERER = 'https://pan.quark.cn/';
@@ -650,11 +650,6 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     return structuredClone(await job);
   }
   async function files(detail, options = {}) {
-    const generation = epoch;
-    try { return await listShareFiles(detail, options); }
-    catch (cause) { const resource = shares.get(options.shareId); if (!stopped && generation === epoch && cause.status !== 409 && resource && resource.detail === detailInfo(detail, options).key) shareValidator.invalidate(resource); throw cause; }
-  }
-  async function listShareFiles(detail, options = {}) {
     const info = detailInfo(detail, options), resource = shares.get(options.shareId);
     if (!resource || resource.detail !== info.key || resource.expires <= now()) throw failure('分享资源已过期，请重新搜索', 404);
     const generation = epoch, context = config.enabled && config.account ? await snapshot() : undefined;
@@ -666,6 +661,17 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     };
     const read = (path, input) => context ? auth(context, path, input) : api(path, { ...input, guard });
     guard();
+    const url = resource.url;
+    try { return await listShareFiles(info, resource, read, guard); }
+    catch (cause) {
+      // Local selection expiry and viewer authorization do not describe the
+      // share. A late response for an old passcode cannot revoke a new one.
+      if (!stopped && generation === epoch && shares.get(resource.id) === resource && resource.url === url && resource.expires > now()
+          && (cause?.quarkUpstreamStatus || cause?.quarkSafe && cause.status >= 500)) shareValidator.invalidate(resource);
+      throw cause;
+    }
+  }
+  async function listShareFiles(info, resource, read, guard) {
     const token = await read('/share/sharepage/token', { method: 'POST', body: { pwd_id: resource.pwdId, passcode: resource.password } });
     guard();
     if (typeof token.data?.stoken !== 'string' || !token.data.stoken || token.data.stoken.length > 4096) throw failure('夸克分享已失效或需要提取码');
@@ -673,22 +679,23 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     while (queue.length && requests < 6) {
       const folder = queue.shift(), key = folder.fid + ':' + folder.page;
       if (visited.has(key)) { truncated = true; continue; } visited.add(key); requests++;
-      const result = await read('/share/sharepage/detail', { query: { pwd_id: resource.pwdId, stoken: token.data.stoken, pdir_fid: folder.fid, _page: String(folder.page), _size: '100', _fetch_total: '1', ver: '2', force: '0' } });
+      const result = await readShareDirectory(read, resource.pwdId, token.data.stoken, folder);
       guard();
-      if (!Array.isArray(result.data?.list) || result.data.list.length > 100) throw failure('夸克分享目录格式无效');
       const listing = listings.get(folder.fid) || { videos: [], subtitles: [], children: [], seen: new Set(), complete: false };
       listings.set(folder.fid, listing);
+      if (result === null) { truncated = true; continue; }
+      if (!Array.isArray(result.data?.list) || result.data.list.length > 100) throw failure('夸克分享目录格式无效');
+      const previous = listing.seen.size;
       for (const row of result.data.list) {
-        if (!validFid(row.fid) || !name(row.file_name)) continue;
+        if (!validFid(row?.fid) || !name(row.file_name)) continue;
         if (resource.folder !== '0' && (row.pdir_fid !== undefined && row.pdir_fid !== folder.fid || directory(row) && row.fid === '0')) throw failure('所选分享目录的文件归属无法核验');
-        if (!listing.seen.has(row.fid)) {
-          listing.seen.add(row.fid);
-          const entry = { fid: row.fid, parent: folder.fid, name: name(row.file_name), path: folder.path, size: Number(row.size), token: row.share_fid_token, stoken: token.data.stoken, type: subtitleType(row.file_name) };
-          if (!row.pdir_fid || row.pdir_fid === folder.fid) {
-            if (video(row)) listing.videos.push(entry);
-            else if (subtitleFile(row)) listing.subtitles.push(entry);
-            else if (directory(row) && subtitleFolder(row.file_name)) listing.children.push(entry);
-          }
+        if (listing.seen.has(row.fid)) continue;
+        listing.seen.add(row.fid);
+        const entry = { fid: row.fid, parent: folder.fid, name: name(row.file_name), path: folder.path, size: Number(row.size), token: row.share_fid_token, stoken: token.data.stoken, type: subtitleType(row.file_name) };
+        if (!row.pdir_fid || row.pdir_fid === folder.fid) {
+          if (video(row)) listing.videos.push(entry);
+          else if (subtitleFile(row)) listing.subtitles.push(entry);
+          else if (directory(row) && subtitleFolder(row.file_name)) listing.children.push(entry);
         }
         if (directory(row)) { if (folder.depth < 2) queue.push({ fid: row.fid, path: [...folder.path, name(row.file_name)], depth: folder.depth + 1, page: 1 }); else truncated = true; }
         else if (video(row)) {
@@ -698,9 +705,10 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           while (candidates.size > 1000) candidates.delete(candidates.keys().next().value);
         }
       }
-      const total = Number(result.metadata?._total);
-      listing.complete = Number.isSafeInteger(total) && total >= 0 ? total === listing.seen.size : result.data.list.length < 100;
-      if (Number.isFinite(total) && total > folder.page * 100) queue.push({ ...folder, page: folder.page + 1 });
+      if (listing.seen.size - previous !== result.data.list.length) { truncated = true; continue; }
+      const page = shareDirectoryPage(folder, result.data.list.length, result.metadata?._total);
+      listing.complete = page.complete === true;
+      if (page.next) queue.push(page.next);
     }
     truncated ||= queue.length > 0 || [...listings.values()].some(listing => !listing.complete);
     const output = found.map(file => ({ id: file.id, name: file.name, size: Number.isSafeInteger(file.size) && file.size > 0 ? file.size : null, match: matches(info, file), episode: episodeNumber(file.name.replace(/\.[^.]+$/, '')) }));

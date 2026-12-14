@@ -248,7 +248,7 @@ const PUBLIC_SUBTITLE_ACCEPT = new Map([
 const QUARK_SEARCH_HOSTS = new Set([
   'cn.bing.com', 'www.bing.com', 'www.google.com', 't.me',
   'so.252035.xyz', 'pansou.252035.xyz', 'www.pansousuo.com',
-  'squark.cc.cd', 'quark4k.com', 'www.quarktv.com',
+  'squark.cc.cd', 'quark4k.com', 'www.quarktv.com', 'houtupan.com',
   'api.github.com', 'raw.githubusercontent.com',
 ]);
 const EMPTY_DNS_ERRORS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']);

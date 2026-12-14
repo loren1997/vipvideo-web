@@ -57,6 +57,19 @@ test('uses only a standalone year immediately following a heading and rejects co
   }
 });
 
+test('binds an explicit film name, bracketed release year and version links to the same Telegram section', () => {
+  const options = { title: '我,许可', aliases: [] }, other = link.replace('abc', 'ddd');
+  for (const field of ['电影名称：', '【电影名称】', '[电影名称]:', '片名：']) {
+    for (const line of ['【年份】2026', '[年份]： 2026年', '年代: 2026', '【年代】2026']) {
+      const body = [field + '《我，许可》', line, `<a href="${link}">4K版</a>`, '电影名称：另一部电影（2026）', `<a href="${other}">1080P版</a>`].join('<br>');
+      assert.deepEqual(extract(post(10, '前一部 (2026)', body), options).rows.map(row => row.url), [link], field + line);
+    }
+  }
+  for (const line of ['【年份】2025', '【年份】2026<br>年代：2025', '【年份】2026-04-01', '【发布时间】2026', '剧情：年代：2026', '<br>【年份】2026']) {
+    assert.deepEqual(extract(post(10, '我许可<br>' + line, link), options).rows, [], line);
+  }
+});
+
 test('keeps links, years and extraction codes inside each separately labelled film', () => {
   const other = link.replace('abc', 'def');
   const body = [other, '🎬片名：希望', '年份：2026', link, '【资源名称】其他电影 (2026)', '提取码：wrong', other].join('<br/>');

@@ -52,6 +52,27 @@ async function discussionIndex(word, { read, query, now }) {
   return rows;
 }
 
+// Each Houtupan result carries its own share in the opening of the excerpt.
+// Never follow links in the card or associate a sidebar link with its title.
+async function houtupanIndex(word, { read, query }) {
+  const html = await read('https://houtupan.com/?' + new URLSearchParams({ s: word }));
+  if (!/<html\b/i.test(html) || /<title[^>]*>[^<]*(?:验证码|安全验证|Just a moment)/i.test(html)) throw new Error('index');
+  const rows = [];
+  for (const section of html.split(/<article\b/i).slice(1, 21)) {
+    const card = section.split(/<\/article\s*>/i, 1)[0].slice(0, 12000);
+    if (!/^[^>]*\sclass=["']excerpt\b/i.test(card)) continue;
+    const heading = /<h2\b[^>]*>\s*<a\b[^>]*\shref=["']https:\/\/houtupan\.com\/\?p=[1-9]\d{0,11}["'][^>]*>([\s\S]{1,1000}?)<\/a>\s*<\/h2>/i.exec(card);
+    if (!heading) continue;
+    const name = label(heading[1]);
+    if (!matches(name, query)) continue;
+    const note = /<p\b[^>]*\sclass=["']note["'][^>]*>([\s\S]{1,3000}?)<\/p>/i.exec(card)?.[1];
+    if (!note || (note.match(/pan\.quark\.cn\/s\//gi) || []).length !== 1) continue;
+    const share = /^\[夸克网盘\]\s*(https:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}\/?(?:\?pwd=[a-z0-9]{1,16})?(?:#\/list\/share\/[a-f0-9]{32})?)(?=\s|$)/i.exec(label(note));
+    if (share) rows.push(...direct(name, share[1]));
+  }
+  return rows;
+}
+
 async function tvIndex(word, { read, query, publish }) {
   const html = await read(TV + '/?' + new URLSearchParams({ s: word }));
   if (!/<html\b/i.test(html) || /<title[^>]*>[^<]*(?:验证码|安全验证|Just a moment)/i.test(html)) throw new Error('index');
@@ -80,7 +101,7 @@ async function tvIndex(word, { read, query, publish }) {
 }
 
 export function createQuarkPublicIndexSearch() {
-  const providers = [tvIndex, resourceIndex, discussionIndex].map(search => ({ search, retryAt: 0 }));
+  const providers = [houtupanIndex, tvIndex, resourceIndex, discussionIndex].map(search => ({ search, retryAt: 0 }));
   return async (query, { read, page = 0, onResults, deadline, signal, now = Date.now }) => {
     const variants = quarkSearchTitleVariants(query.title);
     // Library titles are normalized to ASCII punctuation. Some indexes only

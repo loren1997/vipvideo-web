@@ -431,11 +431,11 @@ test('channel cursors continue past the fourth page while Google page numbers wr
   } finally { await f.pool.stop(); }
 });
 
-function fixture({ request, discoveryRequest, webRequest, renderSearch, telegramSearch, qasTelegramSearch, getSearchApi, googleSearch = async () => { throw new Error('Fixture Google search unavailable'); }, saved, now = Date.now } = {}) {
+function fixture({ request, discoveryRequest, webRequest, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, getSearchApi, googleSearch = async () => { throw new Error('Fixture Google search unavailable'); }, saved, now = Date.now } = {}) {
   const metadata = new Map(saved ? [[KEY, JSON.stringify(saved)]] : []), calls = [], discoveryCalls = [];
   const store = { meta: key => metadata.get(key), setMeta: (key, value) => metadata.set(key, value) };
   const transport = async (url, options) => { calls.push({ url, options }); return request ? request(url, options) : response(json(undefined, new URL(url).searchParams.get('kw') || '电影')); };
-  const pool = createQuarkSearchPool({ store, now, googleSearch, renderSearch, telegramSearch, qasTelegramSearch, getSearchApi, webRequest: webRequest || transport,
+  const pool = createQuarkSearchPool({ store, now, googleSearch, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, getSearchApi, webRequest: webRequest || transport,
     request: transport,
     discoveryRequest: async (url, options) => {
       discoveryCalls.push({ url, options });
@@ -1869,6 +1869,57 @@ test('more refreshes the configured helper and retains its matches while continu
     const calls = f.calls.length;
     await f.pool.request(url, { webSearch: true, poll: true, forceRefresh: true, year: '2026' });
     assert.equal(f.calls.length, calls); assert.equal(googleCalls, 1);
+  } finally { await f.pool.stop(); }
+});
+
+test('more starts with a new spelling after a helper timeout, while polls do not advance and retry resets', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const helper = 'http://pansou:8888/api/search', title = '我,许可', address = helper + '?kw=' + encodeURIComponent(title);
+  const words = [], stale = Array.from({ length: 8 }, (_, i) => ({ name: '我，许可 (2026)', url: quarkUrl + i }));
+  const f = fixture({ googleSearch: async () => [], telegramSearch: async () => stale, request: url => {
+    if (!url.startsWith(helper)) return response(emptyRss);
+    const word = new URL(url).searchParams.get('kw');
+    words.push(word);
+    if (word === title && words.length < 3) throw Object.assign(new Error(), { code: 'ETIMEDOUT' });
+    return response(json(quarkUrl, '我许可 (2026)'));
+  } });
+  const read = async options => JSON.parse(await readText(await f.pool.request(address, { webSearch: true, forceRefresh: true, year: '2026', ...options })));
+  try {
+    await read(); await flush();
+    const initial = await read({ poll: true });
+    assert.equal(initial.results.length, 8);
+    assert.match(initial.reason, /搜索请求超时/);
+    assert.ok(f.pool.status().candidates.find(row => row.apiUrl === helper).retryAt > Date.now());
+    const more = await read({ knownShares: initial.results.map(row => row.url) }); await flush();
+    assert.deepEqual(words, [title, '我许可']);
+    assert.deepEqual(more.results.map(row => row.url), [quarkUrl + '?pwd=1234']);
+    await read({ poll: true }); await read({ restart: true });
+    assert.deepEqual(words, [title, '我许可', title]);
+  } finally { await f.pool.stop(); }
+});
+
+test('the first web expansion advances indexes already searched in normal mode without skipping the first web page', async () => {
+  const pages = [], web = [], next = 'https://pan.quark.cn/s/next123456';
+  const f = fixture({
+    request: url => response(url.includes('bing.com') ? emptyRss : json()),
+    publicIndexSearch: async (query, { page, onResults }) => {
+      pages.push(page);
+      if (page === 1) onResults([{ name: query.title, url: next }]);
+      return { more: page < 2 };
+    },
+    googleSearch: async (title, { page }) => { web.push(page); return []; },
+  });
+  const address = 'https://manual.example/api/search?kw=电影';
+  const more = async options => JSON.parse(await readText(await f.pool.request(address, { webSearch: true, forceRefresh: true, knownShares: [quarkUrl], ...options })));
+  try {
+    await lookup(f.pool, address); await flush();
+    assert.deepEqual(web, []);
+    await more(); await flush();
+    assert.deepEqual((await more({ poll: true })).results.map(row => row.url), [next]);
+    await more(); await flush();
+    await more({ restart: true });
+    assert.deepEqual(pages, [0, 1, 2, 0]);
+    assert.deepEqual(web, [0, 1, 0]);
   } finally { await f.pool.stop(); }
 });
 

@@ -2506,7 +2506,8 @@ function mountQuark(current) {
   const telegram = button('查找 Telegram 资源', () => void load({ qas: true, automatic: false }), 'button small'); telegram.hidden = telegram.disabled = true;
   const telegramNote = node('p', '点击查找 Telegram 资源后，可能向 Telegram 资源机器人发送 /start 消息。', 'muted');
   telegramNote.id = 'qas-telegram-note'; telegramNote.hidden = true; telegram.setAttribute('aria-describedby', telegramNote.id);
-  current.cancelQuarkSearch = () => { clearTimeout(current.quarkSearchTimer); delete current.quarkSearchTimer; searchVersion++; loading = false; more.disabled = retry.disabled = telegram.disabled = false; };
+  const fileStatus = node('p', '', 'muted'); fileStatus.setAttribute('aria-live', 'polite');
+  current.cancelQuarkSearch = () => { clearTimeout(current.quarkSearchTimer); delete current.quarkSearchTimer; searchVersion++; loading = false; fileStatus.textContent = ''; more.disabled = retry.disabled = telegram.disabled = false; };
   const googleQuery = new URLSearchParams({ q: [current.detail.title, current.detail.year, '夸克 网盘'].filter(Boolean).join(' '), hl: 'zh-CN', tbs: 'sbd:1' });
   const searchActions = node('div', undefined, 'settings-actions'); searchActions.append(retry, more, telegram, externalLink('用浏览器查 Google ↗', `https://www.google.com/search?${googleQuery}`, 'button subtle small')); panel.append(searchActions);
   const account = button('连接夸克账号', () => goto('settings'), 'button small'); account.hidden = true; searchActions.append(account);
@@ -2514,7 +2515,7 @@ function mountQuark(current) {
   panel.insertBefore(result, savedPanel);
   choices.setAttribute('aria-label', '查找并转存其他版本');
   const discovery = node('details', undefined, 'quark-discovery'), discoverySummary = node('summary', '搜索资源'); discovery.open = true;
-  discovery.append(discoverySummary, feedback, choices, searchActions, telegramNote, accountNote, unverified); panel.append(discovery);
+  discovery.append(discoverySummary, feedback, choices, fileStatus, searchActions, telegramNote, accountNote, unverified); panel.append(discovery);
   let searchOnOpen = false;
   discovery.addEventListener('toggle', () => {
     if (discovery.open && searchOnOpen && !loading && valid()) void load({ webSearch: true, automatic: false });
@@ -2631,6 +2632,7 @@ function mountQuark(current) {
   const publicLink = externalLink('查看公开分享 ↗', '', 'button subtle small');
   const actions = node('div', undefined, 'quark-actions'); actions.append(transfer, publicLink);
   function filePlaceholder(message) {
+    fileStatus.textContent = '';
     const option = node('option', message); option.value = ''; fileSelect.replaceChildren(option); fileSelect.disabled = true; fileSelect.title = message; state.files = []; transfer.disabled = true;
   }
   const resourceDate = resource => Number.isSafeInteger(resource.publishedAt) && resource.publishedAt > 0 ? resource.publishedAt : 0;
@@ -2662,18 +2664,18 @@ function mountQuark(current) {
   }
   async function loadFiles(automatic = false, resetReady = true) {
     const resource = state.resources.find(value => value.id === shareSelect.value); if (!resource || !valid()) return;
-    clearTimeout(current.quarkTimer); const version = ++state.version; if (resetReady) { delete state.ready; result.replaceChildren(); clearPreparedSubtitles(); } delete state.selection; filePlaceholder('正在读取视频文件…'); shareSelect.title = resource.name || resource.id; feedback.textContent = '正在核对当前集的视频文件…';
+    clearTimeout(current.quarkTimer); const version = ++state.version; if (resetReady) { delete state.ready; result.replaceChildren(); clearPreparedSubtitles(); } delete state.selection; filePlaceholder('正在读取视频文件…'); shareSelect.title = resource.name || resource.id; fileStatus.textContent = '正在核对当前集的视频文件…';
     const safe = httpUrl(resource.url); if (safe) { publicLink.href = safe; publicLink.removeAttribute('aria-disabled'); } else publicLink.removeAttribute('href');
     try {
       const data = await api(`/api/quark/files?${new URLSearchParams({ ...playbackSelection(current.detail, current.line, current.episode), shareId: resource.id })}`, { timeoutMs: 35000 });
       if (!valid() || version !== state.version) return;
       state.files = Array.isArray(data.files) ? data.files : [];
-      if (!state.files.length) { filePlaceholder('此分享暂无匹配的视频文件'); feedback.textContent = data.reason || '此分享未找到当前集的视频文件，请选择其他分享资源。'; return; }
+      if (!state.files.length) { filePlaceholder('此分享暂无匹配的视频文件'); fileStatus.textContent = data.reason || '此分享未找到当前集的视频文件，请选择其他分享资源。'; return; }
       const matching = state.files.filter(file => file.match === true);
       renderFileOptions(autoTransfer && !data.ambiguous && matching.length === 1 ? matching[0].id : '');
-      feedback.textContent = fileSelect.value ? autoTransfer ? '已核对当前影片或剧集，自动转存后可点击夸克播放。' : '已核对当前影片或剧集，请点击转存所选单集。' : '请核对文件名，只选择当前要看的单集；匹配不明确时不会自动转存。';
+      fileStatus.textContent = fileSelect.value ? autoTransfer ? '已核对当前影片或剧集，自动转存后可点击夸克播放。' : '已核对当前影片或剧集，请点击转存所选单集。' : '请在「视频文件」中核对文件名并手动选择。';
       if (automatic && autoTransfer && !data.ambiguous && matching.length === 1) void prepare(resource, matching[0], true);
-    } catch (error) { if (valid() && version === state.version) { filePlaceholder('文件读取失败，请重试或切换分享'); feedback.textContent = `网盘文件暂时不可用：${error.message}`; result.replaceChildren(button('重试读取文件', () => { current.cancelQuarkSearch(); void loadFiles(); }, 'button small')); } }
+    } catch (error) { if (valid() && version === state.version) { filePlaceholder('文件读取失败，请重试或切换分享'); fileStatus.textContent = `网盘文件暂时不可用：${error.message}`; result.replaceChildren(button('重试读取文件', () => { current.cancelQuarkSearch(); void loadFiles(); }, 'button small')); } }
   }
   shareSelect.addEventListener('change', () => { current.cancelQuarkSearch(); delete state.selectionRequired; void loadFiles(autoTransfer); }); fileSelect.addEventListener('change', () => { current.cancelQuarkSearch(); clearTimeout(current.quarkTimer); state.version++; delete state.ready; delete state.selection; result.replaceChildren(); clearPreparedSubtitles(); const file = state.files.find(value => value.id === fileSelect.value); transfer.disabled = !canTransfer || !file; fileSelect.title = file?.name || '请选择当前集视频'; const resource = state.resources.find(value => value.id === shareSelect.value); if (autoTransfer && resource && file) void prepare(resource, file); });
   async function load({ webSearch = false, restart = false, automatic = true, qas = false } = {}) {
@@ -2740,7 +2742,7 @@ function mountQuark(current) {
           pendingSearch = pending;
           if (!qas && !webSearch && !pending && !state.resources.length && Date.now() - startedAt < searchLimitMs) {
             webSearch = true; poll = false; autoSaveAvailable = false;
-            extended = true;
+            extended = true; searchLimitMs = 100000;
             feedback.textContent = '暂未找到可用视频，正在继续查询 Google 和公开网页…';
             continue;
           }
@@ -2753,6 +2755,7 @@ function mountQuark(current) {
             continue;
           }
           if (state.resources.length) {
+            if (!pending && !wasPending && !webSearch && !qas) feedback.textContent = counts + '。';
             shareSelect.disabled = false;
             if (before !== JSON.stringify(state.resources) || !shareSelect.options.length) renderShareOptions(selected);
             if (!choices.contains(shareField)) choices.replaceChildren(shareField, fileField, actions);

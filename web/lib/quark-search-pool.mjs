@@ -465,7 +465,12 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         const previousPage = cached?.page ?? previousRender?.page;
         const page = previousRender?.pending ? previousRender.page : restart ? 0 : forceRefresh && previousPage !== undefined ? (previousPage + 1) % 3 : previousPage ?? 0;
         const history = forceRefresh && (cached?.expires > now() ? cached : [...recent.values()].find(previous => previous.activeKey === activeKey && previous.expires > now()));
-        const entry = { rows: new Map(history ? history.rows : []), page, activeKey, controller: new AbortController(), deadline: now() + 45000, apiPending: true, pending: true, webRequested: web, expires: now() + 2 * 60_000 };
+        // Indexes run even when an API match skips the web search entirely.
+        // Continue their pages independently so the first web page is still read.
+        const continuing = history && web && !restart && !qasTelegram;
+        const indexPage = continuing ? (history.indexPage + 1) % 3 : 0;
+        const nextWords = new Map(continuing ? history.nextWords : []);
+        const entry = { rows: new Map(history ? history.rows : []), page, indexPage, nextWords, activeKey, controller: new AbortController(), deadline: now() + 45000, apiPending: true, pending: true, webRequested: web, expires: now() + 2 * 60_000 };
         activeQueries.set(activeKey, entry);
         entry.timeout = setTimeout(() => entry.controller.abort(failure('公开搜索超时', 504)), 45000);
         let finish, foregroundTimer;
@@ -526,7 +531,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             try {
               const limit = Math.min(entry.deadline, now() + 22000);
               const status = await publicIndexSearch(query, {
-                page, now, deadline: limit, signal: entry.controller.signal, onResults: merge,
+                page: indexPage, now, deadline: limit, signal: entry.controller.signal, onResults: merge,
                 read: url => text(url, 5500, webRequest, 1024 * 1024, limit, false, entry.controller.signal),
               });
               entry.indexPages = status.more;
@@ -562,11 +567,16 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           entry.backups = selected.filter(row => row !== primary).map(row => row.url);
           const attempts = selected.map(row => track(async () => {
             let answered = false, apiDeadline = deadline;
-            for (const [index, word] of query.words.entries()) {
+            // A slow first word can exhaust the API budget on every round.
+            // Rotate only when this endpoint actually gets a network slot.
+            const offset = nextWords.get(row.url) ?? 0;
+            const started = () => nextWords.set(row.url, (offset + 1) % query.words.length);
+            for (let index = 0; index < query.words.length; index++) {
               if (stopping || entry.controller.signal.aborted || index && apiDeadline - now() < 250) break;
+              const word = query.words[(offset + index) % query.words.length];
               const budget = Math.min(API_TIMEOUT, apiDeadline - now());
               try {
-                const links = compatible(await text(apiUrl(row.url, word, forceRefresh), API_TIMEOUT, request, 2 * 1024 * 1024, apiDeadline, false, entry.controller.signal), now());
+                const links = compatible(await text(apiUrl(row.url, word, forceRefresh), API_TIMEOUT, request, 2 * 1024 * 1024, apiDeadline, false, entry.controller.signal, index === 0 ? started : undefined), now());
                 if (links === undefined) throw failure('搜索接口响应格式不兼容'); answered = true; checked(row, links);
                 merge(links);
                 const fresh = links.filter(link => !known.has(link) && relevance(link, query));

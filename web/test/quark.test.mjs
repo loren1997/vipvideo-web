@@ -2365,6 +2365,108 @@ test('a share canceled after its first verified search is removed by more and do
   assert.deepEqual((await service.resources(film)).resources, more.resources);
 });
 
+test('missing children leave confirmed videos selectable but block automatic transfers', async t => {
+  const { service, state, connect } = await fixture(t); await connect();
+  const target = 'a'.repeat(32), film = { ...detail, quarkShares: [detail.quarkShares[0] + '#/list/share/' + target] };
+  const reads = [];
+  state.beforeRequest = call => {
+    if (!call.path.endsWith('/detail')) return;
+    const parent = new URL(call.value).searchParams.get('pdir_fid');
+    reads.push(parent);
+    if (parent === target) return reply({ list: ['gone', 'available'].map(fid => ({ fid, file: false, file_name: fid, pdir_fid: target })) });
+    if (parent === 'gone') return reads.length === 2 ? reply(null, { http: 404 }) : reply(null, { status: 404, code: 41007 });
+    if (parent === 'available') return reply({ list: [{ ...sourceVideo(), pdir_fid: parent }] });
+    throw new Error('unexpected directory');
+  };
+  const { resources } = await service.resources(film);
+  assert.equal(resources.length, 1);
+  const shareId = resources[0].id, listing = await service.files(film, { shareId });
+  assert.deepEqual(reads, [target, 'gone', 'available', target, 'gone', 'available']);
+  assert.equal(listing.truncated, true); assert.equal(listing.ambiguous, true);
+  assert.equal(listing.files.length, 1); assert.equal(listing.files[0].match, true);
+  const selection = { shareId, fileId: listing.files[0].id };
+  assert.equal((await service.prepare(film, { ...selection, auto: true })).status, 'needsSelection');
+  assert.equal(state.saved, 0);
+  assert.equal((await service.resources(film)).resources[0].id, shareId);
+  assert.equal((await service.prepare(film, { ...selection, auto: false })).status, 'ready');
+});
+
+test('short share pages use actual row counts for both validation and listing', async t => {
+  const { service, state } = await fixture(t);
+  const pages = [];
+  state.beforeRequest = call => {
+    if (!call.path.endsWith('/detail')) return;
+    const page = Number(new URL(call.value).searchParams.get('_page'));
+    pages.push(page);
+    const list = page === 1 ? [{ fid: 'image', file_name: 'cover.jpg', file: true }] : [sourceVideo()];
+    return textReply(JSON.stringify({ code: 0, data: { list }, metadata: { _total: '2' } }));
+  };
+  const { resources } = await service.resources(detail);
+  const listing = await service.files(detail, { shareId: resources[0].id });
+  assert.deepEqual(pages, [1, 2, 1, 2]);
+  assert.equal(listing.truncated, false); assert.equal(listing.files.length, 1);
+});
+
+test('repeated rows or inconsistent share totals never authorize an automatic transfer', async t => {
+  const { service, state, connect } = await fixture(t); await connect();
+  const shareId = (await service.resources(detail)).resources[0].id;
+  for (const mode of ['repeat', 'changed', 'missing']) {
+    let reads = 0;
+    state.beforeRequest = call => {
+      if (!call.path.endsWith('/detail')) return;
+      const first = ++reads === 1;
+      const list = first || mode === 'repeat' ? [sourceVideo()] : [sourceSubtitle()];
+      const total = first ? 2 : mode === 'changed' ? 3 : mode === 'repeat' ? 2 : undefined;
+      return textReply(JSON.stringify({ code: 0, data: { list }, metadata: { _total: total } }));
+    };
+    const listing = await service.files(detail, { shareId });
+    assert.equal(reads, 2); assert.equal(listing.files.length, 1);
+    assert.equal(listing.truncated, true); assert.equal(listing.ambiguous, true);
+    assert.equal((await service.prepare(detail, { shareId, fileId: listing.files[0].id, auto: true })).status, 'needsSelection');
+  }
+  assert.equal(state.saved, 0);
+});
+
+test('a revoked viewer or expired local selection cannot invalidate a verified share for other viewers', async t => {
+  const { service, state, connect } = await fixture(t); await connect();
+  const shareId = (await service.resources(detail)).resources[0].id;
+  for (const status of [401, 403]) {
+    const valid = () => { throw Object.assign(new Error('revoked'), { status }); };
+    await assert.rejects(service.files(detail, { shareId, valid }), { status });
+    assert.equal((await service.resources(detail)).resources[0]?.id, shareId);
+  }
+  state.clock += 600001;
+  const other = { ...detail, id: 'other' }, fresh = (await service.resources(other)).resources[0];
+  assert.notEqual(fresh.id, shareId);
+  await assert.rejects(service.files(detail, { shareId }), { status: 404 });
+  assert.equal((await service.resources(other)).resources[0]?.id, fresh.id);
+});
+
+test('a late rejection of a superseded extraction code cannot hide the newly checked share', async t => {
+  const { service, state } = await fixture(t);
+  const film = { ...detail, quarkShares: [] };
+  const result = password => JSON.stringify({ results: [{ name: film.title, url: detail.quarkShares[0], password, publishedAt: state.clock }] });
+  state.searchBody = result('OLD1');
+  const shareId = (await service.resources(film)).resources[0].id;
+  let release, entered;
+  const blocked = new Promise(resolve => { entered = resolve; });
+  state.beforeRequest = async call => {
+    if (call.body?.passcode === 'OLD1') {
+      entered(); await new Promise(resolve => { release = resolve; });
+      return reply(null, { http: 403 });
+    }
+  };
+  const failed = assert.rejects(service.files(film, { shareId }), { status: 403 });
+  await blocked;
+  try {
+    state.clock++; state.searchBody = result('NEW2');
+    const checked = await service.resources(film, { webSearch: true });
+    assert.equal(new URL(checked.resources[0].url).searchParams.get('pwd'), 'NEW2');
+  } finally { release(); }
+  await failed;
+  assert.equal((await service.resources(film)).resources[0]?.id, shareId);
+});
+
 test('a failed fresh file listing invalidates a previously verified share only temporarily', async t => {
   const { service, state } = await fixture(t);
   const first = await service.resources(detail), selected = first.resources[0]; assert.ok(selected);

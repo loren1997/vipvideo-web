@@ -2326,7 +2326,8 @@ try {
         const { page: p } = await open({ clock: true }), panel = p.locator('#quark-resources');
         await panel.getByText(/正在继续查找公开资源/).waitFor();
         assert.deepEqual(reads().map(row => [row.query.web, row.query.poll]), [[undefined, undefined], ['1', undefined]], reason);
-        await p.clock.fastForward(500);
+        // A slow normal search and its follow-up can exceed the first 60 seconds.
+        await p.clock.fastForward(reason.startsWith('已隐藏') ? 61500 : 500);
         await p.getByLabel('夸克视频文件', { exact: true }).locator('option[value="file-1"]').waitFor({ state: 'attached' });
         await until(() => panel.getByRole('button', { name: '查找更多公开资源', exact: true }).isEnabled(), '自动补查返回');
         assert.deepEqual(reads().map(row => [row.query.web, row.query.poll]), [[undefined, undefined], ['1', undefined], ['1', '1']]);
@@ -2442,10 +2443,13 @@ try {
       await p.clock.fastForward(4000); release(); await panel.getByText(/正在继续查找公开资源/).waitFor();
       await until(() => quarkCount('/api/quark/resources') === before + 13, '剩余预算内补查一次');
       await until(() => panel.getByRole('button', { name: '查找更多公开资源', exact: true }).isEnabled(), '补查快照完成');
-      await p.clock.fastForward(1000); await panel.getByText(/已暂停自动检查/).waitFor();
-      await p.clock.fastForward(60000); assert.equal(quarkCount('/api/quark/resources'), before + 13, '补查不重新获得60秒');
+      await p.clock.fastForward(5000);
+      await until(() => quarkCount('/api/quark/resources') === before + 14, '普通查询后，补查能在第64秒继续轮询');
+      await until(() => panel.getByRole('button', { name: '查找更多公开资源', exact: true }).isEnabled(), '补查轮询完成');
+      await p.clock.fastForward(36000); await panel.getByText(/已暂停自动检查/).waitFor();
+      await p.clock.fastForward(60000); assert.equal(quarkCount('/api/quark/resources'), before + 14, '两轮合计不超过100秒');
     });
-    console.log('PASS 零资源/失效分享自动补查一次Google与公开网页、web轮询同模式、有效或核验中不补、空结果不循环、原总预算/路由取消及不自动转存保持');
+    console.log('PASS 零资源或失效分享补查一次、轮询模式和总时限、切页取消、不自动转存');
   }
 
   async function verifyQuarkPendingSearch() {
@@ -3976,7 +3980,7 @@ try {
   else if (process.argv.includes('--danmaku-rows-only')) await verifyAutomaticDanmaku();
   else if (process.argv.includes('--quark-search-only')) {
     app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map((id, index) => ({ id, name: ['第一源', '第二源'][index], api: `https://api.example.com/${id}`, enabled: true })) });
-    for (const verify of [verifyQuarkPublicSearch, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkAutoplay]) { app.store.remove('history', cloudFilm.key); await verify(); }
+    for (const verify of [verifyQuarkPublicSearch, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkAutoplay]) { app.store.remove('history', cloudFilm.key); await verify(); }
   }
   else if (process.argv.includes('--bitmap-subtitles-only')) await verifyBitmapSubtitleSelection();
   else if (process.argv.includes('--quark-startup-only')) { await verifyQuarkPlaybackRecovery(); await verifyQuarkPictureReadiness(); await verifyQuarkStartupFailure(); await verifyBitmapSubtitleSelection(); }
