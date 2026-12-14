@@ -722,6 +722,7 @@ try {
   const cloudPath = '#quark-detail?id=1234567';
   const quarkCount = path => quarkRequests.filter(request => request.path === path).length;
   async function withCloudFixture(run) {
+    const acceleration = transcodeAcceleration;
     const settings = structuredClone(quarkSettings), mode = quarkMode, duration = transcodeDuration, transcode = transcodeMode, configBefore = app.store.config(), pref = preferences.get(cloudFilm.key), history = app.store.get('history', cloudFilm.key), favorite = app.store.get('favorites', cloudFilm.key);
     const contexts = [], assets = new Map(quarkAssets); quarkAssets.clear();
     Object.assign(quarkSettings, { enabled: true, configured: true, autoSave: false, account: { connected: true, label: '测试账号' } });
@@ -758,6 +759,7 @@ try {
       for (const c of contexts) await c.value.close();
       quarkAssets.clear(); for (const [assetId, row] of assets) quarkAssets.set(assetId, row);
       quarkResourceReply = null; quarkChoicesFixture = false; quarkFilesFixture = 'matched'; quarkFolderRepairFails = false; quarkAssetPosition = 0;
+      transcodeAcceleration = acceleration;
       Object.assign(quarkSettings, settings); quarkMode = mode; transcodeDuration = duration; transcodeMode = transcode; app.store.setConfig(configBefore);
       if (pref === undefined) preferences.delete(cloudFilm.key); else preferences.set(cloudFilm.key, pref);
       if (history) app.store.save('history', history); else app.store.remove('history', cloudFilm.key);
@@ -1133,6 +1135,50 @@ try {
       await p.evaluate(() => document.exitFullscreen());
     });
     if (fullscreenControlsOnly) return;
+    for (const fault of ['playlist', 'stall']) await withCloudFixture(async open => {
+      quarkMode = 'requires'; transcodeMode = 'enabled'; transcodeDuration = 1200;
+      transcodeAcceleration = 'vaapi'; quarkAssetPosition = 281;
+      const { page: p } = await open(); await installRealHls(p);
+      const video = await startCloudHls(p), frame = p.locator('.player-frame');
+      await p.getByRole('button', { name: '全屏', exact: true }).click();
+      await until(() => frame.evaluate(el => document.fullscreenElement === el), '4K 恢复测试进入全屏');
+      const playing = () => video.evaluate(v => v.readyState >= 2 && !v.paused && v.currentTime > 0.4);
+      const quality = p.getByLabel('播放画质', { exact: true });
+      const initial = transcodeStarts.length;
+      await quality.selectOption('transcode-2160');
+      await until(async () => transcodeStarts.length === initial + 1 && await playing(), '4K 档已出画');
+      const interrupt = () => p.evaluate(() => {
+        const instance = window.interactionHls.at(-1);
+        instance.stopLoad();
+        instance.trigger(window.Hls.Events.ERROR, { fatal: true, type: 'networkError', details: 'levelLoadError', response: { code: 404 } });
+      });
+      if (fault === 'stall') await p.clock.install();
+      const position = transcodeStarts.at(-1).position + await video.evaluate(v => v.currentTime);
+      assert.ok(position >= 281, '故障发生在续播后的非零进度');
+      if (fault === 'playlist') await interrupt();
+      else {
+        await video.evaluate(v => {
+          Object.defineProperty(v, 'currentTime', { configurable: true, value: v.currentTime });
+          v.dispatchEvent(new Event('waiting'));
+        });
+        await p.clock.fastForward(29000);
+        assert.equal(transcodeStarts.length, initial + 1, '未到阈值不抢先重试');
+        await p.clock.fastForward(1100);
+        await video.evaluate(v => { delete v.currentTime; });
+      }
+      await until(async () => transcodeStarts.length === initial + 2 && await playing(), '丢失播放清单后重新取得兼容任务');
+      assert.equal(transcodeStarts.at(-1).quality, 2160);
+      assert.equal(transcodeStarts.at(-1).quarkAsset, transcodeStarts.at(-2).quarkAsset);
+      assert.ok(Math.abs(transcodeStarts.at(-1).position - position) < 0.4, '恢复使用绝对进度');
+      await assertVideoFrames(video, '清单失效后继续解码');
+      await interrupt();
+      await frame.getByText('兼容播放中断，点击播放重试', { exact: true }).waitFor();
+      assert.equal(await frame.evaluate(el => document.fullscreenElement === el), true);
+      assert.equal(await video.evaluate(v => v.paused), true);
+      assert.equal(transcodeStarts.length, initial + 2, '连续中断只自动恢复一次');
+      await frame.getByRole('button', { name: '播放', exact: true }).click();
+      await until(async () => transcodeStarts.length === initial + 3 && await playing(), '全屏内可手动续播');
+    });
     await withCloudFixture(async open => {
       quarkMode = 'hls'; const { page: p } = await open(); await installRealHls(p);
       const video = await startCloudHls(p);

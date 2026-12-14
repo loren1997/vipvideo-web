@@ -1262,7 +1262,14 @@ function resumeVideo(current) {
   if (current.failed || current.transcoded && !current.transcodeId && !current.transcodePause) {
     current.failed = false;
     if (current.transcoded || current.requiresCompatibility) void startCompatibility(current, playPosition(current));
-    else if (current.quarkAsset) void playQuark(current, current.quarkAsset);
+    else if (current.quarkAsset && current.type === 'hls' && current.quarkRefreshing && current.quarkRefreshCancelled && current.canReuseOfficialUrl) {
+      // Pause cancelled the pending address refresh. Its response is stale, and the
+      // stopped HLS instance needs to be rebuilt before an explicit resume can play.
+      current.quarkRefreshing = false;
+      delete current.quarkPlaybackRequest;
+      current.position = playPosition(current);
+      void loadMedia(current, '正在恢复播放…');
+    } else if (current.quarkAsset) void playQuark(current, current.quarkAsset);
     else { current.position = playPosition(current); void loadMedia(current, '正在恢复播放…'); }
     return;
   }
@@ -3142,7 +3149,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   current.updatePlaybackMode = () => {
     if (player !== current) return;
     const phase = current.transcodeLoading && current.transcodeResumeCancelled ? 'paused' : current.compatibilityPhase;
-    const status = { preparing: '正在准备兼容播放', retrying: '正在重试兼容播放', failed: '兼容播放未启动', paused: '兼容播放已暂停' }[phase];
+    const status = { preparing: '正在准备兼容播放', retrying: '正在重试兼容播放', failed: '兼容播放未启动', interrupted: '兼容播放中断，点击播放重试', paused: '兼容播放已暂停' }[phase];
     const dimensions = !status && (!current.transcoded || current.transcodeReady) && video.videoWidth > 0 && video.videoHeight > 0 ? ` · ${video.videoWidth}×${video.videoHeight}` : '';
     const label = status || `${current.transcoded ? dimensions ? compatibilityLabel(current) : '兼容转码播放' : current.quarkAsset ? '夸克官方播放' : '直接播放'}${dimensions}`;
     if (playbackMode.textContent !== label) playbackMode.textContent = label;
@@ -3364,14 +3371,16 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   });
   function clearQuarkStall() { clearTimeout(current.stallTimer); current.stallTimer = null; }
   function watchQuarkStall() {
-    if (player !== current || !current.quarkAsset || current.transcoded || current.transcodeLoading || current.quarkRefreshing || current.failed || video.paused || video.ended || !hasVideoFrame(video) || current.stallTimer) return;
+    const uhd = current.transcoded && current.transcodeQuality === 2160 && current.transcodeReady && current.mediaPlayed;
+    if (player !== current || !current.quarkAsset || current.transcoded && !uhd || current.transcodeLoading || current.quarkRefreshing || current.failed || video.paused || video.ended || !hasVideoFrame(video) || current.stallTimer) return;
+    const generation = current.mediaVersion;
     current.stallPosition = video.currentTime;
     current.stallTimer = setTimeout(() => {
       current.stallTimer = null;
-      if (player !== current || video.paused || video.ended || current.transcodeLoading || current.transcoded || current.quarkRefreshing || current.failed) return;
+      if (player !== current || current.mediaVersion !== generation || video.paused || video.ended || current.transcodeLoading || current.quarkRefreshing || current.failed) return;
       if (video.currentTime > current.stallPosition + 0.25) return watchQuarkStall();
       playbackError(current, { type: 'networkError', details: 'playbackStall' });
-    }, 20000);
+    }, uhd ? 30000 : 20000);
   }
   video.addEventListener('waiting', () => { if (player === current && !current.failed && !current.quarkRefreshing) { note.textContent = '正在缓冲…'; watchQuarkStall(); } });
   video.addEventListener('stalled', watchQuarkStall);
@@ -3393,6 +3402,18 @@ function playbackError(current, hlsError) {
   if (current.transcodeLoading) return;
   const status = Number(hlsError?.response?.code || hlsError?.response?.status) || 0;
   if (current.transcoded) {
+    // An expired local playlist can leave a frozen last frame while video.paused is false.
+    // Reopen the same asset once, retaining the selected quality, subtitles and absolute time.
+    const lostPlaylist = hlsError?.type === 'networkError' && ['levelLoadError', 'manifestLoadError'].includes(hlsError.details) && [404, 410].includes(status);
+    if (current.quarkAsset && current.transcodeQuality === 2160 && current.transcodeReady && current.mediaPlayed &&
+        current.transcodeId && !current.uhdRecoveryTried && !current.quarkPaused && !current.video.paused && !current.video.ended &&
+        (lostPlaylist || hlsError?.details === 'playbackStall')) {
+      const position = playPosition(current);
+      current.uhdRecoveryTried = true;
+      pauseCompatibility(current, { id: current.transcodeId, position });
+      void startCompatibility(current, position);
+      return;
+    }
     const reason = status >= 400 && status <= 599 ? `转码媒体返回 HTTP ${status}`
       : hlsError?.details === 'startupTimeout' ? '等待首帧超时'
       : hlsError?.type === 'mediaError' || [3, 4].includes(current.video?.error?.code) ? '浏览器未能解码转码画面'
@@ -3401,13 +3422,19 @@ function playbackError(current, hlsError) {
     current.position = playPosition(current); current.failed = true;
     delete current.seekPreview; current.updateClock?.();
     void stopTranscode(current.transcodeId); current.transcodeId = null;
-    if (current.quarkAsset && current.quarkColorSpace === 'dolby-vision' && current.bitmapSubtitle === undefined && !current.transcodeReady && !current.quarkPaused && !current.flow.officialSdrFallbackTried) {
+    if (current.quarkAsset && current.quarkColorSpace === 'dolby-vision' && current.bitmapSubtitle === undefined && !current.transcodeReady && !current.uhdRecoveryTried && !current.quarkPaused && !current.flow.officialSdrFallbackTried) {
       current.flow.officialSdrFallbackTried = true;
       current.quarkRefreshing = true; current.quarkRefreshCancelled = false;
       hls?.stopLoad?.();
       current.note.textContent = `${failure}，正在尝试夸克官方线路…`; current.note.className = 'player-note';
       void playQuark(current, current.quarkAsset, () => !current.quarkRefreshCancelled && !current.quarkPaused, current.flow, failure).finally(() => { current.quarkRefreshing = false; });
       return;
+    }
+    if (current.transcodeReady || current.uhdRecoveryTried) {
+      current.compatibilityPhase = 'interrupted';
+      current.video.pause();
+      current.updateClock?.();
+      current.showFilmControls?.();
     }
     current.note.textContent = `${failure}，请点击“重新兼容播放”重试。`; current.note.className = 'player-note error-message';
     setQuarkPlaybackStatus(current, 'error'); return;
@@ -3421,6 +3448,7 @@ function playbackError(current, hlsError) {
     const canRecover = !current.quarkOfficialFallback && !current.quarkPaused;
     if (decodeError && canRecover && !current.flow.transcodeTried) { void startCompatibility(current, playPosition(current), true); return; }
     if (networkError && canRecover && !current.flow.quarkRefreshTried) {
+      current.canReuseOfficialUrl = !status || status === 408 || status >= 500;
       current.flow.quarkRefreshTried = true; current.quarkRefreshing = true; current.quarkRefreshCancelled = false;
       hls?.stopLoad?.(); current.note.textContent = '正在重新连接夸克，恢复后将从当前进度继续播放…'; current.note.className = 'player-note'; setQuarkPlaybackStatus(current, 'loading');
       void playQuark(current, current.quarkAsset, () => current.quarkRefreshing && !current.quarkRefreshCancelled && !current.quarkPaused, current.flow).finally(() => { current.quarkRefreshing = false; });
