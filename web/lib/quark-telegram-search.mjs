@@ -1,5 +1,5 @@
 import { validateUrl } from './network.mjs';
-import { extractQuarkArticle, quarkPasswordDate, quarkSearchTitleVariants } from './quark-google-search.mjs';
+import { extractQuarkArticle, quarkPasswordDate, quarkSearchPageState, quarkSearchTitleVariants } from './quark-google-search.mjs';
 
 // Verified public channels; each default has a readable, same-channel post containing Quark links.
 export const DEFAULT_QUARK_TELEGRAM_CHANNELS = Object.freeze([
@@ -15,6 +15,17 @@ const attribute = (value, name) => new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"
 const hasClass = (value, name) => attribute(value, 'class').split(/\s+/).includes(name);
 const titlePrefix = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]\s*)*(?:[【\[]\s*(?:片名|标题|(?:资源|影片)?名称)\s*[】\]]\s*[:：]?|(?:片名|标题|(?:资源|影片)?名称)\s*[:：])\s*/u;
 const yearLine = /^(?:年份\s*[:：]\s*((?:19|20)\d{2})年?|[（(]\s*((?:19|20)\d{2})\s*[)）])$/;
+
+// Some upstream gateways return their error or verification page with HTTP 200.
+// Match the page heading, never a movie title or a phrase in an actual post.
+const errorHeading = /^(?:[45]\d{2}[\s:–-]*)?(?:service (?:temporarily )?unavailable|bad gateway|gateway time-?out|internal server error|too many requests|access denied|forbidden|just a moment|captcha|(?:please )?verify (?:that )?you are (?:a )?human|服务(?:暂时?)?不可用|(?:请完成)?(?:安全|人机)验证)/i;
+function unavailablePage(html) {
+  const title = /<title\b[^>]*>([^<]*)/i.exec(html)?.[1] || '';
+  if (errorHeading.test(title.trim())) return true;
+  if (html.includes('tgme_widget_message_wrap')) return false;
+  const opening = html.slice(0, 4096).replace(/<head\b[^>]*>[\s\S]*?<\/head>/i, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  return quarkSearchPageState(html) === 'blocked' || errorHeading.test(opening);
+}
 
 function postSections(body) {
   // Only the opening line and explicit title fields can start a film. Keep each
@@ -164,6 +175,7 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       const maximum = Math.min(8, active.size === 1 ? Number(page) > 0 && reset ? 3 : names.length : 8);
       const available = () => queries.filter(query => active.has(query.channel) && !query.exhausted && !failed.has(query.channel));
       const snapshot = () => [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+      let readFailure = '';
       const fetchQuery = async query => {
         const duration = Math.max(1, Math.min(3000, end - now())), controller = new AbortController();
         const abort = () => controller.abort(signal.reason), timeout = setTimeout(() => controller.abort(new Error('公开频道搜索超时')), duration);
@@ -183,7 +195,7 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
           const resultUrl = typeof result === 'string' ? address : result?.url || address, final = publicPage(resultUrl, [query.channel]);
           if (!final) throw new Error('公开频道跳转不可用');
           const html = typeof result === 'string' ? result : result?.html;
-          if (typeof html !== 'string' || Buffer.byteLength(html) > MAX_BODY) throw new Error('公开频道响应不可用');
+          if (typeof html !== 'string' || Buffer.byteLength(html) > MAX_BODY || unavailablePage(html)) throw new Error('公开频道响应不可用');
           const parsed = extractQuarkTelegramResults(html, { url: resultUrl, title, aliases, year, now: now(), channels: [query.channel] });
           for (const row of parsed.rows) mergeRow(rows, row);
           query.attempted = true; query.depth++;
@@ -192,7 +204,7 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
           if (parsed.rows.length && typeof onResults === 'function') onResults(snapshot());
         } catch (error) {
           signal?.throwIfAborted(); query.attempted = true; failed.add(query.channel);
-          reason = /超时|timeout|timed out/i.test(error?.message || '') ? '公开频道搜索超时' : '公开频道暂时无法读取';
+          readFailure = /超时|timeout|timed out/i.test(error?.message || '') ? '公开频道搜索超时' : '公开频道暂时无法读取';
         } finally {
           clearTimeout(timeout); signal?.removeEventListener('abort', abort);
           controller.signal.removeEventListener('abort', onReadAbort);
@@ -210,6 +222,11 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       pending = available().length > 0;
       const current = queries.filter(query => active.has(query.channel));
       progress = { totalChannels: active.size, attemptedChannels: new Set(current.filter(query => query.attempted).map(query => query.channel)).size, totalQueries: current.length, attemptedQueries: current.filter(query => query.attempted).length, failedChannels: [...failed].filter(channel => active.has(channel)).length };
+      // Failed channels are skipped on later pages. Use their saved state even
+      // when no new read ran, without labelling a partial failure as an outage.
+      if (!active.size) reason ||= '暂无可用的公开频道，请稍后重试';
+      else if (progress.failedChannels === active.size) reason = readFailure || '公开频道暂时无法读取';
+      else if (readFailure && now() >= end) reason = '公开频道搜索超时';
       entry.queries = queries; entry.failed = [...failed]; entry.active = channels; entry.expires = now() + 120_000;
     } catch (error) {
       signal?.throwIfAborted();

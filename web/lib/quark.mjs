@@ -602,7 +602,8 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
         reasons.set(label, (reasons.get(label) || 0) + 1);
       }
       const summary = [...reasons].map(([label, count]) => count + ' 条' + label).join('，');
-      reason = ['已隐藏 ' + hidden.length + ' 条分享（' + summary + '）', reason].filter(Boolean).join('；');
+      const message = '已隐藏 ' + hidden.length + ' 条分享（' + summary + '）';
+      reason = (qasTelegram ? [reason, message] : [message, reason]).filter(Boolean).join('；');
     }
     if (validationPending) reason = [reason, '正在检查分享是否可访问并包含视频'].filter(Boolean).join('；');
     return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true, ...(hidden.length ? { hiddenCount: hidden.length } : {}), ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };

@@ -378,11 +378,65 @@ test('failed channels are isolated while normal empty searches retain their alia
     return channel === 'Bravo_Channel' ? '' : channelPost(channel, 30, '希望 Hope (2026)', link);
   } });
   assert.equal(result.length, 1); assert.equal(result.pending, false); assert.equal(result.progress.failedChannels, 1);
+  assert.equal(result.reason, undefined);
   assert.equal(calls.filter(call => call.channel === 'Alpha_Channel').length, 1);
   assert.deepEqual(calls.filter(call => call.channel === 'Bravo_Channel').map(call => call.q), ['希望', 'Hope']);
   assert.ok(calls.filter(call => call.channel === 'Charlie_Channel').length > 1);
   const more = await search('希望', { aliases: ['Hope'], year: 2026, page: 1, now: () => now, read: async () => assert.fail('finished and failed sources must not restart') });
   assert.equal(more.pending, false);
+  assert.equal(more.reason, undefined);
+});
+
+test('recognizes successful HTTP responses containing outage or verification pages without exposing their contents', async () => {
+  for (const html of ['Service Unavailable', '<title>503 Service Temporarily Unavailable</title>', '<html><body><h1>502 Bad Gateway</h1></body></html>', '<title>Just a moment...</title>', '<h1>人机验证</h1>', '<div class="g-recaptcha"></div>']) {
+    const search = createQuarkTelegramSearch();
+    const rows = await search('希望', { now: () => now, read: async url => ({ url, html: html + '\nprivate upstream detail' }) });
+    assert.equal(rows.reason, '公开频道暂时无法读取', html);
+    assert.equal(rows.progress.failedChannels, 1);
+    assert.equal(rows.pending, false);
+  }
+});
+
+test('real empty pages and posts discussing verification are not treated as channel errors', async () => {
+  for (const html of ['', '<html><title>Telegram</title><body>No results found</body></html>', post(10, 'Service Unavailable (2026)', '人机验证 g-recaptcha ' + link)]) {
+    const rows = await createQuarkTelegramSearch()('希望', { year: 2026, now: () => now, read: async () => html });
+    assert.equal(rows.length, 0);
+    assert.equal(rows.reason, undefined);
+    assert.equal(rows.progress.failedChannels, 0);
+  }
+});
+
+test('all failed channels still report an outage on continuation without extra reads, and retry resets the state', async () => {
+  const search = createTelegramSearch({ channels: ['Alpha_Channel', 'Bravo_Channel'] });
+  const calls = [];
+  const options = { now: () => now, read: async url => {
+    calls.push(new URL(url).pathname);
+    if (calls.length === 1) throw new Error('private upstream detail');
+    return 'Service Unavailable';
+  } };
+  for (const page of [0, 1]) {
+    const rows = await search('希望', { ...options, page });
+    assert.equal(rows.reason, '公开频道暂时无法读取');
+    assert.equal(rows.progress.failedChannels, 2);
+    assert.equal(rows.pending, false);
+  }
+  assert.deepEqual(calls, ['/s/Alpha_Channel', '/s/Bravo_Channel']);
+  const retry = await search('希望', { ...options, page: 0, read: async () => '' });
+  assert.equal(retry.reason, undefined);
+  assert.equal(retry.progress.failedChannels, 0);
+});
+
+test('a healthy empty channel clears the all-failed state after a catalog update', async () => {
+  let channels = ['Alpha_Channel'];
+  const search = createTelegramSearch({ channels, resolveChannels: async () => channels });
+  const options = { now: () => now, read: async url => url.includes('Alpha_Channel') ? '<title>安全验证</title>' : '' };
+  assert.equal((await search('希望', options)).reason, '公开频道暂时无法读取');
+  channels = ['Alpha_Channel', 'Bravo_Channel'];
+  const partial = await search('希望', { ...options, page: 1 });
+  assert.equal(partial.progress.failedChannels, 1);
+  assert.equal(partial.reason, undefined);
+  channels = ['Alpha_Channel'];
+  assert.equal((await search('希望', { ...options, page: 1 })).reason, '公开频道暂时无法读取');
 });
 
 test('read timeout aborts only the slow channel and preserves already found results for more', async t => {
@@ -470,7 +524,7 @@ test('an empty active catalog dispatches nothing and refresh failure never reviv
     const rows = await search('希望', { ...options, page: index });
     assert.equal(rows.length, 0); assert.equal(rows.pending, false);
     assert.equal(rows.progress.totalChannels, 0);
-    if (index === 1) assert.equal(rows.reason, '公开频道目录暂时无法更新');
+    assert.equal(rows.reason, index === 1 ? '公开频道目录暂时无法更新' : '暂无可用的公开频道，请稍后重试');
   }
   assert.equal(calls, 0);
 });

@@ -2738,7 +2738,10 @@ function mountQuark(current) {
           }
           if (!pending && (qas || webSearch || unverifiedCount || wasPending && state.resources.length)) {
             const notes = data.reason ? [data.reason] : [], added = state.resources.filter(resource => !initialResourceIds.has(resource.id)).length;
-            if (qas) notes.push(added ? `Telegram 找到 ${added} 条新增分享，请核对当前集。` : 'Telegram 未返回新增可用资源。');
+            if (qas) {
+              if (added) notes.push(`本轮各渠道共新增 ${added} 条可用分享，请核对当前集。`);
+              else if (!data.reason) notes.push('本轮未发现新增可用分享。');
+            }
             else if (webSearch && added) notes.unshift(`找到新增${added}条可用分享，请核对当前集。`);
             else if (webSearch && !data.hiddenCount && !unverifiedCount) notes.push('本轮未发现新增可用资源。');
             else if (wasPending && state.resources.length) notes.push('公开资源查找完成，可选择分享和当前集。');

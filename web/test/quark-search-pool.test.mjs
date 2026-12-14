@@ -39,12 +39,36 @@ test('only explicit archived Telegram searches start QAS and its candidates stay
     releasesQas();
     await flush();
     const complete = await result({ qasTelegram: true, poll: true });
+    assert.match(complete.reason, /^Telegram 归档搜索完成，返回 2 条，匹配 1 条候选/);
     assert.deepEqual(new Set(complete.results.map(row => new URL(row.url).pathname)), new Set([new URL(quarkUrl).pathname, new URL(archived).pathname]));
     assert.equal(complete.pending, undefined);
     const normal = await result({ poll: true });
+    assert.doesNotMatch(normal.reason || '', /Telegram 归档/);
     assert.deepEqual(normal.results.map(row => new URL(row.url).pathname), [new URL(quarkUrl).pathname]);
     assert.equal(calls, 1);
   } finally { releasesQas(); await f.pool.stop(); }
+});
+
+test('archived Telegram empty, partial and failed searches report their own result before public sources', async () => {
+  for (const [extra, expected] of [
+    [{}, /^Telegram 归档搜索完成，返回 0 条，匹配 0 条候选/],
+    [{ partial: true, reason: '本轮仅返回部分归档结果' }, /^Telegram 归档已返回部分结果.*本轮仅返回部分归档结果/],
+    [{ reason: 'Telegram 暂时限制查询' }, /^Telegram 归档搜索失败，Telegram 暂时限制查询/],
+  ]) {
+    let finish, starts = 0;
+    const f = fixture({ qasTelegramSearch: () => { starts++; return new Promise(resolve => { finish = () => resolve(Object.assign([], extra)); }); },
+      telegramSearch: async () => Object.assign([], { reason: '公开频道暂时无法读取' }) });
+    const run = async poll => JSON.parse(await readText(await f.pool.request('https://manual.example/api/search?kw=电影', { qasTelegram: true, poll })));
+    try {
+      assert.equal((await run(false)).pending, true);
+      finish(); await flush();
+      const completed = await run(true);
+      assert.equal(completed.results.length, 1);
+      assert.match(completed.reason, expected);
+      assert.match(completed.reason, /公开频道暂时无法读取/);
+      assert.equal(starts, 1);
+    } finally { finish?.(); await f.pool.stop(); }
+  }
 });
 
 test('known registered shares reveal older buffered channel results without changing shared searches', async () => {

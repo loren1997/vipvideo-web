@@ -2448,7 +2448,7 @@ try {
 
       quarkSettings.qasTelegramConfigured = true;
       quarkResourceReply = (url, method) => method === 'POST' ? { resources: [], pending: true, retryAfterMs: 1500 }
-        : url.searchParams.get('qas') ? { resourceSnapshot: true, resources: [telegramShare] } : { resources: [normal] };
+        : url.searchParams.get('qas') ? { resourceSnapshot: true, resources: [telegramShare], reason: 'Telegram 归档搜索完成，返回 0 条，匹配 0 条候选' } : { resources: [normal] };
       const { page: p } = await open({ clock: true });
       const panel = p.locator('#quark-resources'), telegram = action(p), shares = p.getByLabel('夸克分享资源', { exact: true }), files = p.getByLabel('夸克视频文件', { exact: true });
       await chooseCloudFile(p);
@@ -2464,7 +2464,8 @@ try {
       assert.deepEqual([first.body.source, first.body.id, first.body.line, first.body.episode], ['quark-library', cloudFilm.id, 0, 0]);
       assert.equal(first.query.poll, undefined); assert.ok(await telegram.isDisabled());
       await p.clock.fastForward(1500);
-      await panel.getByText(/Telegram 找到 1 条新增分享/).waitFor();
+      await panel.getByText(/Telegram 归档搜索完成，返回 0 条.*本轮各渠道共新增 1 条可用分享/).waitFor();
+      assert.equal(await panel.getByText(/Telegram 找到 1 条/).count(), 0);
       assert.deepEqual(telegramRequests().map(row => [row.method, row.query.poll]), [['POST', undefined], ['GET', '1']]);
       assert.equal(telegramRequests()[1].query.qas, '1'); assert.equal(telegramRequests()[1].query.web, undefined);
       assert.equal(await shares.inputValue(), normal.id); assert.equal(await files.inputValue(), 'file-1');
@@ -2479,6 +2480,10 @@ try {
       await action(emptyPage).click();
       await emptyPage.getByLabel('夸克视频文件', { exact: true }).locator('option[value="file-1"]').waitFor({ state: 'attached' });
       assert.equal(quarkCount('/api/quark/prepare'), prepares, '即使已启用自动转存，也不会自动转存 Telegram 查找结果');
+      quarkResourceReply = { resources: [], reason: 'Telegram 归档搜索失败，Telegram 暂时限制查询' };
+      await action(emptyPage).click();
+      await emptyPage.getByText(/Telegram 归档搜索失败，Telegram 暂时限制查询/).waitFor();
+      assert.equal(await emptyPage.getByText(/Telegram 未返回新增可用资源|Telegram 归档搜索完成/).count(), 0);
     });
     console.log('PASS Telegram 资源按钮仅在已配置时显示、显式 POST 与只读轮询、追加资源保留当前选择且不自动转存');
   }

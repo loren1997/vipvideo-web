@@ -439,7 +439,14 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         entry.timeout = setTimeout(() => entry.controller.abort(failure('公开搜索超时', 504)), 45000);
         let finish, foregroundTimer;
         entry.fast = new Promise(resolve => { finish = resolve; });
-        const notes = new Set(), report = message => { notes.add(message); entry.reason = [...notes].join('；'); };
+        const notes = new Set();
+        // Archive searches share the public search pool. Keep their own outcome
+        // first even if the slower public sources have already reported errors.
+        const report = (message, archive = false) => {
+          if (archive) entry.archiveSummary = message;
+          else notes.add(message);
+          entry.reason = [entry.archiveSummary, ...notes].filter(Boolean).join('；');
+        };
         // A refresh may probe the local helper once across all titles. Public
         // endpoints always observe their full cooldown, including on refresh.
         const paused = primary.retryAt > now();
@@ -469,8 +476,14 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             try {
               const rows = await qasTelegramSearch(query.title, { signal: entry.controller.signal, deadline: entry.deadline });
               merge(rows);
-              if (rows.reason) report('Telegram Web 归档：' + rows.reason);
-            } catch (cause) { if (!stopping && !entry.controller.signal.aborted) report('Telegram Web 归档：' + safeFailure(cause).quarkPoolReason); }
+              if (rows.reason && !rows.partial) {
+                report('Telegram 归档搜索失败，' + rows.reason, true);
+              } else {
+                const matches = new Set(rows.filter(row => relevance(row, query)).map(row => shareIdentity(row.url)).filter(Boolean));
+                const status = rows.partial ? 'Telegram 归档已返回部分结果' : 'Telegram 归档搜索完成';
+                report([status + '，返回 ' + rows.length + ' 条，匹配 ' + matches.size + ' 条候选', rows.reason].filter(Boolean).join('。'), true);
+              }
+            } catch (cause) { if (!stopping && !entry.controller.signal.aborted) report('Telegram 归档搜索失败，' + safeFailure(cause).quarkPoolReason, true); }
             finally { entry.qasTelegramPending = false; settle(entry); }
           });
         }
