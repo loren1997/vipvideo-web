@@ -2,16 +2,20 @@ import http from 'node:http';
 import https from 'node:https';
 import tls from 'node:tls';
 import { isIP } from 'node:net';
-import { createRequest, isPublicAddress, request as networkRequest } from './network.mjs';
+import { createQuarkSearchSourceRequest, createRequest, isPublicAddress } from './network.mjs';
 
+const direct = createQuarkSearchSourceRequest();
 const failure = code => Object.assign(new Error(code), { code });
 const destinationHeaders = (headers, host) => ({
   ...Object.fromEntries(Object.entries(headers || {}).filter(([name]) => !['host', 'proxy-authorization', 'proxy-connection'].includes(name.toLowerCase()))),
   host,
 });
 
-export function createQuarkPublicRequest({ proxy = process.env.QUARK_SEARCH_PROXY, lookup, proxyRequest = http.request, httpsRequest = https.request, tlsConnect = tls.connect } = {}) {
-  if (proxy === undefined || typeof proxy === 'string' && !proxy.trim()) return networkRequest;
+export function createQuarkPublicRequest({ proxy = process.env.QUARK_SEARCH_PROXY, lookup, dohRequest, now, proxyRequest = http.request, httpsRequest = https.request, tlsConnect = tls.connect } = {}) {
+  if (proxy === undefined || typeof proxy === 'string' && !proxy.trim()) {
+    if (!lookup && !dohRequest && !now && httpsRequest === https.request) return direct;
+    return createQuarkSearchSourceRequest({ lookup, dohRequest, now, httpsRequest });
+  }
   let endpoint;
   try { endpoint = new URL(proxy); } catch { throw failure('QUARK_SEARCH_PROXY_INVALID'); }
   if (typeof proxy !== 'string' || endpoint.protocol !== 'http:' || endpoint.username || endpoint.password || endpoint.href !== endpoint.origin + '/') throw failure('QUARK_SEARCH_PROXY_HTTP_ONLY_NO_AUTH');
@@ -71,5 +75,8 @@ export function createQuarkPublicRequest({ proxy = process.env.QUARK_SEARCH_PROX
     outgoing.once('close', () => { cancel?.(); agent.destroy(); });
     return outgoing;
   };
-  return createRequest({ ...(lookup ? { lookup } : {}), httpRequest, httpsRequest: pinnedHttpsRequest });
+  // Keep the resolver on the configured proxy too. Its literal IP does not
+  // depend on the failed local lookup, and HTTPS still verifies the IP SAN.
+  const transport = { httpRequest, httpsRequest: pinnedHttpsRequest };
+  return createQuarkSearchSourceRequest({ ...transport, lookup, now, dohRequest: dohRequest ?? createRequest(transport) });
 }

@@ -232,6 +232,13 @@ const CATALOG_DNS_HOSTS = new Set([
   'api.themoviedb.org', 'files.tmdb.org', 'image.tmdb.org',
 ]);
 const QUARK_DRIVE_HOSTS = new Set(['drive.quark.cn', 'drive-h.quark.cn']);
+// Only built-in HTTPS search and discovery services may use the resolver.
+// Discovered APIs, arbitrary article URLs and the local sidecar are not added.
+const QUARK_SEARCH_HOSTS = new Set([
+  'cn.bing.com', 'www.bing.com', 'www.google.com', 't.me',
+  'so.252035.xyz', 'pansou.252035.xyz', 'www.pansousuo.com',
+  'api.github.com', 'raw.githubusercontent.com',
+]);
 const EMPTY_DNS_ERRORS = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ENODATA']);
 export const isQuarkHostname = hostname => ['quark.cn', 'uc.cn'].some(domain => hostname === domain || hostname.endsWith(`.${domain}`));
 
@@ -303,6 +310,10 @@ export function createCatalogSourceRequest(options) {
 }
 
 export const requestCatalogSource = createCatalogSourceRequest();
+
+export function createQuarkSearchSourceRequest(options) {
+  return createPublicDnsRequest((hostname, { standardHttps }) => standardHttps && QUARK_SEARCH_HOSTS.has(hostname), options, { retryDns: true });
+}
 
 export function createQuarkDriveRequest(options) {
   const request = createPublicDnsRequest(hostname => QUARK_DRIVE_HOSTS.has(hostname), options, { retryDns: true });

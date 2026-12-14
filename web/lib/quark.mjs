@@ -405,6 +405,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           : status === 429 ? failure('夸克请求过于频繁（429），请稍后重试', 429)
             : failure(path.startsWith('/share/sharepage/') ? '夸克分享暂时不可读取，可能已失效、需要提取码或受访问限制，请打开公开分享确认' : '夸克接口暂时不可用，请稍后重试');
       if (Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) cause.quarkUpstreamStatus = httpStatus;
+      if (Number.isInteger(status) && status >= 400 && status <= 599) cause.quarkResponseStatus = status;
       if (Number.isSafeInteger(code)) cause.quarkUpstreamCode = code;
       return cause;
     }
@@ -544,6 +545,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           response = await searchRequest(target.href, {
             method: 'GET', timeout: 8000, year: info.year, aliases: info.aliases, knownShares,
             webSearch: options.webSearch === true, forceRefresh: force, ...(qasTelegram ? { qasTelegram: true } : {}),
+            ...(force && options.restart === true ? { restart: true } : {}),
             ...(options.poll === true ? { poll: true } : {}), headers: { accept: configured ? 'application/json' : 'application/rss+xml, application/xml' },
           });
           response.on('error', () => {});
@@ -591,11 +593,19 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     const validationPending = [...checked, ...unknown].some(value => value.entry.pending);
     const valid = checked.filter(value => value.entry.status === 'valid').map(value => value.row);
     const validUnknown = unknown.filter(value => value.entry.status === 'valid').map(value => value.row);
-    const hidden = [...checked, ...unknown].filter(value => !value.entry.pending && value.entry.status !== 'valid').length;
+    const hidden = [...checked, ...unknown].filter(value => !value.entry.pending && value.entry.status !== 'valid');
     if (stopped || generation !== epoch) throw failure('夸克账号已变更或服务正在关闭，分享检查已取消', 409);
-    if (hidden) reason = [reason, `已隐藏 ${hidden} 条当前无法读取或不含视频的分享`].filter(Boolean).join('；');
+    if (hidden.length) {
+      const reasons = new Map();
+      for (const { entry } of hidden) {
+        const label = entry.reason || '分享暂时无法核验';
+        reasons.set(label, (reasons.get(label) || 0) + 1);
+      }
+      const summary = [...reasons].map(([label, count]) => count + ' 条' + label).join('，');
+      reason = ['已隐藏 ' + hidden.length + ' 条分享（' + summary + '）', reason].filter(Boolean).join('；');
+    }
     if (validationPending) reason = [reason, '正在检查分享是否可访问并包含视频'].filter(Boolean).join('；');
-    return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true, ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };
+    return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true, ...(hidden.length ? { hiddenCount: hidden.length } : {}), ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };
   }
   async function resources(detail, options = {}) {
     const key = detailInfo(detail, options).key + ':' + providedScope(detail) + ':' + (config.searchApi || defaultSearchApi) + ':' + (options.qasTelegram === true ? 'qas' : options.webSearch === true ? 'web' : 'normal') + (options.poll === true ? ':poll' : '');

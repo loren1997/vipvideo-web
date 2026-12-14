@@ -2347,8 +2347,28 @@ try {
       await until(() => reads().length === 3 && panel.getByRole('button', { name: '查找更多公开资源', exact: true }).isEnabled(), '手动更多完成');
       assert.equal(reads()[2].query.web, '1');
       await panel.getByRole('button', { name: '重试搜索', exact: true }).click();
-      await until(() => reads().length === 5 && panel.getByRole('button', { name: '查找更多公开资源', exact: true }).isEnabled(), '手动重试及一次补查完成');
-      assert.deepEqual(reads().slice(3).map(row => row.query.web), [undefined, '1']);
+      await until(() => reads().length === 4 && panel.getByRole('button', { name: '查找更多公开资源', exact: true }).isEnabled(), '手动重试直接刷新一次');
+      assert.equal(reads()[3].query.web, '1');
+      assert.deepEqual(reads().map(row => row.query.restart), [undefined, undefined, undefined, '1']);
+    });
+    await withCloudFixture(async open => {
+      const prepares = quarkCount('/api/quark/prepare');
+      quarkAssets.set(cloudAssetId('saved-search', 'version-1'), { name: '已转存版本.mkv', body: { source: cloudFilm.source, id: cloudFilm.id, line: 0, episode: 0 } });
+      const { page: p } = await open(), panel = p.locator('#quark-resources');
+      await panel.getByRole('button', { name: '播放此文件', exact: true }).click();
+      await until(() => p.locator('video').evaluate(v => v.readyState >= 2).catch(() => false), '播放已转存文件');
+      const plays = quarkCount('/api/quark/playback');
+      quarkResourceReply = { resources: [], resourceSnapshot: true, reason: '已配置搜索接口正在暂缓重试' };
+      await panel.locator('.quark-discovery > summary').click();
+      await panel.getByRole('button', { name: '查找更多公开资源', exact: true }).click();
+      await panel.getByText(/已配置搜索接口正在暂缓重试/).waitFor();
+      const before = quarkCount('/api/quark/resources');
+      quarkResourceReply = null;
+      await panel.getByRole('button', { name: '重试搜索', exact: true }).click();
+      await panel.getByText(/找到新增.*条可用分享/).waitFor();
+      assert.equal(quarkCount('/api/quark/resources'), before + 1);
+      assert.equal(quarkCount('/api/quark/prepare'), prepares);
+      assert.equal(quarkCount('/api/quark/playback'), plays);
     });
     await withCloudFixture(async open => {
       const before = quarkRequests.length;

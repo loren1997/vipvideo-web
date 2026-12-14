@@ -61,7 +61,7 @@ export function classifyQuarkCandidate(value, { title, aliases = [], year = '', 
     const word = normalize(name), pattern = new RegExp([...word].join('[^\\p{L}\\p{N}]*'), 'giu');
     for (const match of label.matchAll(pattern)) {
       if (bilingual) bilingualSeen = true;
-      const prefix = normalize(label.slice(0, match.index));
+      const prefix = normalize(label.slice(0, match.index)).replace(/((?:19|20)\d{2})年/g, '$1');
       let suffix = label.slice(match.index + match[0].length);
       if (!resourceWords.test(prefix.replace(/韩影/g, '电影'))) continue;
       if (requiredYear) {
@@ -159,7 +159,13 @@ export const bingQueryUrl = (q, page = 0, rss = false) => (rss ? 'https://www.bi
 export function quarkSearchTitleVariants(title) {
   if (typeof title !== 'string' || !title.trim()) return [];
   const exact = title.trim(), plain = exact.replace(/[!！?？。…]+$/u, '').trimEnd();
-  return [...new Set([exact, ...(plain.length >= 2 ? [plain] : [])])];
+  // Indexers differ on separators. Keep both halves of the title, never a
+  // standalone prefix, and leave punctuation in Latin titles and numbers alone.
+  const separator = /(?<=\p{Script=Han})[ \u3000]*([,，:：、])[ \u3000]*(?=\p{Script=Han})/gu;
+  const compact = plain.replace(separator, '');
+  if (compact === plain) return [...new Set([exact, ...(plain.length >= 2 ? [plain] : [])])];
+  const swapped = plain.replace(separator, (_, mark) => ({ ',': '，', '，': ',', ':': '：', '：': ':', '、': '、' })[mark]);
+  return [...new Set([exact, compact, swapped, plain.replace(separator, ' '), plain])].slice(0, 4);
 }
 
 export function quarkSearchQueries({ title, aliases = [], year = '' } = {}) {
@@ -413,18 +419,32 @@ async function searchWebQuark(engine, keyword, { read, deadline, now = Date.now,
       googleReason = permit.reason === 'busy' ? 'Google 搜索正在处理，已继续其他公开渠道' : 'Google 搜索暂缓重试，已继续其他公开渠道';
       break;
     }
-    let result;
+    let hits, primaryError;
     try {
       search.href = engine === 'Google' ? googleQueryUrl(q, page) : bingQueryUrl(q, page);
-      result = await load(search.href, 1500, true);
-      search.href = result.url;
-      if (engine === 'Google' && quarkSearchPageState(result.html, search.href) === 'javascript') { javascriptOnly = true; break; }
-      if (engine === 'Google' && result.html.trim()) googleCooldown.ready();
-      if (engine === 'Bing' && !extractQuarkSearchResults(result.html, { ...query, engine, url: search.href, now: now() }).length && end - now() >= 500) {
-        search.href = bingQueryUrl(q, page, true);
-        result = await load(search.href, 1000, true);
-        search.href = result.url;
+      let result;
+      try { result = await load(search.href, 1500, true); }
+      catch (cause) {
+        const source = cause.cause, status = cause.httpStatus ?? source?.status;
+        if (engine !== 'Bing' || cause.quarkSearchBlocked || source?.quarkPoolLocal ||
+            source?.name === 'AbortError' || source?.code === 'ABORT_ERR' ||
+            status && ![408, 500, 502, 503, 504].includes(status)) throw cause;
+        primaryError = cause;
       }
+      if (result) {
+        search.href = result.url;
+        if (engine === 'Google' && quarkSearchPageState(result.html, search.href) === 'javascript') { javascriptOnly = true; break; }
+        if (engine === 'Google' && result.html.trim()) googleCooldown.ready();
+        hits = extractQuarkSearchResults(result.html, { ...query, engine, url: search.href, now: now() });
+      }
+      if (engine === 'Bing' && !hits?.length && end - now() >= 500) {
+        try {
+          result = await load(bingQueryUrl(q, page, true), 1000, true);
+          search.href = result.url;
+          hits = extractQuarkSearchResults(result.html, { ...query, engine, url: search.href, now: now() });
+        } catch (cause) { throw primaryError || cause; }
+      }
+      if (primaryError && !hits?.length) throw primaryError;
     } catch (cause) {
       if (engine === 'Google' && (cause.quarkSearchBlocked || [403, 429].includes(cause.httpStatus))) {
         googleCooldown.blocked();
@@ -434,8 +454,8 @@ async function searchWebQuark(engine, keyword, { read, deadline, now = Date.now,
       lastPageError = cause.quarkPoolReason || '公开网页搜索暂不可用';
       break;
     } finally { googleCooldown?.release(); }
-    for (const row of extractQuarkSearchResults(result.html, { ...query, engine, url: search.href, now: now() })) addResult(row.url, row.name, row.publishedAt);
-    if ([...rows.values()].some(row => relevant(row.name)) || [...pages.values()].some(row => hasQuarkResourceCue(row.name)) || end - now() < 250) break;
+    for (const row of hits) addResult(row.url, row.name, row.publishedAt);
+    if (primaryError || [...rows.values()].some(row => relevant(row.name)) || [...pages.values()].some(row => hasQuarkResourceCue(row.name)) || end - now() < 250) break;
   }
   let shortLinks = 0;
   await Promise.all([...pages].sort((a, b) => Number(hasQuarkResourceCue(b[1].name)) - Number(hasQuarkResourceCue(a[1].name))).map(async ([url, { requireYear }]) => {

@@ -293,7 +293,10 @@ test('explicit public webpage discovery is a validated option on the authenticat
   assert.equal((await call(path + '&web=1&poll=1', undefined, cookie)).status, 200);
   assert.deepEqual(options[2], { line: 0, episode: 0, webSearch: true, poll: true });
   assert.equal((await call(path + '&poll=wrong', undefined, cookie)).status, 400);
-  assert.equal(options.length, 3);
+  for (const suffix of ['&restart=1', '&web=1&restart=wrong', '&web=1&restart=1&poll=1']) assert.equal((await call(path + suffix, undefined, cookie)).status, 400);
+  assert.equal((await call(path + '&web=1&restart=1', undefined, cookie)).status, 200);
+  assert.deepEqual(options[3], { line: 0, episode: 0, webSearch: true, restart: true });
+  assert.equal(options.length, 4);
 });
 
 test('Quark library status requires a session and returns the local catalogue counts', async t => {

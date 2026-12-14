@@ -900,7 +900,9 @@ test('API and stalled RSS phases remain bounded after the pending foreground res
     const pending = lookup(f.pool); await flush();
     t.mock.timers.tick(150); await flush(); assert.equal((await pending).pending, true);
     t.mock.timers.tick(7850); await flush(); assert.equal(stalled.length, 3);
-    t.mock.timers.tick(3000); await flush();
+    t.mock.timers.tick(1500); await flush(); assert.equal(stalled.length, 4);
+    assert.equal(new URL(f.calls.at(-1).url).searchParams.get('format'), 'rss');
+    t.mock.timers.tick(1500); await flush();
     const result = JSON.parse(await readText(await f.pool.request('https://manual.example/api/search?kw=电影', { poll: true })));
     assert.deepEqual(result.results, []); assert.match(result.reason, /超时/);
     assert.equal(Date.now(), 12000); assert.equal(result.pending, undefined); assert.ok(stalled.every(stream => stream.destroyed));
@@ -1790,6 +1792,122 @@ test('more refreshes the configured helper and retains its matches while continu
     const calls = f.calls.length;
     await f.pool.request(url, { webSearch: true, poll: true, forceRefresh: true, year: '2026' });
     assert.equal(f.calls.length, calls); assert.equal(googleCalls, 1);
+  } finally { await f.pool.stop(); }
+});
+
+test('retry starts a new channel and web search after exhausted cursors, more advances and polls only read', async () => {
+  const address = 'https://manual.example/api/search?kw=电影', pages = [], channels = [];
+  const f = fixture({
+    request: url => response(url.includes('bing.com') ? emptyRss : '{"results":[]}'),
+    googleSearch: async (title, { page }) => { pages.push(page); return []; },
+    telegramSearch: async (title, { page }) => { channels.push(page); return []; },
+  });
+  const read = async extra => readText(await f.pool.request(address, { webSearch: true, forceRefresh: true, ...extra }));
+  try {
+    await read({}); await read({}); await read({ restart: true }); await read({ poll: true, restart: true });
+    assert.deepEqual(channels, [1, 1, 0]);
+    assert.deepEqual(pages, [0, 1, 0]);
+  } finally { await f.pool.stop(); }
+});
+
+test('more rotates verified alternatives while preserving the configured API and two-provider bound', async () => {
+  const now = Date.now(), address = 'https://manual.example/api/search?kw=电影', saved = savedBackup(now);
+  saved.candidates.push({ ...saved.candidates[0], url: official, checkedAt: now - 10 });
+  const f = fixture({ saved, now: () => now, request: url => response(url.includes('bing.com') ? emptyRss : json()) });
+  try {
+    await lookup(f.pool, address);
+    await readText(await f.pool.request(address, { webSearch: true, forceRefresh: true }));
+    assert.deepEqual(f.calls.filter(call => call.url.includes('/api/search?')).map(call => new URL(call.url).hostname),
+      ['manual.example', 'backup.example', 'manual.example', 'so.252035.xyz']);
+  } finally { await f.pool.stop(); }
+});
+
+test('a 4.22 second local PanSou probe does not suspend searches for unrelated films', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const helper = 'http://pansou:8888/api/search';
+  const f = fixture({ getSearchApi: () => helper, request: async (url, options) => {
+    const word = new URL(url).searchParams.get('kw');
+    if (!url.startsWith(helper)) return response('{"results":[]}');
+    if (word === '星际穿越') {
+      await new Promise(resolve => setTimeout(resolve, 4220));
+      return response('{"code":0,"data":{"total":0}}');
+    }
+    return response(json(quarkUrl, word + ' (2026)'));
+  } });
+  f.metadata.set('quark-search-availability-v3', '1');
+  try {
+    const discovery = f.pool.discover(); await flush();
+    assert.equal(f.calls.find(call => call.url.startsWith(helper)).options.timeout, 8000);
+    t.mock.timers.tick(4220); await flush(); await discovery;
+    assert.ok(f.calls.filter(call => !call.url.startsWith(helper)).every(call => call.options.timeout <= 4000));
+    for (const title of ['我,许可', '火遮眼']) {
+      const found = await lookup(f.pool, helper + '?kw=' + encodeURIComponent(title));
+      assert.equal(found.results[0]?.name, title + ' (2026)');
+    }
+  } finally { await f.pool.stop(); }
+});
+
+test('explicit refresh probes a paused helper once across films, clears recovered state and never probes on polls', async () => {
+  const helper = 'http://pansou:8888/api/search';
+  let clock = 100000, calls = 0;
+  const f = fixture({ now: () => clock, saved: { candidates: [{ url: helper, automatic: false, status: 'paused', failures: 3, checkedAt: clock - 17000, retryAt: clock + 23000 }] },
+    request: url => {
+      if (!url.startsWith(helper)) return response(emptyRss);
+      if (++calls === 1) throw Object.assign(new Error(), { code: 'ECONNREFUSED' });
+      return response(json(quarkUrl, '我许可 (2026)'));
+    } });
+  f.metadata.set('quark-search-availability-v3', '1');
+  const search = async (title, options = {}) => JSON.parse(await readText(await f.pool.request(helper + '?kw=' + encodeURIComponent(title), { year: '2026', ...options })));
+  const refresh = { webSearch: true, forceRefresh: true };
+  try {
+    assert.match((await search('我,许可')).reason, /23 秒后重试/);
+    assert.equal(calls, 0);
+    assert.match((await search('我,许可', refresh)).reason, /拒绝连接/);
+    assert.match((await search('火遮眼', refresh)).reason, /暂缓重试/);
+    clock += 10000;
+    await search('我,许可', { ...refresh, poll: true }); assert.equal(calls, 1);
+    const found = await search('我,许可', refresh);
+    assert.equal(calls, 2);
+    assert.equal(found.results[0]?.name, '我许可 (2026)');
+    assert.doesNotMatch(found.reason || '', /暂缓重试|拒绝连接/);
+    assert.equal(f.pool.status().candidates.find(row => row.apiUrl === helper).status, 'healthy');
+  } finally { await f.pool.stop(); }
+});
+
+test('a known share does not stop an alternate title lookup or suppress its independent snapshot', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
+  const helper = 'http://pansou:8888/api/search', fresh = 'https://pan.quark.cn/s/version2';
+  const address = helper + '?kw=' + encodeURIComponent('我,许可');
+  const f = fixture({ request: async url => {
+    const word = new URL(url).searchParams.get('kw');
+    if (word === '我,许可') {
+      await new Promise(resolve => setTimeout(resolve, 6200));
+      return response(json(quarkUrl, '我，许可 (2026)'));
+    }
+    if (word === '我许可') {
+      await new Promise(resolve => setTimeout(resolve, 4200));
+      return response(json(fresh, '我许可 (2026) 4K'));
+    }
+    return response(emptyRss);
+  } });
+  const read = async opts => JSON.parse(await readText(await f.pool.request(address, { year: '2026', ...opts })));
+  try {
+    const lookup = read({ knownShares: [quarkUrl] }); await flush();
+    t.mock.timers.tick(6200); await flush(); assert.equal((await lookup).pending, true);
+    t.mock.timers.tick(4200); await flush();
+    assert.deepEqual(f.calls.map(call => new URL(call.url).searchParams.get('kw')), ['我,许可', '我许可']);
+    const more = await read({ poll: true, knownShares: [quarkUrl] });
+    assert.deepEqual(more.results.map(link => link.url), [fresh + '?pwd=1234']);
+    assert.equal((await read({ poll: true })).results.length, 2);
+  } finally { await f.pool.stop(); }
+});
+
+test('public DNS exhaustion is reported as a resolution failure instead of a private destination', async () => {
+  const f = fixture({ request: () => { throw Object.assign(new Error('internal message'), { status: 403, code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE' }); } });
+  try {
+    const result = await lookup(f.pool);
+    assert.match(result.reason, /系统和备用 DNS/);
+    assert.doesNotMatch(result.reason, /internal message|安全检查拒绝/);
   } finally { await f.pool.stop(); }
 });
 

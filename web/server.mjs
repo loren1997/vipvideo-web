@@ -281,6 +281,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const input = explicit ? await readBody(req) : Object.fromEntries(url.searchParams);
           if (explicit && (input?.qas !== true || input.poll !== undefined || input.web !== undefined)) throw badRequest('Telegram 搜索选项无效');
           if (input.web !== undefined && input.web !== '1') throw badRequest('公开网页搜索选项无效');
+          if (input.restart !== undefined && (input.restart !== '1' || path !== '/api/quark/resources' || explicit || input.web !== '1' || input.poll !== undefined)) throw badRequest('重试搜索选项无效');
           if (input.poll !== undefined && input.poll !== '1') throw badRequest('搜索状态查询选项无效');
           if (!explicit && input.qas !== undefined && (path !== '/api/quark/resources' || input.qas !== '1' || input.poll !== '1' || input.web !== undefined)) throw badRequest('请通过 Telegram 搜索按钮启动新的检索');
           const qasTelegram = explicit || input.qas === '1';
@@ -288,7 +289,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const selected = await cloudSelection(input, hashToken(token));
           const result = path.endsWith('/files')
             ? await quarkService.files(selected.detail, { ...selected.options, valid: selected.valid, shareId: text(input.shareId, '夸克分享标识', 200) })
-            : await quarkService.resources(selected.detail, { ...selected.options, ...(input.web === '1' ? { webSearch: true } : {}), ...(input.poll === '1' ? { poll: true } : {}), ...(qasTelegram ? { qasTelegram: true, valid: selected.valid } : {}) });
+            : await quarkService.resources(selected.detail, { ...selected.options, ...(input.web === '1' ? { webSearch: true } : {}), ...(input.restart === '1' ? { restart: true } : {}), ...(input.poll === '1' ? { poll: true } : {}), ...(qasTelegram ? { qasTelegram: true, valid: selected.valid } : {}) });
           selected.valid(); return json(res, 200, result);
         }
         if (path === '/api/quark/prepare' && method === 'POST') {

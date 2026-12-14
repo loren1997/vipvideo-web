@@ -30,6 +30,35 @@ test('does not borrow the links beneath another explicit film name in a mixed po
   assert.deepEqual(extract(html).rows, []);
 });
 
+test('accepts explicit film fields and leading blank lines without looking for a title in a description', () => {
+  for (const field of ['片名：', '🎬<b>名称</b>：', '🔥资源名称:', '【影片名称】', '【名称】', '[标题]', '']) {
+    const html = post(10, '《我，许可》（2026）', link).replace('名称：', '<br/>&nbsp;\n' + field);
+    assert.equal(extract(html, { title: '我,许可', aliases: [] }).rows[0]?.url, link, field);
+  }
+  for (const line of ['简介：我，许可（2026）', '我，许可（2026）', '剧情：片名：我，许可（2026）', '<strong>我，许可（2026）</strong>', '<noscript><br>片名：我，许可（2026）</noscript>']) {
+    const html = post(10, '其他电影 (2026)', line + '<br/>' + link);
+    assert.deepEqual(extract(html, { title: '我，许可', aliases: [] }).rows, [], line);
+  }
+});
+
+test('uses only a standalone year immediately following a heading and rejects conflicting dates', () => {
+  for (const line of ['<b>年份：</b>2026年', '年份: 2026', '（2026）', '(2026)']) {
+    assert.equal(extract(post(10, '希望<br/>' + line, link)).rows[0]?.url, link, line);
+  }
+  for (const heading of ['希望<br>年份：2016', '希望 (2016)<br>年份：2026', '希望<br>年份：2026<br>年份：2016', '希望<br>发表于：2026', '希望<br>年份：2026-04-01', '希望<br>简介：2026年', '希望<br><br>年份：2026', '希望<br>其他影片（2026）']) {
+    assert.deepEqual(extract(post(10, heading, link)).rows, [], heading);
+  }
+});
+
+test('keeps links, years and extraction codes inside each separately labelled film', () => {
+  const other = link.replace('abc', 'def');
+  const body = [other, '🎬片名：希望', '年份：2026', link, '【资源名称】其他电影 (2026)', '提取码：wrong', other].join('<br/>');
+  assert.deepEqual(extract(post(10, '首部影片 (2026)', body)).rows.map(row => row.url), [link]);
+  for (const field of ['片名：', '🎬名称：', '【名称】', '资源名称：', '影片名称：', '<a href="https://t.me/s/Quark_Movies">片名：</a>']) {
+    assert.deepEqual(extract(post(10, '希望 (2026)', field + '另一部电影 (2026)<br/>' + other)).rows, [], field);
+  }
+});
+
 test('requires the film year when provided and rejects wrong titles, sequels and generic names', () => {
   for (const heading of ['希望 (2013)', '希望', 'Hope Returns (2026)', '希望之城 (2026)', '夸克网盘资源 (2026)']) assert.deepEqual(extract(post(10, heading, link)).rows, [], heading);
 });
@@ -99,6 +128,17 @@ test('terminal punctuation tries the plain title within two queries without weak
     assert.deepEqual(rows.map(row => row.url), [link]);
     assert.ok(calls.every(call => call.duration <= 3000 && call.maxBytes === 512 * 1024 && call.end === now + 9000));
   });
+});
+
+test('internal punctuation uses the compact full title as the second bounded query', async () => {
+  const calls = [], search = createQuarkTelegramSearch();
+  const rows = await search('我,许可', { aliases: ['Official Alias'], year: 2026, now: () => now, deadline: now + 9000, read: async value => {
+    const q = new URL(value).searchParams.get('q'); calls.push(q);
+    if (q !== '我许可') return '';
+    return post(10, '我许可 (2026)', link) + post(11, '我许可 (2016)', link.replace('abc123456789', 'old123456789'));
+  } });
+  assert.deepEqual(calls, ['我,许可', '我许可']);
+  assert.deepEqual(rows.map(row => row.url), [link]);
 });
 
 test('find more follows same-query before cursors instead of rereading only the first page', async () => {

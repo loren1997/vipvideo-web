@@ -2206,6 +2206,10 @@ test('only accessible shares containing a video appear, including untitled publi
   assert.equal(result.resourceSnapshot, true); assert.equal(result.pending, undefined);
   assert.deepEqual(result.resources.map(row => new URL(row.url).pathname), ['/s/available123']);
   assert.equal(result.unverified, undefined); assert.match(result.reason, /已隐藏 3 条/);
+  assert.equal(result.hiddenCount, 3);
+  assert.match(result.reason, /2 条夸克未找到分享或目录（404）/);
+  assert.match(result.reason, /1 条分享目录为空或没有视频文件/);
+  assert.doesNotMatch(result.reason, /canceled123|images123|unknownbad123/);
   assert.equal(state.calls.some(call => ['/file', '/share/sharepage/save', '/file/delete', '/file/recycle/remove'].includes(call.path)), false);
   assert.deepEqual(await service.resources(film), result, 'hidden entries stay out of cached snapshots');
 });

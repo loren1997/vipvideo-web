@@ -85,7 +85,8 @@ export function createQuarkShareValidator({ read, now = Date.now, isVideo, isDir
       return folders.length || incomplete ? unavailable('分享目录超出本次检查范围，暂时无法确认视频') : { status: 'empty', reason: '分享目录为空或没有视频文件' };
     } catch (cause) {
       if (signal.aborted) return unavailable(signal.reason?.message || '分享校验已取消');
-      const status = cause?.quarkUpstreamStatus || cause?.status;
+      const status = cause?.quarkResponseStatus || cause?.quarkUpstreamStatus || cause?.status;
+      if (status === 404) return unavailable('夸克未找到分享或目录（404）');
       return unavailable(status === 429 ? '夸克请求过于频繁（429），暂时无法核验，请稍后重试'
         : status === 403 ? '夸克暂时拒绝访问（403），无法核验分享'
           : status === 401 ? '此分享需要登录后核验'

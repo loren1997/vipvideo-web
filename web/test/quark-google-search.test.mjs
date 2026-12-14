@@ -7,6 +7,13 @@ import { Readable } from 'node:stream';
 import { createRequest, readText } from '../lib/network.mjs';
 
 const title = '测试影片', time = Date.parse('2026-10-14T00:00:00Z');
+test('year-first film labels preserve the actual release year and title boundaries', () => {
+  const query = { title: '我,许可', year: '2026', requireYear: true };
+  assert.equal(webSearch.classifyQuarkCandidate('2026年国产电影《我，许可》', query), 'matched');
+  for (const title of ['2025年国产电影《我许可》', '2026年国产电影《我许可2》', '更新日期：2026年《我许可》']) {
+    assert.equal(webSearch.classifyQuarkCandidate(title, query), 'unrelated');
+  }
+});
 const link = (url, name = title + ' 夸克资源') => `<a href="${url}"><h3>${name}</h3></a>`;
 const article = content => `<html><title>${title} 资源分享</title><article>${content}</article></html>`;
 function fixture(search, pages = {}) {
@@ -330,12 +337,64 @@ test('trailing title punctuation adds a search variant while preserving C++ and 
   const queries = webSearch.quarkSearchQueries({ title: '八仙！', year: '2026' });
   assert.ok(queries.includes('"八仙！" 2026 夸克 网盘'));
   assert.ok(queries.includes('"八仙" 2026 夸克 网盘'));
-  for (const title of ['C++', 'C#', 'E.T.', '星际·穿越', '你好，世界']) {
+  for (const title of ['C++', 'C#', 'E.T.', '星际·穿越', 'I, Robot', '午后12:30']) {
     assert.deepEqual(webSearch.quarkSearchQueries({ title, year: '2026' }), [`"${title}" 2026 夸克 网盘`, `"${title}" 夸克`]);
   }
   assert.deepEqual(webSearch.quarkSearchTitleVariants('星际·穿越！？'), ['星际·穿越！？', '星际·穿越']);
   assert.deepEqual(webSearch.quarkSearchTitleVariants('C++!'), ['C++!', 'C++']);
   assert.deepEqual(webSearch.quarkSearchTitleVariants('仙！'), ['仙！'], 'a variant cannot broaden the query to one character');
+});
+
+test('Chinese separators keep the full title in at most four spellings, with compact second', () => {
+  assert.deepEqual(webSearch.quarkSearchTitleVariants('我，许可'), ['我，许可', '我许可', '我,许可', '我 许可']);
+  assert.deepEqual(webSearch.quarkSearchTitleVariants('我, 许可'), ['我, 许可', '我许可', '我，许可', '我 许可']);
+  assert.deepEqual(webSearch.quarkSearchTitleVariants('星球：归途'), ['星球：归途', '星球归途', '星球:归途', '星球 归途']);
+  assert.deepEqual(webSearch.quarkSearchTitleVariants('风、雨、雪'), ['风、雨、雪', '风雨雪', '风 雨 雪']);
+  assert.deepEqual(webSearch.quarkSearchQueries({ title: '我,许可', year: 2026, aliases: ['Alias One', 'Alias Two', 'Too Many'] }),
+    ['"我,许可" 2026 夸克 网盘', '"我许可" 2026 夸克 网盘', '"我，许可" 2026 夸克 网盘', '"我 许可" 2026 夸克 网盘', '"Alias One" 2026 夸克 网盘', '"Alias Two" 2026 夸克 网盘', '"我,许可" 夸克']);
+});
+
+test('Bing retries a failed HTML transport once on the RSS host and filters titles and years', async () => {
+  const calls = [];
+  let clock = time;
+  const rows = await webSearch.searchBingQuark('我，许可', { page: 1, year: 2026, now: () => clock, deadline: time + 2100,
+    read: async (url, duration) => {
+      calls.push([url, duration]);
+      if (calls.length === 1) {
+        clock += duration;
+        throw Object.assign(new Error('timeout'), { status: 504, quarkPoolReason: '搜索请求超时' });
+      }
+      return '<rss><channel>' + ['我许可 (2026)', '我许可 (2025)', '我许可续集 (2026)', '许可 (2026)'].map((name, i) =>
+        '<item><title>' + name + '</title><link>https://pan.quark.cn/s/binghit' + i + '</link></item>').join('') + '</channel></rss>';
+    } });
+  const q = '"我，许可" 2026 夸克 网盘';
+  assert.deepEqual(calls, [[webSearch.bingQueryUrl(q, 1), 1500], [webSearch.bingQueryUrl(q, 1, true), 600]]);
+  assert.deepEqual(rows.map(row => row.url), ['https://pan.quark.cn/s/binghit0']);
+});
+
+test('Bing retains the first readable transport failure if RSS also fails or finds nothing', async () => {
+  for (const empty of [true, false]) {
+    const calls = [];
+    await assert.rejects(webSearch.searchBingQuark('我，许可', { now: () => time, read: async url => {
+      calls.push(new URL(url).hostname);
+      if (calls.length === 1) throw Object.assign(new Error('ECONNRESET'), { status: 502, quarkPoolReason: '搜索服务连接中断' });
+      if (empty) return '<rss><channel></channel></rss>';
+      throw Object.assign(new Error('timeout'), { quarkPoolReason: '搜索请求超时' });
+    } }), { quarkPoolReason: '搜索服务连接中断' });
+    assert.deepEqual(calls, ['cn.bing.com', 'www.bing.com']);
+  }
+});
+
+test('Bing does not issue another request on blocking responses, local cancellation or short budgets', async () => {
+  for (const cause of [{ httpStatus: 403 }, { httpStatus: 429 }, { status: 403 }, { quarkPoolLocal: true }, { name: 'AbortError' }, 'captcha', 'deadline']) {
+    let calls = 0;
+    await assert.rejects(webSearch.searchBingQuark(title, { now: () => time, deadline: time + (cause === 'deadline' ? 499 : 10000), read: async () => {
+      calls++;
+      if (cause === 'captcha') return '<title>安全验证</title>';
+      throw Object.assign(new Error('test'), cause);
+    } }), /Bing 公开搜索暂不可用/);
+    assert.equal(calls, 1, JSON.stringify(cause));
+  }
 });
 
 test('Google and Bing find a punctuated short title through its search variant with strict year and title matching', async t => {

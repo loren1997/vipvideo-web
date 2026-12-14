@@ -7,6 +7,7 @@ import { searchGoogleQuark, searchBingQuark, quarkPasswordDate, classifyQuarkCan
 const KEY = 'quark-search-pool-v1', DAY = 86_400_000, HEALTH_INTERVAL = 6 * 60 * 60_000;
 const RECALL_KEY = 'quark-search-availability-v3';
 const SIDECAR = 'http://pansou:8888/api/search';
+const API_TIMEOUT = 8000;
 const OFFICIAL = 'https://so.252035.xyz/api/search';
 const publishedApis = ['https://pansou.252035.xyz/api/search', 'https://www.pansousuo.com/api/search'];
 const sources = [
@@ -25,6 +26,7 @@ function safeFailure(cause, reading = false) {
   if (cause?.quarkPoolReason) return cause;
   const code = cause?.code || cause?.cause?.code || cause?.cause?.cause?.code;
   if (code === 'ETIMEDOUT' || cause?.name === 'TimeoutError' || ['网盘搜索超时（8 秒）', '影视源请求超时', '影视源读取超时'].includes(cause?.message)) return failure('搜索请求超时', 504);
+  if (code === 'CATALOG_DNS_PUBLIC_UNAVAILABLE') return failure('搜索服务域名解析失败（系统和备用 DNS 均未返回可用公网地址）');
   if (code === 'ENOTFOUND') return failure('搜索服务域名解析失败');
   if (code === 'EAI_AGAIN') return failure('搜索服务域名暂时无法解析');
   if (code === 'ECONNREFUSED') return failure('搜索服务拒绝连接，请确认服务已启动');
@@ -144,6 +146,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
   if (!store?.meta || !store?.setMeta) throw new TypeError('Search pool requires store metadata');
   let state = { candidates: [], retired: [], lastDiscovery: 0, lastHealth: 0, healthCursor: 0, discoveryCursor: 0, discoveryError: '' };
   let active = 0, timer, started = false, stopping = false, discoveryJob, currentPrimary;
+  let nextHelperProbe = 0;
   const waiting = [], jobs = new Set(), recent = new Map(), rendered = new Map(), activeQueries = new Map();
   const googleCooldown = createGoogleSearchCooldown({ now });
   try {
@@ -284,18 +287,21 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
     for (let index = 0; index < count; index++) selected.push(rows[(state.healthCursor + index) % rows.length]);
     for (const row of selected) {
       if (stopping) break;
+      // PanSou can spend four seconds gathering results before sending a response.
+      const probeMs = row.url === SIDECAR ? API_TIMEOUT : 4000;
+      const checkedAt = row.checkedAt;
       try {
         const probe = row.automatic ? request : async (url, options) => {
           if (!await stillConfigured(row)) throw failure('搜索接口配置已改变', 503, true);
           return request(url, options);
         };
-        const links = compatible(await text(apiUrl(row.url, '星际穿越'), 4000, probe), now());
-        if (stopping) break; if (!await stillConfigured(row)) continue;
+        const links = compatible(await text(apiUrl(row.url, '星际穿越'), probeMs, probe), now());
+        if (stopping) break; if (!await stillConfigured(row) || row.checkedAt !== checkedAt) continue;
         if (links === undefined) throw failure('搜索接口格式不兼容'); checked(row, links);
       } catch (cause) {
         if (stopping) break;
-        // Local queuing must leave enough of the four-second probe to judge the API.
-        if (await stillConfigured(row) && (cause?.searchBudgetMs ?? 4000) >= 3000) failed(row, cause);
+        // A delayed probe must not overwrite a newer foreground result.
+        if (await stillConfigured(row) && row.checkedAt === checkedAt && (cause?.searchBudgetMs ?? probeMs) >= probeMs - 1000) failed(row, cause);
       }
     }
     if (!stopping) { state.healthCursor += count; state.lastHealth = now(); persist(); }
@@ -409,6 +415,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           return result([...running.rows.values()], query, running.reason, running.pending, known);
         }
         const forceRefresh = _options.forceRefresh === true;
+        const restart = forceRefresh && web && !qasTelegram && _options.restart === true;
         if (cached && cached.expires > now() && (cached.fast || cached.pending || !forceRefresh && cached.rows.size)) {
           if (cached.fast) await cached.foreground;
           if (stopping) throw failure('公开搜索已停止', 503, true);
@@ -416,7 +423,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         }
         if (activeQueries.size >= 32) throw failure('公开搜索繁忙，请稍后重试', 503, true);
         currentPrimary = web ? undefined : base;
-        const primary = add(webUrl ? SIDECAR : base, webUrl ? '内置搜索助手' : '手动配置', false), deadline = now() + 8000;
+        const primary = add(webUrl ? SIDECAR : base, webUrl ? '内置搜索助手' : '手动配置', false), deadline = now() + API_TIMEOUT;
         if (primary && store.meta(RECALL_KEY) !== '1') {
           store.setMeta(RECALL_KEY, '1');
           if (!primary.automatic && primary.status === 'paused') { primary.status = 'pending'; primary.retryAt = 0; persist(); }
@@ -425,7 +432,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         for (const [key, entry] of recent) if (entry.expires <= now()) recent.delete(key);
         const previousRender = rendered.get(JSON.stringify([query.title, query.aliases, query.year]));
         const previousPage = cached?.page ?? previousRender?.page;
-        const page = previousRender?.pending ? previousRender.page : forceRefresh && previousPage !== undefined ? (previousPage + 1) % 3 : previousPage ?? 0;
+        const page = previousRender?.pending ? previousRender.page : restart ? 0 : forceRefresh && previousPage !== undefined ? (previousPage + 1) % 3 : previousPage ?? 0;
         const history = forceRefresh && (cached?.expires > now() ? cached : [...recent.values()].find(previous => previous.activeKey === activeKey && previous.expires > now()));
         const entry = { rows: new Map(history ? history.rows : []), page, activeKey, controller: new AbortController(), deadline: now() + 45000, apiPending: true, pending: true, webRequested: web, expires: now() + 2 * 60_000 };
         activeQueries.set(activeKey, entry);
@@ -433,7 +440,12 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         let finish, foregroundTimer;
         entry.fast = new Promise(resolve => { finish = resolve; });
         const notes = new Set(), report = message => { notes.add(message); entry.reason = [...notes].join('；'); };
-        if (primary && primary.retryAt > now()) report('已配置搜索接口正在暂缓重试，约 ' + (primary.url === SIDECAR ? Math.ceil((primary.retryAt - now()) / 1000) + ' 秒' : Math.ceil((primary.retryAt - now()) / 60_000) + ' 分钟') + '后重试');
+        // A refresh may probe the local helper once across all titles. Public
+        // endpoints always observe their full cooldown, including on refresh.
+        const paused = primary.retryAt > now();
+        const probeHelper = paused && primary.url === SIDECAR && forceRefresh && !qasTelegram && now() >= nextHelperProbe;
+        if (probeHelper) nextHelperProbe = now() + 10_000;
+        if (paused && !probeHelper) report('已配置搜索接口正在暂缓重试，约 ' + (primary.url === SIDECAR ? Math.ceil((primary.retryAt - now()) / 1000) + ' 秒' : Math.ceil((primary.retryAt - now()) / 60_000) + ' 分钟') + '后重试');
         recent.set(cacheKey, entry); while (recent.size > 32) recent.delete(recent.keys().next().value);
         const merge = rows => {
           if (stopping || entry.controller.signal.aborted || entry.expires <= now()) return;
@@ -462,13 +474,14 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             finally { entry.qasTelegramPending = false; settle(entry); }
           });
         }
-        if (typeof telegramSearch === 'function') {
+        const startChannels = () => {
+          if (typeof telegramSearch !== 'function') return;
           entry.telegramPending = entry.pending = true;
           track(async () => {
             try {
               const limit = Math.min(entry.deadline, now() + 35000);
               for (let batch = 0; batch < 6 && !entry.controller.signal.aborted && now() < limit; batch++) {
-                const rows = await telegramSearch(query.title, { aliases: query.aliases, year: query.year, page: forceRefresh || batch ? 1 : 0, now, deadline: limit, signal: entry.controller.signal,
+                const rows = await telegramSearch(query.title, { aliases: query.aliases, year: query.year, page: (forceRefresh && !restart) || batch ? 1 : 0, now, deadline: limit, signal: entry.controller.signal,
                   onResults: merge,
                   read: (url, duration, maxBytes, deadline, readSignal) => text(url, duration, request, maxBytes, Math.min(limit, deadline ?? limit), true,
                     readSignal ? AbortSignal.any([entry.controller.signal, readSignal]) : entry.controller.signal) });
@@ -479,19 +492,25 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             } catch (cause) { if (!stopping && !entry.controller.signal.aborted) report('公开频道搜索：' + safeFailure(cause).quarkPoolReason); }
             finally { entry.telegramPending = false; settle(entry); }
           });
-        }
+        };
         track(async () => { try {
           const backups = state.candidates.filter(row => row.automatic && row.url !== primary.url && row.status === 'healthy' && row.retryAt <= now()).sort((a, b) => b.checkedAt - a.checkedAt);
-          const selected = [...(primary.retryAt <= now() ? [primary] : []), ...backups].slice(0, 2);
+          if (history?.backups) backups.sort((a, b) => Number(history.backups.includes(a.url)) - Number(history.backups.includes(b.url)));
+          const selected = [...(!paused || probeHelper ? [primary] : []), ...backups].slice(0, 2);
+          entry.backups = selected.filter(row => row !== primary).map(row => row.url);
           const attempts = selected.map(row => track(async () => {
-            let answered = false;
+            let answered = false, apiDeadline = deadline;
             for (const [index, word] of query.words.entries()) {
-              if (stopping || entry.controller.signal.aborted || index && deadline - now() < 250) break;
-              const budget = Math.min(8000, deadline - now());
+              if (stopping || entry.controller.signal.aborted || index && apiDeadline - now() < 250) break;
+              const budget = Math.min(API_TIMEOUT, apiDeadline - now());
               try {
-                const links = compatible(await text(apiUrl(row.url, word, forceRefresh), 8000, request, 2 * 1024 * 1024, deadline, false, entry.controller.signal), now());
+                const links = compatible(await text(apiUrl(row.url, word, forceRefresh), API_TIMEOUT, request, 2 * 1024 * 1024, apiDeadline, false, entry.controller.signal), now());
                 if (links === undefined) throw failure('搜索接口响应格式不兼容'); answered = true; checked(row, links);
-                merge(links); const matched = links.filter(link => relevance(link, query)); if (matched.length) return matched;
+                merge(links);
+                const fresh = links.filter(link => !known.has(shareIdentity(link.url)) && relevance(link, query));
+                if (fresh.length) return fresh;
+                // Leave room for one full alternate title after a slow valid response.
+                if (!index && row.url === SIDECAR) apiDeadline = Math.min(entry.deadline, now() + API_TIMEOUT);
               } catch (cause) {
                 // A short optional query does not establish a site-wide failure.
                 if (!answered && (cause?.searchBudgetMs ?? budget) >= 5000) failed(row, cause);
@@ -501,6 +520,8 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             }
             return [];
           }));
+          // Reserve the first slots for the configured API before channel fan-out.
+          startChannels();
           const first = await new Promise(resolve => {
             let remaining = attempts.length;
             if (!remaining) resolve([]);

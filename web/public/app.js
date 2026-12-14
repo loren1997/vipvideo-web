@@ -2498,7 +2498,7 @@ function mountQuark(current) {
   showUnverified(state.unverified);
   const valid = () => player === current && current.stamp === routeVersion && host.contains(panel);
   let searchVersion = 0, loading = false, canTransfer = false, autoTransfer = false;
-  const retry = button('重试搜索', () => void load({ automatic: false }), 'button small'); retry.hidden = true;
+  const retry = button('重试搜索', () => void load({ webSearch: true, restart: true, automatic: false }), 'button small'); retry.hidden = true;
   const more = button('查找更多公开资源', () => void load({ webSearch: true }), 'button small'); more.disabled = true;
   const telegram = button('查找 Telegram 资源', () => void load({ qas: true, automatic: false }), 'button small'); telegram.hidden = telegram.disabled = true;
   const telegramNote = node('p', '点击查找 Telegram 资源后，可能向 Telegram 资源机器人发送 /start 消息。', 'muted');
@@ -2669,7 +2669,7 @@ function mountQuark(current) {
     } catch (error) { if (valid() && version === state.version) { filePlaceholder('文件读取失败，请重试或切换分享'); feedback.textContent = `网盘文件暂时不可用：${error.message}`; result.replaceChildren(button('重试读取文件', () => { current.cancelQuarkSearch(); void loadFiles(); }, 'button small')); } }
   }
   shareSelect.addEventListener('change', () => { current.cancelQuarkSearch(); delete state.selectionRequired; void loadFiles(autoTransfer); }); fileSelect.addEventListener('change', () => { current.cancelQuarkSearch(); clearTimeout(current.quarkTimer); state.version++; delete state.ready; delete state.selection; result.replaceChildren(); clearPreparedSubtitles(); const file = state.files.find(value => value.id === fileSelect.value); transfer.disabled = !canTransfer || !file; fileSelect.title = file?.name || '请选择当前集视频'; const resource = state.resources.find(value => value.id === shareSelect.value); if (autoTransfer && resource && file) void prepare(resource, file); });
-  async function load({ webSearch = false, automatic = true, qas = false } = {}) {
+  async function load({ webSearch = false, restart = false, automatic = true, qas = false } = {}) {
     if (loading) return;
     if (webSearch || qas) discovery.open = true;
     current.cancelQuarkSearch(); loading = true;
@@ -2706,7 +2706,7 @@ function mountQuark(current) {
           const remainingMs = searchLimitMs - (Date.now() - startedAt);
           if (remainingMs <= 0) { stopPolling(); return; }
           const selection = playbackSelection(current.detail, current.line, current.episode);
-          const query = new URLSearchParams({ ...selection, ...(webSearch ? { web: '1' } : {}), ...(qas ? { qas: '1' } : {}), ...(poll ? { poll: '1' } : {}) });
+          const query = new URLSearchParams({ ...selection, ...(webSearch ? { web: '1' } : {}), ...(restart && !poll ? { restart: '1' } : {}), ...(qas ? { qas: '1' } : {}), ...(poll ? { poll: '1' } : {}) });
           const timeoutMs = Math.min(35000, remainingMs);
           const data = qas && !poll ? await api('/api/quark/resources', { method: 'POST', body: { ...selection, qas: true }, timeoutMs })
             : await api(`/api/quark/resources?${query}`, { timeoutMs });
@@ -2739,7 +2739,8 @@ function mountQuark(current) {
           if (!pending && (qas || webSearch || unverifiedCount || wasPending && state.resources.length)) {
             const notes = data.reason ? [data.reason] : [], added = state.resources.filter(resource => !initialResourceIds.has(resource.id)).length;
             if (qas) notes.push(added ? `Telegram 找到 ${added} 条新增分享，请核对当前集。` : 'Telegram 未返回新增可用资源。');
-            else if (webSearch) notes.push(added ? `找到新增${added}条可用分享，请核对当前集。` : '本轮未发现新增可用资源。');
+            else if (webSearch && added) notes.unshift(`找到新增${added}条可用分享，请核对当前集。`);
+            else if (webSearch && !data.hiddenCount && !unverifiedCount) notes.push('本轮未发现新增可用资源。');
             else if (wasPending && state.resources.length) notes.push('公开资源查找完成，可选择分享和当前集。');
             if (unverifiedCount) notes.push(`找到${unverifiedCount}条待确认链接，请展开后自行核对片名。`);
             if (state.selectionRequired) notes.push('所选分享已不可用，请重新选择分享和视频文件。');
@@ -2747,6 +2748,7 @@ function mountQuark(current) {
           }
           if (pending) {
             feedback.textContent = qas ? '正在等待 Telegram 资源结果…' : current.quarkOnly ? '正在继续查找公开资源…' : '正在继续查找公开资源，普通播放不受影响…';
+            if (data.validationPending) feedback.textContent += ' 正在核验分享目录中的视频…';
             if (Date.now() - startedAt < searchLimitMs) {
               const delay = Number.isFinite(data.retryAfterMs) ? Math.min(5000, Math.max(500, data.retryAfterMs)) : 1500;
               current.quarkSearchTimer = setTimeout(() => { if (currentSearch()) void update(true); }, Math.min(delay, searchLimitMs - (Date.now() - startedAt)));

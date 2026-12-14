@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { Duplex, Readable } from 'node:stream';
 import { checkServerIdentity } from 'node:tls';
 import { createQuarkPublicRequest } from '../lib/quark-search-network.mjs';
-import { request as networkRequest, readText } from '../lib/network.mjs';
+import { readText } from '../lib/network.mjs';
 
 const proxy = 'http://127.0.0.1:10808';
 const socket = () => Object.assign(new EventEmitter(), { destroyed: false, destroy() { this.destroyed = true; }, unshift() {} });
@@ -57,8 +57,93 @@ function fixture({ records = {}, routes = {}, connectStatus = 200, waitConnect =
   return { calls, request: createQuarkPublicRequest({ proxy, lookup, proxyRequest, httpsRequest, tlsConnect }) };
 }
 
-test('unset or empty proxy preserves the direct safe request and does not require a global proxy', () => {
-  for (const value of ['', '   ']) assert.equal(createQuarkPublicRequest({ proxy: value }), networkRequest);
+test('empty proxy shares the direct search transport across browser and API requests', () => {
+  assert.equal(createQuarkPublicRequest({ proxy: '' }), createQuarkPublicRequest({ proxy: '   ' }));
+});
+
+const dnsAnswer = (...addresses) => JSON.stringify({ Status: 0, Answer: addresses.map(data => ({ type: 1, data, TTL: 5 })) });
+const resolver = name => 'https://1.1.1.1/dns-query?name=' + name + '&type=A';
+
+test('direct Bing and Google requests resolve fake IPs or missing DNS without forwarding query details or credentials', async () => {
+  let clock = 1000;
+  const queries = [], targets = [];
+  const request = createQuarkPublicRequest({
+    proxy: '', now: () => clock,
+    lookup: async name => {
+      if (name === 'www.google.com') throw Object.assign(new Error(), { code: 'EAI_AGAIN' });
+      return [{ address: '198.18.0.5', family: 4 }];
+    },
+    dohRequest: async (uri, options) => {
+      queries.push({ uri, options });
+      return Object.assign(Readable.from([Buffer.from(dnsAnswer('198.18.0.7', '192.168.8.1', '8.8.4.4'))]), { statusCode: 200, headers: {} });
+    },
+    httpsRequest(url, options, callback) {
+      const out = new EventEmitter();
+      out.end = () => options.lookup(url.hostname, { all: true }, (error, addresses) => {
+        assert.ifError(error);
+        targets.push({ host: url.host, addresses, headers: options.headers });
+        const response = Object.assign(Readable.from([Buffer.from('ok')]), { statusCode: 200, headers: {} });
+        out.emit('response', response); callback(response);
+      });
+      return out;
+    },
+  });
+  const search = async host => readText(await request('https://' + host + '/search?q=private-title', { headers: { Cookie: 'fixture', Authorization: 'fixture' } }));
+  assert.deepEqual(await Promise.all([search('cn.bing.com'), search('cn.bing.com')]), ['ok', 'ok']);
+  await search('cn.bing.com');
+  clock += 5001;
+  await search('cn.bing.com'); await search('www.google.com');
+  assert.deepEqual(queries.map(q => q.uri), ['cn.bing.com', 'cn.bing.com', 'www.google.com'].map(resolver));
+  for (const { options } of queries) {
+    assert.equal(options.followRedirects, false);
+    assert.deepEqual(options.headers, { accept: 'application/dns-json' });
+    assert.equal(options.body, undefined);
+  }
+  assert.deepEqual(targets.map(t => t.host), ['cn.bing.com', 'cn.bing.com', 'cn.bing.com', 'cn.bing.com', 'www.google.com']);
+  for (const target of targets) assert.deepEqual(target.addresses, [{ address: '8.8.4.4', family: 4 }]);
+});
+
+test('proxied fallback keeps both DNS and search on pinned HTTPS tunnels and revalidates a redirect', async () => {
+  const input = fixture({
+    records: { 'www.bing.com': '198.19.0.7', 'cn.bing.com': '198.18.0.2', 'article.example': '192.168.3.2' },
+    routes: {
+      [resolver('www.bing.com')]: { body: dnsAnswer('8.8.8.8') },
+      [resolver('cn.bing.com')]: { body: dnsAnswer('8.8.4.4') },
+      'https://www.bing.com/search?q=film': { status: 302, location: 'https://cn.bing.com/search' },
+      'https://cn.bing.com/search': { status: 302, location: 'https://article.example/x' },
+    },
+  });
+  await assert.rejects(input.request('https://www.bing.com/search?q=film', { headers: { Cookie: 'fixture' } }), { status: 403, code: 'MEDIA_SOURCE_DNS_NONPUBLIC' });
+  assert.deepEqual(input.calls.proxy.map(c => c.options.path), ['1.1.1.1:443', '8.8.8.8:443', '1.1.1.1:443', '8.8.4.4:443']);
+  assert.deepEqual(input.calls.tls.map(c => c.servername), [undefined, 'www.bing.com', undefined, 'cn.bing.com']);
+  assert.ok(input.calls.tls.every(c => c.rejectUnauthorized));
+  assert.deepEqual(input.calls.https.map(c => c.options.headers.Cookie), [undefined, 'fixture', undefined, undefined]);
+});
+
+test('fallback applies only to exact standard HTTPS search hosts and never accepts reserved resolver replies', async () => {
+  const input = fixture({ records: {
+    'www.bing.com': '198.18.0.1', 'bing.com': '198.18.0.2', 'www.bing.com.example': '198.18.0.3',
+    'other.bing.com': '198.18.0.4', 'pansou': '10.0.0.1', 'private.example': '127.0.0.1',
+  }, routes: { [resolver('www.bing.com')]: { body: dnsAnswer('0.0.0.0', '10.0.1.1', '127.0.0.1', '198.19.0.5', '::1') } } });
+  for (const url of ['https://bing.com', 'https://www.bing.com.example', 'https://other.bing.com', 'https://private.example',
+    'http://www.bing.com', 'https://www.bing.com:8443', 'http://pansou:8888/api/search']) {
+    await assert.rejects(input.request(url, { verifiedDnsOrigins: new Set([new URL(url).origin]) }), { status: 403, code: 'MEDIA_SOURCE_DNS_NONPUBLIC' });
+  }
+  assert.equal(input.calls.proxy.length, 0);
+  await assert.rejects(input.request('https://www.bing.com/search'), { status: 403, code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE' });
+  assert.deepEqual(input.calls.https.map(c => c.url.href), [resolver('www.bing.com')]);
+});
+
+test('temporary DNS failure can be retried without replaying a PanSou POST', async () => {
+  const name = 'so.252035.xyz', url = 'https://' + name + '/api/search';
+  let attempts = 0;
+  const input = fixture({ records: { [name]: '198.18.0.3' }, routes: {
+    [resolver(name)]: { get status() { return ++attempts === 1 ? 503 : 200; }, body: dnsAnswer('8.8.8.8') },
+    [url]: { body: 'matched' },
+  } });
+  assert.equal(await readText(await input.request(url, { method: 'POST', body: 'fixture' })), 'matched');
+  assert.deepEqual(input.calls.https.map(c => c.options.method), ['GET', 'GET', 'POST']);
+  assert.deepEqual(input.calls.https.map(c => c.body), [undefined, undefined, 'fixture']);
 });
 
 test('only a trusted explicit HTTP endpoint without credentials or extra URL components is accepted', () => {

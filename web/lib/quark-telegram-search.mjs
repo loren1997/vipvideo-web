@@ -13,7 +13,29 @@ const MAX_BODY = 512 * 1024;
 const channelNames = values => [...new Map((Array.isArray(values) ? values : []).slice(0, 128).filter(value => typeof value === 'string' && /^[a-z][a-z0-9_]{4,31}$/i.test(value)).map(value => [value.toLowerCase(), value])).values()];
 const attribute = (value, name) => new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(value)?.slice(1).find(value => value !== undefined) || '';
 const hasClass = (value, name) => attribute(value, 'class').split(/\s+/).includes(name);
-const titlePrefix = /^(?:\s|<[^>]+>)*(?:【|\[)?(?:名称|标题)(?:】|\])?(?:\s|<[^>]+>)*[:：](?:\s|<[^>]+>)*/i;
+const titlePrefix = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]\s*)*(?:[【\[]\s*(?:片名|标题|(?:资源|影片)?名称)\s*[】\]]\s*[:：]?|(?:片名|标题|(?:资源|影片)?名称)\s*[:：])\s*/u;
+const yearLine = /^(?:年份\s*[:：]\s*((?:19|20)\d{2})年?|[（(]\s*((?:19|20)\d{2})\s*[)）])$/;
+
+function postSections(body) {
+  // Only the opening line and explicit title fields can start a film. Keep each
+  // film's year, links and extraction codes inside that section.
+  const lines = body.replace(/<!--[\s\S]*?-->|<(script|style|template|noscript|svg)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+    .replace(/<\/?strong\b[^>]*>/gi, '')
+    .split(/<br\b[^>]*>|\r?\n/i);
+  const labels = lines.map(line => line.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim());
+  const sections = [];
+  for (const [index, line] of labels.entries()) {
+    if (!line && !sections.length) continue;
+    if (!sections.length || titlePrefix.test(line)) {
+      if (sections.length >= 40) break;
+      const year = yearLine.exec(labels[index + 1] || '');
+      const heading = line.replace(titlePrefix, '') + (year ? ' (' + (year[1] || year[2]) + ')' : '');
+      sections.push({ heading: year && yearLine.test(labels[index + 2] || '') ? '' : heading, lines: [] });
+    }
+    sections.at(-1).lines.push(lines[index]);
+  }
+  return sections;
+}
 
 function mergeRow(rows, row) {
   const url = new URL(row.url), previous = rows.get(url.pathname);
@@ -75,14 +97,18 @@ export function extractQuarkTelegramResults(html, { url, title, aliases = [], ye
     if (!nextBefore || Number(id) < Number(nextBefore)) nextBefore = id;
     const body = divs(message.html, 'tgme_widget_message_text', 1)[0]?.html;
     if (!body) continue;
-    const lines = body.split(/<br\b[^>]*>|\r?\n/i), heading = lines[0].replace(titlePrefix, '');
     const postUrl = `https://t.me/${page.channel}/${id}`;
     const dateAnchor = [...message.html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi)].find(match => attribute(match[1], 'href').toLowerCase() === postUrl.toLowerCase() && /<time\b/i.test(match[2]));
     const date = dateAnchor && /<time\b[^>]*>/i.exec(dateAnchor[2])?.[0] || '';
-    const sections = lines.map((line, index) => index && titlePrefix.test(line) ? `<h2>${line.replace(titlePrefix, '')}</h2>` : line).join('<br/>');
-    const links = sections.replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>|<[^>]*>|https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:\?[^\s<>"'，。]*)?/gi, value => value.startsWith('<') ? value : `<a href="${value}">夸克链接</a>`);
-    const result = extractQuarkArticle(`<article><h1>${heading}</h1>${links}${date}</article>`, { url: postUrl, title, aliases, year, requireYear: /^(?:19|20)\d{2}$/.test(String(year)), now });
-    for (const row of result.rows) mergeRow(rows, row);
+    const postRows = [];
+    for (const { heading, lines } of postSections(body)) {
+      if (!heading) continue;
+      const links = lines.join('<br/>').replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>|<[^>]*>|https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:\?[^\s<>"'，。]*)?/gi, value => value.startsWith('<') ? value : `<a href="${value}">夸克链接</a>`);
+      const result = extractQuarkArticle(`<article><h1>${heading}</h1>${links}${date}</article>`, { url: postUrl, title, aliases, year, requireYear: /^(?:19|20)\d{2}$/.test(String(year)), now });
+      postRows.push(...result.rows);
+      if (postRows.length >= 40) break;
+    }
+    for (const row of postRows.slice(0, 40)) mergeRow(rows, row);
   }
   return { rows: [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)), nextBefore };
 }
