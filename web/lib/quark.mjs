@@ -271,7 +271,7 @@ function subtitleSearchInfo(asset) {
 }
 
 export function createQuark({ store, dataDir, request, searchRequest = networkRequest, defaultSearchApi = '',
-  onlineSubtitleLookup, assrtSubtitleLookup, openSubtitlesLookup, subtitleMetadata, now = Date.now } = {}) {
+  onlineSubtitleLookup, assrtSubtitleLookup, openSubtitlesLookup, publicSubtitleLookup, subtitleMetadata, cachedSubtitleMetadata, now = Date.now } = {}) {
   if (!store?.meta || !store?.setMeta || typeof dataDir !== 'string') throw new TypeError('Quark requires store and dataDir');
   const driveRequest = request ?? requestQuarkDrive, mediaRequest = request ?? networkRequest;
   const parse = (key, fallback) => { try { const text = store.meta(key); return text && text.length <= 2 * 1024 * 1024 ? JSON.parse(text) : fallback; } catch { return fallback; } };
@@ -1029,7 +1029,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       if (providers.some(({ field, record }) => config[field] !== record) || findAsset(assetId, context) !== asset || asset.status !== 'ready' || asset.subtitleContext !== stored) throw failure('字幕设置或影片已变更，已取消在线字幕搜索', 409);
     };
     await ownedFile(context, asset); check();
-    let catalogId = asset.catalogId;
+    let catalogId = asset.catalogId, catalogMovie;
     if (!validQuarkTitleId(catalogId) && asset.detailKey && typeof store.list === 'function') {
       const row = store.list('history').find(row => row.source === 'quark-library' && row.quarkAsset === assetId &&
         validQuarkTitleId(row.id) && row.title && detailInfo(row).key === asset.detailKey);
@@ -1038,26 +1038,49 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     if (validQuarkTitleId(catalogId) && subtitleMetadata) {
       const timeout = AbortSignal.timeout(5500);
       const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-      const item = await Promise.race([
+      let item = await Promise.race([
         Promise.resolve().then(() => subtitleMetadata(catalogId)).catch(() => null),
         new Promise(resolve => signal.addEventListener('abort', () => resolve(null), { once: true })),
       ]);
       check();
+      if (!item && timeout.aborted && cachedSubtitleMetadata) {
+        // The upstream metadata timeout can outlast the subtitle search budget.
+        try { item = cachedSubtitleMetadata(catalogId); } catch { /* The configured sources can use existing release data. */ }
+      }
       if (item?.source === 'quark-library' && item.id === catalogId && name(item.title) && (item.type === 'series' && info.series || item.type === 'movie' && !info.series)) {
         options.visible?.(item.category);
         const enriched = detailInfo(item);
         if (!info.tmdbId && subtitleSearchTmdbId(enriched.tmdbId)) info.tmdbId = enriched.tmdbId;
         if (!info.imdbId && enriched.imdbId) info.imdbId = enriched.imdbId;
-        info.aliases = [...new Set([item.englishTitle, ...info.aliases, item.originalTitle, item.title, ...enriched.aliases]
+        info.aliases = [...new Set([item.englishTitle, item.originalTitle, ...info.aliases, item.title, ...enriched.aliases]
           .map(subtitleSearchText).filter(value => value && value !== info.title))].slice(0, 6);
         if (!info.year && subtitleSearchYear(enriched.subtitleYear)) info.year = enriched.subtitleYear;
         const years = Array.isArray(item.subtitleYears) ? item.subtitleYears.filter(subtitleSearchYear) : [];
         if (years.length) info.years = years.slice(0, 3);
+        if (!info.series && typeof publicSubtitleLookup === 'function') {
+          catalogMovie = {
+            catalogTitle: [item.englishTitle, item.originalTitle, item.title].map(subtitleSearchText).find(Boolean),
+            year: subtitleSearchYear(enriched.subtitleYear) || info.year, years: info.years,
+            imdbId: enriched.imdbId, releaseName: info.releaseName, series: false,
+          };
+        }
       }
     }
     if (Number.isFinite(asset.duration) && asset.duration >= 60 && asset.duration <= 86400) info.duration = asset.duration;
     const statuses = new Set(), choices = [];
     const includeCandidates = typeof options.owner === 'string' && /^[a-f0-9]{64}$/.test(options.owner);
+    function collectChoices(result, provider, apiKey) {
+      if (!includeCandidates || !Array.isArray(result?.candidates)) return;
+      const rows = [];
+      for (const candidate of result.candidates.slice(0, 4)) {
+        if (typeof candidate?.load !== 'function' || !['zh-Hans', 'zh-Hant', 'zh'].includes(candidate.language)) continue;
+        const value = name(candidate.label).normalize('NFKC').slice(0, 180);
+        const label = /[\/\\?&=<>]|(?:https?|file):|%[0-9a-f]{2}/iu.test(value) || apiKey && value.includes(apiKey) ? '' : value;
+        rows.push({ label, load: candidate.load, language: candidate.language, provider });
+      }
+      if (provider.id === 'stremio') choices.splice(SUBTITLE_CHOICE_LIMIT - rows.length);
+      choices.push(...rows);
+    }
     for (const provider of providers) {
       const { field, key, record, aad } = provider;
       try {
@@ -1065,13 +1088,19 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
         if (!key.test(apiKey)) { statuses.add('unavailable'); continue; }
         const result = await subtitleLookups[field](info, { apiKey, signal: options.signal, ...(includeCandidates ? { includeCandidates: true } : {}) }); check();
         const found = foundOnlineSubtitle(result); if (found) return found;
-        if (includeCandidates && result?.status === 'ambiguous' && Array.isArray(result.candidates)) {
-          for (const candidate of result.candidates.slice(0, 4)) {
-            if (typeof candidate?.load !== 'function' || !['zh-Hans', 'zh-Hant', 'zh'].includes(candidate.language)) continue;
-            const value = name(candidate.label).normalize('NFKC').slice(0, 180);
-            const label = /[\/\\?&=<>]|(?:https?|file):|%[0-9a-f]{2}/iu.test(value) || value.includes(apiKey) ? '' : value;
-            choices.push({ label, load: candidate.load, language: candidate.language, provider });
-          }
+        if (result?.status === 'ambiguous') collectChoices(result, provider, apiKey);
+        statuses.add(result?.status === 'missing' || result?.status === 'ambiguous' ? result.status : 'unavailable');
+      } catch { check(); statuses.add('unavailable'); }
+    }
+    if (catalogMovie) {
+      try {
+        const result = await publicSubtitleLookup(catalogMovie, { signal: options.signal, includeCandidates }); check();
+        const found = foundOnlineSubtitle(result);
+        if (found || result?.status === 'ambiguous') {
+          // Invalidate anonymous choices when online lookup is disabled, without sharing a key.
+          const { field, record } = providers[0];
+          collectChoices(result, { id: 'stremio', field, record });
+          if (found) return { ...found, ...(choices.length ? { candidates: publishSubtitleChoices(options.owner, asset, choices) } : {}) };
         }
         statuses.add(result?.status === 'missing' || result?.status === 'ambiguous' ? result.status : 'unavailable');
       } catch { check(); statuses.add('unavailable'); }
@@ -1097,10 +1126,14 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       if (!stillValid()) return { status: 'expired' };
       await ownedFile(context, asset);
       if (!stillValid()) return { status: 'expired' };
-      const apiKey = await decrypt(record, aad);
-      if (!stillValid()) return { status: 'expired' };
-      if (!key.test(apiKey)) return { status: 'unavailable' };
-      const result = await choice.load({ apiKey, signal: options.signal });
+      const access = { signal: options.signal };
+      if (choice.provider.id !== 'stremio') {
+        const apiKey = await decrypt(record, aad);
+        if (!stillValid()) return { status: 'expired' };
+        if (!key.test(apiKey)) return { status: 'unavailable' };
+        access.apiKey = apiKey;
+      }
+      const result = await choice.load(access);
       if (!stillValid()) return { status: 'expired' };
       return foundOnlineSubtitle(result) || { status: result?.status === 'missing' ? 'missing' : 'unavailable' };
     } finally { choice.active = false; }

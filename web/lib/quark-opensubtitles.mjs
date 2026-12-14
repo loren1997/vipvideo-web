@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readBuffer, readText, request as networkRequest } from './network.mjs';
+import { readBuffer, readText, requestQuarkSubtitle as networkRequest } from './network.mjs';
 import { decodeSubtitle, filenameEpisode, releaseOf, releaseRank, subtitleTitleKey } from './quark-online-subtitles.mjs';
 
 const API = 'https://api.opensubtitles.com/api/v1';

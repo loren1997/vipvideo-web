@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { request as networkRequest, readBuffer, readText } from './network.mjs';
+import { requestQuarkSubtitle as networkRequest, readBuffer, readText } from './network.mjs';
 import { decodeSubtitle, filenameEpisode, releaseOf, releaseRank, subtitleTitleKey } from './quark-online-subtitles.mjs';
 
 const API = 'https://api.assrt.net/v1/sub/';

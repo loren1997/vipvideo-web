@@ -23,6 +23,7 @@ import { createQuark } from './lib/quark.mjs';
 import { createOnlineSubtitleLookup } from './lib/quark-online-subtitles.mjs';
 import { createAssrtSubtitleLookup } from './lib/quark-assrt-subtitles.mjs';
 import { createOpenSubtitlesLookup } from './lib/quark-opensubtitles.mjs';
+import { createPublicSubtitleLookup } from './lib/quark-public-subtitles.mjs';
 import { createQuarkCatalog, validQuarkTitleId } from './lib/quark-catalog.mjs';
 import { createNetflixCatalog, normalizeExpandedTmdbMovie } from './lib/netflix-catalog.mjs';
 import { createQuarkExpandedStore } from './lib/quark-expanded-store.mjs';
@@ -113,6 +114,8 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const cloudCatalog = quarkCatalog ?? createQuarkCatalog({ store, netflix: tmdbCatalog, expanded });
   const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '',
     onlineSubtitleLookup: createOnlineSubtitleLookup(), assrtSubtitleLookup: createAssrtSubtitleLookup(), openSubtitlesLookup: createOpenSubtitlesLookup(),
+    publicSubtitleLookup: createPublicSubtitleLookup(),
+    cachedSubtitleMetadata: id => cloudCatalog.cachedTitle?.(id),
     subtitleMetadata: async id => {
       if (id.startsWith('tmdb:') && tmdbCatalog) {
         try { return await tmdbCatalog.detail(id); } catch { /* 已收录的本地资料可用于检索。 */ }
@@ -359,18 +362,19 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
             const result = choosing ? await quarkService.chooseOnlineSubtitle(assetId, input.candidateId, options) : await quarkService.onlineSubtitle(assetId, options);
             if (res.destroyed) return;
             valid();
-            if (!choosing && result?.status === 'ambiguous') {
-              const candidates = (Array.isArray(result.candidates) ? result.candidates : []).slice(0, 8).filter(row => typeof row?.id === 'string' && /^[a-f0-9]{32}$/.test(row.id)
-                && typeof row.label === 'string' && !!row.label && row.label.length <= 180 && ['assrt', 'subdl', 'opensubtitles'].includes(row.provider)
+            let candidates = [];
+            if (!choosing && ['ambiguous', 'found'].includes(result?.status) && Array.isArray(result.candidates)) {
+              candidates = result.candidates.slice(0, 8).filter(row => typeof row?.id === 'string' && /^[a-f0-9]{32}$/.test(row.id)
+                && typeof row.label === 'string' && !!row.label && row.label.length <= 180 && ['assrt', 'subdl', 'opensubtitles', 'stremio'].includes(row.provider)
                 && ['zh-Hans', 'zh-Hant', 'zh'].includes(row.language)).map(({ id, label, provider, language }) => ({ id, label, provider, language }));
-              return json(res, 200, { status: 'ambiguous', ...(candidates.length ? { candidates } : {}) });
             }
+            if (!choosing && result?.status === 'ambiguous') return json(res, 200, { status: 'ambiguous', ...(candidates.length ? { candidates } : {}) });
             if (choosing && result?.status === 'expired') return json(res, 200, { status: 'expired' });
             if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return json(res, 200, { status: choosing && result.status !== 'missing' ? 'unavailable' : result.status });
             const { name, type, content } = result?.subtitle || {};
             if (result?.status !== 'found' || typeof name !== 'string' || !['srt', 'vtt', 'ass'].includes(type) || typeof content !== 'string'
               || !content.length || Buffer.byteLength(content) > 2 * 1024 * 1024) return json(res, 200, { status: 'unavailable' });
-            return json(res, 200, { status: 'found', subtitle: { name, type, content } });
+            return json(res, 200, { status: 'found', subtitle: { name, type, content }, ...(candidates.length ? { candidates } : {}) });
           } catch (error) {
             if (!res.destroyed) throw error;
           } finally { res.removeListener('close', cancel); }

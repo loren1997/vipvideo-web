@@ -1063,6 +1063,11 @@ export function createQuarkCatalog({ store, request = networkRequest, now = Date
         sortLabel: { score: '豆瓣高分优先，未收录豆瓣评分的影片排在后面', release: '按上映时间从新到旧', 'release-score': '按片库热度排序' }[sort] };
     },
 
+    cachedTitle(value) {
+      if (stopped || !validQuarkTitleId(value)) return;
+      const item = isNetflixId(value) ? netflix?.item?.(value) || expandedItem(value) : cachedSubject(idOf(value))?.item;
+      if (item?.id === value) return clone(item);
+    },
     async detail(value, { refreshPoster = false } = {}) {
       if (stopped) throw failure('夸克影院已停止', 503);
       if (isNetflixId(value)) {

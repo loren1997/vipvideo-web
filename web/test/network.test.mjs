@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import http from 'node:http';
-import { catalogTransportIssue, createCatalogSourceRequest, createQuarkDriveRequest, createQuarkMediaRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
+import { catalogTransportIssue, createCatalogSourceRequest, createPublicSubtitleRequest, createQuarkDriveRequest, createQuarkMediaRequest, createQuarkSubtitleRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
 
 function response(body = '', statusCode = 200, headers = {}) {
   return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers });
@@ -115,6 +115,119 @@ test('catalog DNS retries missing answers only for fixed providers and leaves ot
   code = 'EACCES';
   await assert.rejects(request(url), error => error.cause?.code === code);
   assert.equal(resolutions, 3);
+});
+
+test('subtitle APIs and file hosts recover fake IPs without disclosing search terms, headers or download tickets to DNS', async () => {
+  const urls = [
+    'https://api.subdl.com/api/v2/subtitles/search?film_name=sample', 'https://dl.subdl.com/subtitle/1.zip',
+    'https://api.assrt.net/v1/sub/search?q=sample', 'https://file0.assrt.net/download/123456/sample.srt?signature=fixture',
+    'https://api.opensubtitles.com/api/v1/download', 'https://www.opensubtitles.com/download/fixture/subfile/sample.srt',
+  ];
+  const resolutions = [], connections = [];
+  const request = createQuarkSubtitleRequest({
+    lookup: async () => [{ address: '198.18.2.1', family: 4 }],
+    dohRequest: async (uri, options) => {
+      resolutions.push(uri);
+      assert.deepEqual(options.headers, { accept: 'application/dns-json' });
+      assert.equal(options.body, undefined);
+      return response(JSON.stringify({ Status: 0, Answer: ['10.0.0.1', '8.8.4.4', '8.8.8.8'].map(data => ({ type: 1, data })) }));
+    },
+    httpsRequest: transport(Object.fromEntries(urls.map(url => [url, () => response('ok')])), connections),
+  });
+  for (const url of urls) {
+    const post = url === urls[4];
+    const settings = post ? { method: 'POST', headers: { 'api-key': 'fixture' }, body: '{"file_id":1}' } : {};
+    assert.equal(await readText(await request(url, settings)), 'ok');
+    assert.deepEqual(connections.at(-1).addresses.map(row => row.address), post ? ['8.8.4.4'] : ['8.8.4.4', '8.8.8.8']);
+  }
+  assert.deepEqual(resolutions, urls.map(url => 'https://1.1.1.1/dns-query?name=' + new URL(url).hostname + '&type=A'));
+  assert.deepEqual(connections.map(row => row.url), urls);
+  assert.equal(connections[4].options.headers['api-key'], 'fixture');
+});
+
+test('subtitle requests forbid redirects, unlisted hosts, nonstandard HTTPS and nonpublic DNS fallback', async () => {
+  const connections = [], resolutions = [];
+  const url = 'https://api.subdl.com/api/v2/subtitles/search';
+  const request = createQuarkSubtitleRequest({
+    lookup: async host => [{ address: host === 'api.subdl.com' ? '8.8.8.8' : '198.18.1.1', family: 4 }],
+    dohRequest: async uri => {
+      resolutions.push(uri);
+      return response('{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}');
+    },
+    httpsRequest: transport({ [url]: () => response('', 302, { location: 'https://dl.subdl.com/' }) }, connections),
+  });
+  for (const target of ['http://api.assrt.net/', 'https://api.subdl.com:8443/', 'https://file1.assrt.net/', 'https://www.opensubtitles.com.invalid/']) {
+    await assert.rejects(request(target), { status: 400 });
+  }
+  await assert.rejects(request(url, { followRedirects: true }), /不允许重定向/);
+  assert.equal(resolutions.length, 0);
+  await assert.rejects(request('https://dl.subdl.com/'), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE', status: 403 });
+  assert.equal(resolutions.length, 1);
+  assert.equal(connections.length, 1);
+});
+
+test('anonymous subtitle requests recover only fixed hosts and discard caller credentials, methods and bodies', async () => {
+  const urls = [
+    'https://v3-cinemeta.strem.io/meta/movie/tt1234567.json',
+    'https://opensubtitles-v3.strem.io/subtitles/movie/tt1234567.json',
+    'https://subs5.strem.io/fixture.srt',
+  ];
+  const connections = [], resolutions = [], timeouts = [];
+  const request = createPublicSubtitleRequest({
+    lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    dohRequest: async (uri, options) => {
+      resolutions.push(uri);
+      assert.deepEqual(options.headers, { accept: 'application/dns-json' });
+      assert.equal(options.body, undefined);
+      return response('{"Status":0,"Answer":[{"type":1,"data":"10.0.0.1"},{"type":1,"data":"8.8.4.4"}]}');
+    },
+    httpsRequest: transport(Object.fromEntries(urls.map(url => [url, () => Object.assign(response('ok'), {
+      setTimeout: ms => timeouts.push(ms),
+    })])), connections),
+  });
+  const signal = new AbortController().signal;
+  for (const url of urls) {
+    const result = await request(url, {
+      signal, timeout: 2876, method: 'POST', body: 'private',
+      headers: { Authorization: 'private', Cookie: 'private', 'api-key': 'private', 'user-agent': 'private', accept: 'private' },
+    });
+    assert.equal(await readText(result), 'ok');
+    const { options, addresses, body } = connections.at(-1);
+    assert.deepEqual(addresses, [{ address: '8.8.4.4', family: 4 }]);
+    assert.equal(options.signal, signal);
+    assert.equal(options.method, 'GET');
+    assert.equal(body, undefined);
+    assert.deepEqual(options.headers, {
+      'accept-encoding': 'identity', 'user-agent': 'VipVideo v1.0',
+      accept: url === urls[2] ? 'text/plain, application/x-subrip, application/octet-stream' : 'application/json',
+    });
+  }
+  assert.deepEqual(timeouts, [2876, 2876, 2876]);
+  assert.deepEqual(resolutions, urls.map(url => 'https://1.1.1.1/dns-query?name=' + new URL(url).hostname + '&type=A'));
+});
+
+test('anonymous subtitle requests isolate keyed providers, refuse redirects and fail closed on reserved DNS answers', async () => {
+  const connections = [], resolutions = [];
+  const url = 'https://v3-cinemeta.strem.io/';
+  const request = createPublicSubtitleRequest({
+    lookup: async host => [{ address: host === 'v3-cinemeta.strem.io' ? '8.8.8.8' : '198.18.1.1', family: 4 }],
+    dohRequest: async uri => {
+      resolutions.push(uri);
+      return response('{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}');
+    },
+    httpsRequest: transport({ [url]: () => response('', 302, { location: 'https://subs5.strem.io/' }) }, connections),
+  });
+  for (const target of ['http://v3-cinemeta.strem.io/', 'https://subs5.strem.io:8443/', 'https://subs4.strem.io/',
+    'https://opensubtitles-v3.strem.io.invalid/', 'https://api.opensubtitles.com/', 'https://user@subs5.strem.io/']) {
+    await assert.rejects(request(target), { status: 400 });
+  }
+  const keyed = createQuarkSubtitleRequest({ lookup: async () => assert.fail('anonymous host reached keyed transport') });
+  await assert.rejects(keyed(url), { status: 400 });
+  await assert.rejects(request(url, { followRedirects: true }), /不允许重定向/);
+  assert.equal(resolutions.length, 0);
+  await assert.rejects(request('https://subs5.strem.io/'), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE', status: 403 });
+  assert.equal(resolutions.length, 1);
+  assert.equal(connections.length, 1);
 });
 
 test('Quark Drive reads recover a public API address without sending credentials to DNS or following redirects', async () => {

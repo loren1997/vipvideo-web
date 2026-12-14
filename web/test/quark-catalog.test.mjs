@@ -143,6 +143,7 @@ test('Netflix routes supported-market pages, posters and namespaced details to t
   const netflix = {
     async browse(options) { reads.push(options); return { items: [item], hasMore: true, coverageRegions: ['JP', 'US'] }; },
     poster(value) { assert.equal(value, id); return poster; },
+    item(value) { assert.equal(value, id); return item; },
     async detail(value) { assert.equal(value, id); return item; },
   };
   const { catalog, calls } = fixture(undefined, { netflix });
@@ -153,6 +154,7 @@ test('Netflix routes supported-market pages, posters and namespaced details to t
   assert.equal(result.hasMore, true);
   assert.deepEqual(reads, [{ category: 'movie', genre: '', year: '', country: '日本', platform: 'netflix', sort: 'release', page: 26, language: 'all' }]);
   assert.equal(catalog.poster(id), poster);
+  assert.deepEqual(catalog.cachedTitle(id), item);
   assert.deepEqual(await catalog.detail(id), item);
   await assert.rejects(catalog.detail('tmdb:movie:../11'), { status: 400 });
   await assert.rejects(catalog.browse({ page: 26 }), { status: 400 });
@@ -1053,6 +1055,11 @@ test('stale detail uses trusted prior metadata on a transient failure and never 
   assert.equal((await catalog.detail('123456')).releaseDate, '2025-01-02');
   time += 6 * HOUR + 1;
   fail = true;
+  const local = catalog.cachedTitle('123456');
+  assert.ok(local.aliases.includes('Sea Breeze'));
+  local.title = 'changed';
+  assert.equal(catalog.cachedTitle('123456').title, '海风来信');
+  assert.equal(catalog.cachedTitle('999999'), undefined);
   const cached = await catalog.detail('123456');
   assert.equal(cached.title, '海风来信');
   assert.equal(cached.stale, true);

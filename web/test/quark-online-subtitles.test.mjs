@@ -87,6 +87,45 @@ test('title fallback requires a matching type, normalized title or alias, and pr
   assert.equal(f.requests.at(-1).url.hostname, 'dl.subdl.com');
 });
 
+test('catalogue release years participate in movie matching and the lookup cache without guessing adjacent years', async () => {
+  const f = fixture(url => url.hostname === 'api.subdl.com'
+    ? response(url, { results: [{ name: 'The Furious', original_name: '火遮眼', type: 'movie', year: 2025 }], subtitles: [pack([file('The.Furious.2025.srt')])] })
+    : response(url, SRT));
+  const movie = { title: '火遮眼', year: '2026', releaseName: 'The.Furious.2026.WEB-DL.mkv' };
+  assert.equal((await f.lookup(movie, { apiKey: KEY })).status, 'ambiguous');
+  assert.equal((await f.lookup({ ...movie, years: ['2026', '2025'] }, { apiKey: KEY })).status, 'found');
+  assert.equal((await f.lookup(movie, { apiKey: KEY })).status, 'ambiguous');
+  assert.equal(f.requests.filter(row => row.url.hostname === 'dl.subdl.com').length, 1);
+});
+
+test('an incompatible localized pack still allows a strict original-title lookup of a remake', async () => {
+  const movie = { name: 'Resident Evil', original_name: '生化危机: 爆发夜', type: 'movie', year: 2026 };
+  const f = fixture(url => {
+    if (url.hostname === 'dl.subdl.com') return response(url, SRT);
+    const english = url.searchParams.get('film_name') === 'Resident Evil';
+    return response(url, { results: [movie], subtitles: [pack(english ? [
+      file('Resident.Evil.2002.1080p.WEB-DL.srt'),
+      file('Resident.Evil.2026.1080p.WEB-DL.srt', { url: '/subtitle/upload1/remake', file_n_id: 'remake' }),
+    ] : [file('Resident.Evil.2026.BluRay.srt')])] });
+  });
+  const info = { title: '生化危机：爆发夜', aliases: ['Resident Evil'], year: '2026', releaseName: 'Resident.Evil.2026.2160p.WEB-DL.PrivateGroup.mkv' };
+  assert.equal((await f.lookup(info, { apiKey: KEY, includeCandidates: true })).status, 'found');
+  assert.deepEqual(f.requests.map(row => row.url.searchParams.get('film_name')), [info.title, 'Resident Evil', null]);
+  assert.equal(f.requests[2].url.pathname, '/subtitle/upload1/remake');
+  assert.ok(f.requests.every(row => !row.url.href.includes('PrivateGroup')));
+});
+
+test('movie file-year evidence rejects a conflicting title year, not a resolution or a numeric film title', async () => {
+  const f = fixture(url => url.hostname === 'api.subdl.com'
+    ? response(url, { results: [{ name: '1917', type: 'movie', year: 2019 }], subtitles: [pack([
+      file('1917 (2002).srt'),
+      file('1917.1920x1080.srt', { url: '/subtitle/upload1/hd', file_n_id: 'hd' }),
+    ])] }) : response(url, SRT));
+  const result = await f.lookup({ title: '1917', year: '2019' }, { apiKey: KEY });
+  assert.equal(result.status, 'found');
+  assert.equal(f.requests.at(-1).url.pathname, '/subtitle/upload1/hd');
+});
+
 test('a single proven title and year later in the results triggers one exact re-query', async () => {
   const f = fixture(url => {
     if (url.hostname === 'dl.subdl.com') return response(url, SRT);

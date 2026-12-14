@@ -174,11 +174,14 @@ test('cloud subtitles obey hidden categories and bounded text responses', async 
 });
 
 test('online subtitles accept only a registered asset request and return bounded same-origin text', async t => {
+  const alternate = { id: '6'.repeat(32), provider: 'stremio', language: 'zh-Hans', label: 'WEB-DL' };
   const path = '/api/quark/subtitles/auto', content = '1\n00:00:01,000 --> 00:00:02,000\n中文字幕\n', calls = [];
   const quark = { onlineSubtitle: async (id, { valid, visible, signal }) => {
     valid(); visible(id === 'hidden' ? 'adult' : 'movie');
     assert.equal(signal.aborted, false); calls.push(id);
     if (id === 'missing') return { status: 'missing', message: 'private upstream detail' };
+    if (id === 'public') return { status: 'found', subtitle: { name: 'zh.srt', type: 'srt', content },
+      candidates: [{ ...alternate, url: 'https://private.example', token: 'private' }, { ...alternate, provider: 'unknown' }] };
     return { status: 'found', url: 'https://subtitles.example/private', subtitle: { name: '在线字幕.srt', type: 'srt',
       content: id === 'big' ? '字'.repeat(2 * 1024 * 1024) : content, token: 'private' } };
   } };
@@ -195,7 +198,9 @@ test('online subtitles accept only a registered asset request and return bounded
   assert.deepEqual(await found.json(), { status: 'found', subtitle: { name: '在线字幕.srt', type: 'srt', content } });
   assert.deepEqual(await (await call(path, { assetId: 'missing' }, cookie)).json(), { status: 'missing' });
   assert.deepEqual(await (await call(path, { assetId: 'big' }, cookie)).json(), { status: 'unavailable' });
-  assert.deepEqual(calls, ['asset', 'missing', 'big']);
+  assert.deepEqual(await (await call(path, { assetId: 'public' }, cookie)).json(),
+    { status: 'found', subtitle: { name: 'zh.srt', type: 'srt', content }, candidates: [alternate] });
+  assert.deepEqual(calls, ['asset', 'missing', 'big', 'public']);
 });
 
 test('online subtitles cannot finish after the household session is revoked', async t => {

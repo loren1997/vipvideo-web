@@ -121,6 +121,7 @@ const refreshedSubtitleChoices = [
   { ...onlineSubtitleChoices[1], id: 'd'.repeat(32) },
 ];
 const duplicateSubtitleChoices = [...refreshedSubtitleChoices, { ...onlineSubtitleChoices[1], id: 'e'.repeat(32) }];
+const publicSubtitleChoice = { ...onlineSubtitleChoices[1], provider: 'stremio' };
 const subtitleFixtures = {
   srt: '1\n00:00:00,000 --> 00:00:04,000\n开头字幕\n\n2\n00:00:05,000 --> 00:00:10,000\n续播字幕\n\n3\n00:00:20,000 --> 00:00:25,000\n末段字幕\n',
   vtt: 'WEBVTT\n\nNOTE 备注不应显示\n00:00.000 --> 00:03.000\n这不是字幕\n\n00:00.000 --> 00:04.000\nVTT 第一行\n第二行\n',
@@ -383,6 +384,10 @@ try {
           const mode = automaticSubtitleFixture;
           if (mode === 'held') await new Promise(ok => { releaseAutomaticSubtitle = ok; });
           if (mode === 'candidates') return route.fulfill({ json: { status: 'ambiguous', candidates: onlineSubtitleChoices } });
+          if (mode === 'expired-found') return route.fulfill({ json: {
+            status: 'found', subtitle: { name: '在线简体.srt', type: 'srt', content: subtitleFixtures.srt.replace('开头字幕', '在线简体字幕') },
+            candidates: [{ ...publicSubtitleChoice, id: expiredSubtitleMatches++ ? refreshedSubtitleChoices[1].id : publicSubtitleChoice.id }],
+          } });
           if (mode.startsWith('expired-')) {
             const initial = mode === 'expired-original-duplicate' ? [...onlineSubtitleChoices, duplicateSubtitleChoices.at(-1)] : onlineSubtitleChoices;
             const refreshed = mode === 'expired-duplicate' ? duplicateSubtitleChoices : refreshedSubtitleChoices;
@@ -1601,8 +1606,23 @@ try {
       assert.equal(quarkCount('/api/quark/subtitles/choose'), beforeOriginal + 1, '原来同名的候选即使刷新后只剩一个也不自动选择');
       assert.equal(await originals.track.count(), 0);
 
+      expiredSubtitleMatches = 0;
+      const beforePublic = quarkCount('/api/quark/subtitles/choose'), found = await start('expired-found');
+      const main = subtitleChoice(found.panel, '在线简体.srt（在线字幕）');
+      const alternative = subtitleChoice(found.panel, `OpenSubtitles（公开） · 简体 · ${publicSubtitleChoice.label}`);
+      await until(() => found.track.evaluate(el => el.track.mode === 'showing' && el.track.cues?.[0]?.text === '在线简体字幕'), '自动应用在线字幕并保留备选版本');
+      assert.equal(await main.getAttribute('aria-pressed'), 'true');
+      await alternative.click();
+      await until(() => found.track.evaluate(el => el.track.mode === 'showing' && el.track.cues?.[0]?.text === '在线候选简体字幕'), '公开备选过期后即使刷新也返回默认字幕，仍按手选版本加载');
+      assert.equal(await alternative.getAttribute('aria-pressed'), 'true');
+      await main.click();
+      await until(() => found.track.evaluate(el => el.track.mode === 'showing' && el.track.cues?.[0]?.text === '在线简体字幕'), '手选后仍能切回自动匹配的字幕');
+      assert.deepEqual(quarkRequests.filter(entry => entry.path === '/api/quark/subtitles/choose').slice(beforePublic).map(entry => entry.body.candidateId),
+        [publicSubtitleChoice.id, refreshedSubtitleChoices[1].id], '公开备选过期只重试一次，切回原字幕无需再次下载');
+
       const { page: settings } = await open({ hash: '#settings' });
       await openSettingsSection(settings, '夸克网盘');
+      await settings.getByText(/OpenSubtitles（公开）作为备用源.*公开片名或 IMDb 编号/).waitFor();
       const key = settings.getByLabel('SubDL API Key', { exact: true });
       const assrt = settings.getByLabel('ASSRT Token', { exact: true });
       const openSubtitles = settings.getByLabel('OpenSubtitles API Key', { exact: true });
@@ -1628,7 +1648,7 @@ try {
       assert.equal(lastSettingsSave().body.subtitleApiKey, '');
       assert.equal(Object.hasOwn(lastSettingsSave().body, 'assrtApiKey'), false);
       assert.equal(Object.hasOwn(lastSettingsSave().body, 'openSubtitlesApiKey'), false);
-      console.log('PASS 夸克自动字幕优先简体目录、失败时在线补查、唯一无语种目录回退、手动选择保留，资源设置支持三个在线字幕源');
+      console.log('PASS 夸克自动字幕优先简体目录、失败时在线补查、唯一无语种目录回退、手动选择保留、公开备选过期续选和切回，资源设置说明公开备用源');
     });
   }
 

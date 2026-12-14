@@ -407,6 +407,42 @@ test('legacy movie metadata and encrypted credentials allow online subtitle sour
   assert.equal(cleared.subtitleProviderConfigured, true);
 });
 
+test('saved catalog movie falls back to public subtitles with no API key and keeps alternate versions scoped to its session', async t => {
+  const owner = '3'.repeat(64), calls = [];
+  const movie = { ...detail, title: '生化危机：爆发夜', type: 'movie', source: 'quark-library', id: '1234567' };
+  const { service, state, connect, save } = await fixture(t, {
+    subtitleMetadata: async id => ({ ...movie, id, originalTitle: 'Resident Evil' }),
+    onlineSubtitleLookup: async info => { calls.push(info.aliases); return { status: 'unavailable' }; },
+    publicSubtitleLookup: async (info, access) => {
+      calls.push([info.catalogTitle, info.year, info.releaseName, Object.keys(access).sort()]);
+      return { status: 'found', subtitle: { name: '简体.srt', type: 'srt', content: SRT }, candidates: [
+        { label: '2160p.WEB-DL', language: 'zh-Hant', load: async access => {
+          calls.push(Object.keys(access));
+          return { status: 'found', subtitle: { name: '繁体.srt', type: 'srt', content: SRT } };
+        } },
+      ] };
+    },
+  });
+  await connect();
+  state.source = [sourceVideo('resident', '生化危机 爆发夜.2026.2160p.WEB-DL.mkv')];
+  const { assetId } = await save(movie);
+  assert.deepEqual(await service.onlineSubtitle(assetId, { owner }), { status: 'unconfigured' });
+  assert.equal(calls.length, 0);
+  await service.configure({ subtitleApiKey: 'synthetic-subdl-key' });
+  const result = await service.onlineSubtitle(assetId, { owner });
+  assert.equal(result.status, 'found');
+  assert.equal(result.subtitle.name, '简体.srt');
+  assert.deepEqual(calls, [['Resident Evil', movie.title], ['Resident Evil', '2026', state.source[0].file_name, ['includeCandidates', 'signal']]]);
+  const [other] = result.candidates;
+  assert.equal(other.provider, 'stremio');
+  assert.match(other.id, /^[a-f0-9]{32}$/);
+  assert.equal((await service.chooseOnlineSubtitle(assetId, other.id, { owner: '5'.repeat(64) })).status, 'expired');
+  assert.equal((await service.chooseOnlineSubtitle(assetId, other.id, { owner })).subtitle.name, '繁体.srt');
+  assert.deepEqual(calls.at(-1), ['signal']);
+  await service.configure({ subtitleApiKey: '' });
+  assert.equal((await service.chooseOnlineSubtitle(assetId, other.id, { owner })).status, 'expired');
+});
+
 test('verified subtitle choices are bound to the current session, registered asset and expiry', async t => {
   const owner = '1'.repeat(64), anotherOwner = '2'.repeat(64), key = 'a'.repeat(32);
   const { service, state, connect, save, metadata } = await fixture(t, {

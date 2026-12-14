@@ -232,6 +232,17 @@ const CATALOG_DNS_HOSTS = new Set([
   'api.themoviedb.org', 'files.tmdb.org', 'image.tmdb.org',
 ]);
 const QUARK_DRIVE_HOSTS = new Set(['drive.quark.cn', 'drive-h.quark.cn']);
+// Keep API and download origins fixed even when the file URL comes from a provider.
+const QUARK_SUBTITLE_HOSTS = new Set([
+  'api.subdl.com', 'dl.subdl.com', 'api.assrt.net', 'file0.assrt.net',
+  'api.opensubtitles.com', 'www.opensubtitles.com',
+]);
+// Anonymous sources never share the hosts or credentials of the keyed APIs.
+const PUBLIC_SUBTITLE_ACCEPT = new Map([
+  ['v3-cinemeta.strem.io', 'application/json'],
+  ['opensubtitles-v3.strem.io', 'application/json'],
+  ['subs5.strem.io', 'text/plain, application/x-subrip, application/octet-stream'],
+]);
 // Only built-in HTTPS search and discovery services may use the resolver.
 // Discovered APIs, arbitrary article URLs and the local sidecar are not added.
 const QUARK_SEARCH_HOSTS = new Set([
@@ -315,6 +326,34 @@ export const requestCatalogSource = createCatalogSourceRequest();
 export function createQuarkSearchSourceRequest(options) {
   return createPublicDnsRequest((hostname, { standardHttps }) => standardHttps && QUARK_SEARCH_HOSTS.has(hostname), options, { retryDns: true });
 }
+
+export function createQuarkSubtitleRequest(options) {
+  const request = createPublicDnsRequest(hostname => QUARK_SUBTITLE_HOSTS.has(hostname), options, { retryDns: true });
+  return async (value, settings) => {
+    const url = validateUrl(value);
+    if (url.protocol !== 'https:' || url.port || !QUARK_SUBTITLE_HOSTS.has(url.hostname)) {
+      throw failure('在线字幕请求目标无效', 400);
+    }
+    return request(url.href, { ...settings, followRedirects: false, addressFallback: true });
+  };
+}
+
+export const requestQuarkSubtitle = createQuarkSubtitleRequest();
+
+export function createPublicSubtitleRequest(options) {
+  const request = createPublicDnsRequest(hostname => PUBLIC_SUBTITLE_ACCEPT.has(hostname), options, { retryDns: true });
+  return async (value, { timeout, signal } = {}) => {
+    const url = validateUrl(value);
+    const accept = PUBLIC_SUBTITLE_ACCEPT.get(url.hostname);
+    if (url.protocol !== 'https:' || url.port || !accept) throw failure('公共字幕请求目标无效', 400);
+    return request(url.href, {
+      method: 'GET', headers: { accept, 'user-agent': 'VipVideo v1.0' },
+      timeout, signal, followRedirects: false, addressFallback: true,
+    });
+  };
+}
+
+export const requestPublicSubtitle = createPublicSubtitleRequest();
 
 export function createQuarkDriveRequest(options) {
   const request = createPublicDnsRequest(hostname => QUARK_DRIVE_HOSTS.has(hostname), options, { retryDns: true });

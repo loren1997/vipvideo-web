@@ -2024,7 +2024,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
   state.candidates ??= [];
   state.bitmapTracks ??= [];
   if (state.selected.startsWith('bitmap:') && current.bitmapSubtitle === undefined) state.selected = '';
-  const providers = { assrt: 'ASSRT', subdl: 'SubDL', opensubtitles: 'OpenSubtitles' };
+  const providers = { assrt: 'ASSRT', subdl: 'SubDL', opensubtitles: 'OpenSubtitles', stremio: 'OpenSubtitles（公开）' };
   const languages = { 'zh-Hans': '简体', 'zh-Hant': '繁体', zh: '中文' };
   current.subtitleState = state; if (current.quarkState && assetId) current.quarkState.subtitle = state;
   const panel = node(transport ? 'section' : 'details', undefined, 'player-subtitles'); current.subtitlePanel = panel;
@@ -2148,9 +2148,9 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
     if (toggle) toggle.textContent = state.candidates.length && !state.selected ? `字幕（${state.candidates.length}）` : '字幕';
     drawAutomatic();
   };
-  const request = async (url, { json = false, body, signal, selecting = false } = {}) => {
+  const request = async (url, { json = false, body, signal, selecting = false, timeoutMs = body ? 45000 : 15000 } = {}) => {
     const controller = new AbortController(), abort = () => controller.abort();
-    const timer = setTimeout(abort, body ? 45000 : 15000);
+    const timer = setTimeout(abort, timeoutMs);
     if (selecting) { current.subtitleRead?.abort(); current.subtitleRead = controller; }
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -2174,11 +2174,11 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
     if (typeof item?.name !== 'string' || !item.name.trim() || !['srt', 'vtt', 'ass'].includes(item.type) || typeof item.content !== 'string') throw new Error('在线字幕暂时无法读取，可重新匹配。');
     return { name: item.name, cues: subtitleCues(item.content, item.type) };
   };
-  const onlineCandidates = result => result?.status === 'ambiguous' && Array.isArray(result.candidates)
+  const onlineCandidates = result => ['found', 'ambiguous'].includes(result?.status) && Array.isArray(result.candidates)
     ? [...new Map(result.candidates.slice(0, 12).filter(item => item && /^[a-f0-9]{32}$/.test(item.id) &&
       typeof item.label === 'string' && item.label.trim() && Object.hasOwn(providers, item.provider) && Object.hasOwn(languages, item.language))
       .map(item => [item.id, { id: item.id, label: item.label.trim().slice(0, 240), provider: providers[item.provider], language: languages[item.language] }])).values()] : [];
-  const lookupOnline = options => request('/api/quark/subtitles/auto', { ...options, json: true, body: { assetId } });
+  const lookupOnline = options => request('/api/quark/subtitles/auto', { ...options, json: true, body: { assetId }, timeoutMs: 65000 });
   const chooseOnline = candidateId => request('/api/quark/subtitles/choose', { json: true, body: { assetId, candidateId }, selecting: true });
   async function loadBitmapTracks() {
     const version = choiceVersion;
@@ -2310,11 +2310,12 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       try {
         result = await lookupOnline({ signal });
         if (!stillMatching()) return;
+        state.candidates = onlineCandidates(result);
         if (result?.status === 'found') {
           const entry = onlineDocument(result.subtitle);
           if (apply('online', entry.name, entry.cues)) return;
         }
-        if (result?.status === 'ambiguous') { state.candidates = onlineCandidates(result); draw(); }
+        if (result?.status === 'ambiguous') draw();
       } catch { /* 在线匹配失败时仍可使用目录字幕。 */ }
       if (await loadDirectory(regular.length === 1 && !regular[0].language ? regular[0] : null) || !stillMatching()) return;
       switch (result?.status) {
@@ -3780,7 +3781,7 @@ function quarkSettingsPanel(stamp) {
   const dailyLabel = node('label', '每日最多转存次数'), dailyTransfers = node('input'); dailyTransfers.type = 'number'; dailyTransfers.min = '1'; dailyTransfers.max = '100'; dailyTransfers.step = '1'; dailyTransfers.required = true; dailyTransfers.value = '100'; dailyTransfers.setAttribute('aria-label', '每日最多转存次数'); dailyLabel.append(dailyTransfers); fields.append(dailyLabel);
   const searchLabel = node('label', '资源搜索接口（可选）'), search = node('input'); search.type = 'url'; search.placeholder = 'https://…'; search.setAttribute('aria-label', '夸克资源搜索接口'); searchLabel.append(search); fields.append(searchLabel);
   const cookieLabel = node('label', '官方网页登录 Cookie'), cookie = node('input'); cookie.type = 'password'; cookie.autocomplete = 'off'; cookie.placeholder = '留空保留已连接账号'; cookie.setAttribute('aria-label', '夸克账号 Cookie'); cookieLabel.append(cookie); fields.append(cookieLabel);
-  const subtitleHelp = node('p', '配置任一字幕源后即可在线查找，多源会依次尝试。', 'muted');
+  const subtitleHelp = node('p', '配置任一字幕源即可启用在线字幕，多个来源会依次尝试。片库电影还会使用 OpenSubtitles（公开）作为备用源，仅向该源提供公开片名或 IMDb 编号。', 'muted');
   const subtitleFields = [
     ['ASSRT Token', 'assrtApiKey', 'assrtSubtitleProviderConfigured', 'https://secure.assrt.net/usercp.php'],
     ['SubDL API Key', 'subtitleApiKey', 'subtitleProviderConfigured', 'https://subdl.com/panel/api'],

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { request as networkRequest, readBuffer, readText } from './network.mjs';
+import { requestQuarkSubtitle as networkRequest, readBuffer, readText } from './network.mjs';
 
 const SEARCH = 'https://api.subdl.com/api/v2/subtitles/search';
 const DOWNLOAD = 'https://dl.subdl.com';
@@ -15,6 +15,7 @@ const coordinate = (value, max) => /^\d{1,3}$/.test(String(value ?? '')) && Numb
 const languageOf = value => /^(?:zh-hans|zh-cn|chs)$/i.test(String(value ?? '')) ? 'zh-hans'
   : /^(?:zh-hant|zh-tw|cht)$/i.test(String(value ?? '')) ? 'zh-hant' : '';
 const subtitleType = value => clean(value).replace(/^\./, '').toLowerCase();
+const filmYear = value => /^(?:18|19|20)\d{2}$/.test(String(value ?? '')) ? String(value) : '';
 
 export function filenameEpisode(value) {
   const name = clean(value).normalize('NFKC');
@@ -83,12 +84,24 @@ export function decodeSubtitle(bytes, type) {
   return content;
 }
 
+// A pack for a remake can contain files for an older film of the same name.
+// Only treat a year as evidence when it follows a complete known movie title.
+export function conflictingReleaseYear(label, titles, years) {
+  const value = clean(label).normalize('NFKC');
+  for (const match of value.matchAll(/[ ._(\[-]((?:18|19|20)\d{2})(?=$|[ ._)\]-])/g)) {
+    if (titles.has(subtitleTitleKey(value.slice(0, match.index)))) return !years.has(match[1]);
+  }
+  return false;
+}
+
 function selectCandidate(data, match, lookup) {
   if (!Array.isArray(data?.results) || !Array.isArray(data?.subtitles)) throw new Error('Invalid subtitle search response');
   if (!data.results.length) return { status: 'missing' };
   // SubDL associates the top-level subtitle rows with the first title in the response.
   const matches = data.results.filter(match);
   if (matches.length !== 1 || matches[0] !== data.results[0]) return { status: 'ambiguous', alternate: matches.length === 1 ? matches[0] : undefined };
+  const years = new Set([...lookup.years, filmYear(matches[0].year)].filter(Boolean));
+  const titles = new Set([...lookup.titleKeys, subtitleTitleKey(matches[0].name), subtitleTitleKey(matches[0].original_name)].filter(Boolean));
   const candidates = new Map();
   for (const subtitle of data.subtitles) {
     for (const file of Array.isArray(subtitle?.unpack_files) ? subtitle.unpack_files : []) {
@@ -100,7 +113,9 @@ function selectCandidate(data, match, lookup) {
           file.size !== undefined && (!Number.isSafeInteger(Number(file.size)) || Number(file.size) < 1 || Number(file.size) > MAX_SUBTITLE)) continue;
       const url = downloadUrl(file, subtitle);
       if (!url) continue;
-      const rank = releaseRank(lookup.release, [file.name, file.release_name, subtitle.release_name]);
+      const labels = [file.name, file.release_name, subtitle.release_name];
+      if (!lookup.series && years.size && labels.some(label => conflictingReleaseYear(label, titles, years))) continue;
+      const rank = releaseRank(lookup.release, labels);
       if (rank >= 0) candidates.set(url, { url, type, language, rank, label: clean(file.release_name) || clean(subtitle.release_name) || clean(file.name) });
     }
   }
@@ -171,15 +186,15 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     const titles = [...new Map([info.title, ...(Array.isArray(info.aliases) ? info.aliases.slice(0, 6) : [])]
       .map(clean).filter(value => value.length >= 2 && subtitleTitleKey(value)).map(value => [subtitleTitleKey(value), value])).values()];
     const titleKeys = new Set(titles.map(subtitleTitleKey));
-    const year = /^\d{4}$/.test(String(info.year ?? '')) ? String(info.year) : '';
     const tmdb = tmdbId(info.tmdbId), imdb = imdbId(info.imdbId), series = info.series === true, type = series ? 'tv' : 'movie';
+    const years = [...new Set([info.year, ...(!series && Array.isArray(info.years) ? info.years.slice(0, 3) : [])].map(filmYear).filter(Boolean))];
     const episodeLabel = series ? filenameEpisode(info.releaseName) : undefined;
     const season = coordinate(info.season, 99) ?? episodeLabel?.season;
     const episode = coordinate(info.episode, 999) ?? episodeLabel?.episode;
     if (series && (!season || !episode || episodeLabel === null || episodeLabel && (episodeLabel.season !== season || episodeLabel.episode !== episode))) return { status: 'ambiguous' };
-    if (!tmdb && !imdb && (!titles.length || !year)) return { status: 'ambiguous' };
+    if (!tmdb && !imdb && (!titles.length || !years.length)) return { status: 'ambiguous' };
     const release = releaseOf(info.releaseName);
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, year, type, season, episode, release.key, includeCandidates]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, years, type, season, episode, release.key, includeCandidates]);
     const stored = cache.get(cacheKey);
     if (stored && stored.until > now()) return structuredClone(stored.result);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
@@ -189,15 +204,15 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
       (!imdb || !imdbId(row.imdb_id) || imdbId(row.imdb_id) === imdb);
     if (tmdb) calls.push({ params: { tmdb_id: tmdb }, match: row => consistent(row) && tmdbId(row.tmdb_id) === tmdb });
     if (imdb) calls.push({ params: { imdb_id: imdb }, match: row => consistent(row) && imdbId(row.imdb_id) === imdb });
-    if (year) {
+    if (years.length) {
       for (const title of titles.slice(0, 2)) calls.push({ params: { film_name: title },
         match: row => consistent(row) && (tmdb && tmdbId(row.tmdb_id) === tmdb || imdb && imdbId(row.imdb_id) === imdb ||
-          String(row.year ?? '') === year && [row.name, row.original_name].some(value => titleKeys.has(subtitleTitleKey(value)))) });
+          years.includes(filmYear(row.year)) && [row.name, row.original_name].some(value => titleKeys.has(subtitleTitleKey(value)))) });
     }
 
     const timeout = AbortSignal.timeout(10000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const identify = { series, season, episode, release };
+    const identify = { series, season, episode, release, years, titleKeys };
     const search = params => {
       const url = SEARCH + '?' + new URLSearchParams({ ...params, type, languages: LANGUAGES, ...(series ? { season, episode } : {}) });
       return get(url, { authorization: 'Bearer ' + key, accept: 'application/json' }, requestSignal,
@@ -222,7 +237,9 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
         if (chosen.status === 'ambiguous') {
           result = { status: 'ambiguous' };
           if (chosen.choices?.length) choices ??= chosen.choices;
-          if (chosen.matched && !calls.slice(index + 1).some(call => call.params.tmdb_id || call.params.imdb_id)) break;
+          // A matching movie with no compatible files may have another pack
+          // under its original title. Keep a real tie for manual selection.
+          if (chosen.matched && (series || chosen.choices?.length) && !calls.slice(index + 1).some(call => call.params.tmdb_id || call.params.imdb_id)) break;
         }
         if (chosen.status !== 'candidate') continue;
         const downloaded = await download(chosen, requestSignal);
