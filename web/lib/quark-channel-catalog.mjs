@@ -34,19 +34,28 @@ export function createQuarkChannelCatalog({ store, now = Date.now } = {}) {
       if (Buffer.byteLength(saved) > MAX_BYTES) throw new Error('频道元数据过大');
       const loaded = JSON.parse(saved);
       if (loaded.version !== 1 || !Array.isArray(loaded.entries) || loaded.entries.length > MAX_CHANNELS) throw new Error('频道元数据无效');
-      const seen = new Set(), entries = [];
+      const previous = new Map();
       for (const entry of loaded.entries) {
-        if (!entry || !allowed(entry.name) || seen.has(entry.name.toLowerCase()) || typeof entry.active !== 'boolean'
+        if (!entry || !allowed(entry.name) || previous.has(entry.name.toLowerCase()) || typeof entry.active !== 'boolean'
           || !Number.isInteger(entry.failures) || entry.failures < 0 || entry.failures > 9
           || !Number.isFinite(entry.checked) || entry.checked < 0 || !Number.isFinite(entry.due) || entry.due < 0
           || !['', 'unreadable', 'no-quark', 'request-failed'].includes(entry.reason)) throw new Error('频道元数据无效');
-        seen.add(entry.name.toLowerCase());
-        entries.push({ name: entry.name, active: entry.active, failures: entry.failures, checked: Math.min(start, entry.checked), due: Math.min(start + DAY, entry.due), reason: entry.reason });
+        previous.set(entry.name.toLowerCase(), { name: entry.name, active: entry.active, failures: entry.failures, checked: Math.min(start, entry.checked), due: Math.min(start + DAY, entry.due), reason: entry.reason });
       }
-      for (const name of DEFAULT_QUARK_TELEGRAM_CHANNELS) if (allowed(name) && !seen.has(name.toLowerCase()) && entries.length < MAX_CHANNELS) entries.push(fresh(name));
+      // A saved directory can already contain a new default as an unchecked
+      // candidate. Promote it immediately but respect prior failed checks.
+      const next = Number.isInteger(loaded.cursor) ? loaded.entries[loaded.cursor]?.name.toLowerCase() : undefined;
+      const entries = state.entries.map(seed => {
+        const key = seed.name.toLowerCase(), old = previous.get(key);
+        previous.delete(key);
+        return old && (old.active || old.checked || old.failures || old.reason) ? { ...old, name: seed.name } : seed;
+      });
+      const extras = [...previous.values()];
+      if (entries.length + extras.length > MAX_CHANNELS) extras.sort((a, b) => Number(b.active) - Number(a.active));
+      entries.push(...extras.slice(0, MAX_CHANNELS - entries.length));
       state = { version: 1, updated: Number.isFinite(loaded.updated) ? Math.max(0, Math.min(start, loaded.updated)) : 0,
         refresh: Number.isFinite(loaded.refresh) ? Math.max(0, Math.min(start + DAY, loaded.refresh)) : 0,
-        cursor: Number.isInteger(loaded.cursor) && loaded.cursor >= 0 ? loaded.cursor % Math.max(1, entries.length) : 0,
+        cursor: Math.max(0, entries.findIndex(entry => entry.name.toLowerCase() === next)),
         error: ['', 'directory-failed'].includes(loaded.error) ? loaded.error : '', entries };
     } catch { state.error = 'metadata-invalid'; }
   }

@@ -23,6 +23,30 @@ test('catalogue starts with the verified seed list and does not need a service o
   assert.equal(catalog.status().active, seeds.length);
 });
 
+test('old snapshots immediately promote untested defaults while preserving channel health and scan position', async () => {
+  const data = JSON.parse(saved(['PriorFilm', 'wfysfx03', 'seedhub_pro', 'NextFilm'], { cursor: 3 }));
+  Object.assign(data.entries[1], { active: false, checked: 0, due: 0 });
+  Object.assign(data.entries[2], { active: false, failures: 1, reason: 'request-failed', due: NOW + 300000 });
+  const store = memory(JSON.stringify(data)), catalog = createQuarkChannelCatalog({ store, now: () => NOW }), calls = [];
+  const expected = [...seeds.filter(name => name !== 'seedhub_pro'), 'PriorFilm', 'NextFilm'];
+  assert.deepEqual(await catalog.resolve(), expected);
+  assert.deepEqual(await catalog.resolve({ read: async url => {
+    const name = new URL(url).pathname.split('/').at(-1); calls.push(name); return post(name);
+  } }), expected);
+  assert.deepEqual(calls, ['NextFilm', 'PriorFilm']);
+  const restarted = createQuarkChannelCatalog({ store, now: () => NOW });
+  assert.deepEqual(await restarted.resolve(), expected);
+  assert.equal(restarted.status().sources.find(row => row.channel === 'seedhub_pro').reason, 'request-failed');
+});
+
+test('even a full old directory reserves space for all verified defaults before unchecked candidates', async () => {
+  const data = JSON.parse(saved(Array.from({ length: 128 }, (_, index) => 'SavedFilm' + index)));
+  for (const row of data.entries.slice(0, -1)) Object.assign(row, { active: false, checked: 0, due: 0 });
+  const catalog = createQuarkChannelCatalog({ store: memory(JSON.stringify(data)), now: () => NOW });
+  assert.deepEqual(await catalog.resolve(), [...seeds, 'SavedFilm127']);
+  assert.equal(catalog.status().candidates, 128);
+});
+
 test('strict directory parsing rejects URLs, commands, duplicate assignments and excessive lists', async t => {
   const bad = [yaml(['https://attacker.invalid/evil']), yaml(['GoodName', '$(whoami)']), yaml(['GoodName', 'bad-name']),
     yaml(['GoodName', 'tiny']), yaml(['GoodName']) + '      - CHANNELS=https://attacker.invalid\n',

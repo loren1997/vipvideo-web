@@ -160,7 +160,7 @@ const result = (rows, query, reason, pending = false, known = knownSharePaths(),
   return Object.assign(Readable.from([body]), { statusCode: 200, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
 };
 
-export function createQuarkSearchPool({ store, request = createQuarkSearchRequest(), discoveryRequest = createQuarkPublicRequest(), webRequest = createQuarkPublicRequest(), googleSearch = searchGoogleQuark, renderSearch, telegramSearch, qasTelegramSearch, getSearchApi, now = Date.now } = {}) {
+export function createQuarkSearchPool({ store, request = createQuarkSearchRequest(), discoveryRequest = createQuarkPublicRequest(), webRequest = createQuarkPublicRequest(), googleSearch = searchGoogleQuark, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, getSearchApi, now = Date.now } = {}) {
   if (!store?.meta || !store?.setMeta) throw new TypeError('Search pool requires store metadata');
   let state = { candidates: [], retired: [], lastDiscovery: 0, lastHealth: 0, healthCursor: 0, discoveryCursor: 0, discoveryError: '' };
   let active = 0, timer, started = false, stopping = false, discoveryJob, currentPrimary;
@@ -381,7 +381,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
     timer.unref?.();
   }
   function settle(entry) {
-    entry.pending = entry.apiPending || entry.renderPending || entry.telegramPending || entry.qasTelegramPending;
+    entry.pending = entry.apiPending || entry.renderPending || entry.telegramPending || entry.indexPending || entry.qasTelegramPending;
     entry.expires = now() + 2 * 60_000;
     if (!entry.pending) {
       clearTimeout(entry.timeout);
@@ -432,7 +432,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         const qasTelegram = _options.qasTelegram === true;
         const query = queryTerms(keyword, _options.aliases, _options.year), known = knownSharePaths(_options.knownShares, _options.knownShareCodeDates), cacheKey = JSON.stringify([base, keyword, query.words, query.year, web, qasTelegram]);
         const activeKey = JSON.stringify([webUrl ? SIDECAR : base, keyword, query.words, query.year, qasTelegram]), running = activeQueries.get(activeKey), cached = recent.get(cacheKey);
-        const snapshot = (entry, pending = entry.pending) => result([...entry.rows.values()], query, entry.reason, pending, known, entry.channelPages);
+        const snapshot = (entry, pending = entry.pending) => result([...entry.rows.values()], query, entry.reason, pending, known, entry.channelPages || entry.indexPages);
         if (_options.poll === true) {
           const existing = running || cached;
           return existing && existing.expires > now() ? snapshot(existing, existing.pending || !!existing.fast) : result([], query, '公开搜索检查已结束，请重试搜索');
@@ -519,6 +519,22 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             finally { entry.qasTelegramPending = false; settle(entry); }
           });
         }
+        const startIndexes = () => {
+          if (typeof publicIndexSearch !== 'function' || qasTelegram) return;
+          entry.indexPending = entry.pending = true;
+          track(async () => {
+            try {
+              const limit = Math.min(entry.deadline, now() + 22000);
+              const status = await publicIndexSearch(query, {
+                page, now, deadline: limit, signal: entry.controller.signal, onResults: merge,
+                read: url => text(url, 5500, webRequest, 1024 * 1024, limit, false, entry.controller.signal),
+              });
+              entry.indexPages = status.more;
+              if (status.reason) report(status.reason);
+            } catch (cause) { if (!stopping && !entry.controller.signal.aborted) report('公开索引搜索：' + safeFailure(cause).quarkPoolReason); }
+            finally { entry.indexPending = false; settle(entry); }
+          });
+        };
         const startChannels = () => {
           if (typeof telegramSearch !== 'function') return;
           entry.telegramPending = entry.pending = true;
@@ -568,6 +584,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           }));
           // Reserve the first slots for the configured API before channel fan-out.
           startChannels();
+          startIndexes();
           const first = await new Promise(resolve => {
             let remaining = attempts.length;
             if (!remaining) resolve([]);

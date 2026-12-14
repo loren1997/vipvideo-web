@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { createQuarkPublicIndexSearch } from '../lib/quark-public-index.mjs';
+import { createQuarkSearchPool } from '../lib/quark-search-pool.mjs';
+import { readText } from '../lib/network.mjs';
+
+const query = { title: '我,许可', year: '2026' };
+const tv = 'www.quarktv.com', forum = 'quark4k.com', api = 'squark.cc.cd';
+const name = '我，许可 (2026)';
+const share = 'https://pan.quark.cn/s/abcde1234567';
+const item = (title = name, url = share) => ({ title, links: [{ type: 'quark', url }] });
+const post = (id, url) => ({ type: 'posts', id, attributes: { contentHtml: '<p><a href="' + url + '">夸克下载</a></p>' } });
+const topic = (title, id) => ({ type: 'discussions', attributes: { title }, relationships: { firstPost: { data: { type: 'posts', id } } } });
+const card = (title = name, host = tv) => '<article class="excerpt excerpt-1"><header><h2><a href="https://' + host + '/123.html">' + title + '</a></h2></header></article>';
+const page = cards => '<html><body>' + cards.join('') + '</body></html>';
+const options = { now: () => 0, deadline: 16000 };
+const empty = host => host === tv ? page([]) : '{"code":200,"data":[]}';
+const response = (body, statusCode = 200) => Object.assign(Readable.from([body]), { headers: {}, statusCode });
+async function search(reader, overrides = {}, provider = createQuarkPublicIndexSearch()) {
+  const reads = [], rows = [];
+  const result = await provider(query, { ...options, ...overrides, onResults: batch => rows.push(...batch),
+    read: async url => { const value = new URL(url); reads.push(value); return reader(value) ?? empty(value.host); } });
+  return { ...result, rows, reads };
+}
+
+test('indexes try full-width and compact names then alternate words within one URL per index per round', async () => {
+  const provider = createQuarkPublicIndexSearch();
+  const run = async page => {
+    const urls = [];
+    const result = await provider({ title: '生化危机: 爆发夜', aliases: ['Resident Evil'], year: '2026' },
+      { ...options, page, read: async url => { const u = new URL(url); urls.push(u); return empty(u.host); } });
+    return [result.more, Object.fromEntries(urls.map(u => [u.host, u.searchParams.get('s') || u.searchParams.get('kw') || u.searchParams.get('filter[q]')]))];
+  };
+  assert.deepEqual(await run(0), [true, { [tv]: '生化危机爆发夜', [api]: '生化危机：爆发夜', [forum]: '生化危机：爆发夜' }]);
+  assert.deepEqual(await run(1), [true, { [tv]: '生化危机：爆发夜', [api]: '生化危机爆发夜', [forum]: '生化危机爆发夜' }]);
+  assert.deepEqual(await run(2), [false, { [tv]: 'Resident Evil', [api]: 'Resident Evil', [forum]: 'Resident Evil' }]);
+});
+
+test('TV index only requests a fixed same-site numeric post ID from a matching card and verifies it', async () => {
+  const listing = page([card('我，许可 2025'), card(name, tv + '.example'), card('我，许可'), card('我，<em>许可</em>.2026.高清')]);
+  const run = id => search(u => {
+    if (u.host !== tv) return;
+    if (u.pathname === '/') return listing;
+    return JSON.stringify({ post_id: id, resources: [{ url: share }, { url: 'https://untrusted.example/' }, { url: share.replace('pan.quark.cn', 'pan.quark.cn.example') }] });
+  });
+  const good = await run(123);
+  assert.deepEqual(good.reads.filter(u => u.host === tv).map(u => u.pathname + u.search), ['/?s=' + encodeURIComponent('我许可'), '/wp-json/postkit/v1/pan_view?post_id=123']);
+  assert.equal(good.reads.length, 4);
+  assert.deepEqual(good.rows, [{ url: share, name: '我，许可.2026.高清' }]);
+  assert.deepEqual((await run(456)).rows, []);
+});
+
+test('a missing or empty TV detail does not pause other titles or hide the second version', async () => {
+  const provider = createQuarkPublicIndexSearch();
+  for (const failure of ['missing', 'empty', 'invalid']) {
+    const run = await search(u => {
+      if (u.host !== tv) return;
+      if (u.pathname === '/') return page([card(), card(), card().replace('123', '234'), card().replace('123', '345')]);
+      const id = u.searchParams.get('post_id');
+      if (id === '123') {
+        if (failure === 'missing') throw Object.assign(new Error('missing'), { httpStatus: 404 });
+        return failure === 'empty' ? '{"post_id":123,"resources":[]}' : 'invalid';
+      }
+      return JSON.stringify({ post_id: id, resources: [{ url: share }] });
+    }, {}, provider);
+    assert.deepEqual(run.rows.map(row => row.url), [share]);
+    assert.equal(run.reads.filter(u => u.host === tv).length, 3);
+  }
+});
+
+test('discussion index rejects hidden posts and conflicting reverse relationships', async () => {
+  const data = ['a', 'b', 'c'].map(id => ({ ...topic(name, id), id: '1' }));
+  const included = [post('a', share), post('b', share + 'b'), post('c', share + 'c')];
+  included[2].attributes.contentHtml = '<p>另一部影片 (2026)</p>' + included[2].attributes.contentHtml;
+  included[0].attributes.isHidden = true;
+  included[1].relationships = { discussion: { data: { type: 'discussions', id: '2' } } };
+  const result = await search(u => u.host === forum ? JSON.stringify({ data, included }) : undefined);
+  assert.deepEqual(result.rows, []);
+});
+
+test('discussion index binds included first posts by ID, excludes unrelated years and ignores missing references', async () => {
+  const data = [topic('我，许可 2025', 'a'), topic(name, 'b'), topic('另一部 (2026)', 'c'), topic(name, 'd'), topic(name)];
+  const included = [post('c', share + 'c'), post('a', share + 'a'), post('b', share), post(undefined, share + 'd')];
+  const result = await search(u => u.host === forum ? JSON.stringify({ data, included }) : undefined);
+  assert.deepEqual(result.rows.map(r => r.url), [share]);
+});
+
+test('resource index accepts bare exact titles, never borrows a year from metadata or reads other drive links', async () => {
+  const data = [item('我许可'), item('我许可 (2025)', share + 'a'), item('另一部 2026', share + 'b'), item('我许可 2', share + 'd'),
+    { title: name, links: [{ type: 'other', url: share + 'c' }] }, item(name, 'http://pan.quark.cn/s/abc123')];
+  const result = await search(u => u.host === api ? JSON.stringify({ code: 200, data }) : undefined);
+  assert.deepEqual(result.rows.map(r => [r.name, r.url]), [['我许可', share]]);
+});
+
+test('failures stay local to the index, observe cooldown and cancellation and do not expose upstream text', async () => {
+  const provider = createQuarkPublicIndexSearch();
+  let time = 0;
+  const run = signal => search(u => {
+    if (u.host === api) throw Object.assign(new Error('sensitive'), { httpStatus: 429 });
+    if (u.host === tv) return '<html><title>安全验证</title></html>';
+    return 'invalid';
+  }, { now: () => time, deadline: 500000, signal }, provider);
+  assert.doesNotMatch((await run()).reason, /sensitive/);
+  assert.equal((await run()).reads.length, 0);
+  time = 31000;
+  assert.deepEqual((await run()).reads.map(u => u.host).sort(), [forum, tv]);
+  await assert.rejects(run(AbortSignal.abort()), { name: 'AbortError' });
+  time = 301000;
+  assert.equal((await run()).reads.length, 3);
+});
+
+test('public indexes share pool slots, stream results, preserve code and folder, and never fire for archived-only queries', async () => {
+  const meta = new Map(), calls = [], scoped = share + '#/list/share/' + 'a'.repeat(32);
+  let unblock, active = 0, peak = 0;
+  const wait = new Promise(resolve => { unblock = resolve; });
+  const pool = createQuarkSearchPool({
+    store: { meta: k => meta.get(k), setMeta: (k,v) => meta.set(k,v) },
+    request: async () => response('{"results":[]}'), googleSearch: async () => [],
+    publicIndexSearch: createQuarkPublicIndexSearch(),
+    webRequest: async (url, opts) => {
+      const u = new URL(url);
+      if (![tv, forum, api].includes(u.host)) return response('<html></html>');
+      calls.push({ u, opts }); active++; peak = Math.max(peak, active);
+      try {
+        if (u.host === forum) await wait;
+        if (u.host === tv) return response('', 429);
+        if (u.host === api) return response(JSON.stringify({ code: 200, data: [
+          { title: name, links: [{ type: 'quark', url: scoped, password: 'good' }, { type: 'quark', url: share + '#invalid' }] },
+        ] }));
+        return response(empty(u.host));
+      } finally { active--; }
+    },
+  });
+  const read = async opts => JSON.parse(await readText(await pool.request('https://manual.example/api/search?kw=' + encodeURIComponent(query.title), { year: query.year, ...opts })));
+  const flush = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
+  try {
+    await read({ qasTelegram: true });
+    await flush();
+    assert.equal(calls.length, 0);
+    await read({});
+    await flush();
+    const first = await read({ poll: true });
+    assert.equal(first.pending, true);
+    assert.equal(first.results.length, 1);
+    assert.equal(first.results[0].url, scoped.replace('#', '?pwd=good#'));
+    unblock(); await flush();
+    const complete = await read({ poll: true });
+    assert.equal(complete.pending, undefined);
+    assert.equal(complete.moreAvailable, true);
+    assert.equal(calls.length, 3);
+    assert.ok(peak <= 2);
+    for (const { u, opts } of calls) {
+      assert.equal(u.protocol, 'https:');
+      assert.equal(opts.followRedirects, false);
+      assert.equal(opts.method, 'GET');
+      assert.equal(opts.headers.cookie, undefined);
+      assert.equal(opts.headers.authorization, undefined);
+    }
+  } finally { unblock(); await pool.stop(); }
+});

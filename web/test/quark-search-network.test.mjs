@@ -64,6 +64,20 @@ test('empty proxy shares the direct search transport across browser and API requ
 const dnsAnswer = (...addresses) => JSON.stringify({ Status: 0, Answer: addresses.map(data => ({ type: 1, data, TTL: 5 })) });
 const resolver = name => 'https://1.1.1.1/dns-query?name=' + name + '&type=A';
 
+test('fixed HTTPS public movie indexes can use public DNS, without extending trust to links or other origins', async () => {
+  for (const host of ['squark.cc.cd', 'quark4k.com', 'www.quarktv.com']) {
+    const input = fixture({ records: { [host]: '198.18.0.1', ['other.' + host]: '10.1.1.1' },
+      routes: { [resolver(host)]: { body: dnsAnswer('127.0.0.1', '8.8.8.8') } } });
+    for (const origin of ['http://' + host, 'https://' + host + ':444', 'https://other.' + host]) {
+      await assert.rejects(input.request(origin), { code: 'MEDIA_SOURCE_DNS_NONPUBLIC' });
+    }
+    const url = 'https://' + host + '/search?kw=example';
+    assert.equal(await readText(await input.request(url)), 'https body');
+    assert.deepEqual(input.calls.https.map(c => c.url.href), [resolver(host), url]);
+    assert.equal(input.calls.tls.at(-1).servername, host);
+  }
+});
+
 test('direct Bing and Google requests resolve fake IPs or missing DNS without forwarding query details or credentials', async () => {
   let clock = 1000;
   const queries = [], targets = [];

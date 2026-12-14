@@ -29,6 +29,7 @@ import { createQuarkExpandedStore } from './lib/quark-expanded-store.mjs';
 import { createQuarkExpandedImport } from './lib/quark-expanded-import.mjs';
 import { createQuarkPosters } from './lib/quark-posters.mjs';
 import { createQuarkSearchPool } from './lib/quark-search-pool.mjs';
+import { createQuarkPublicIndexSearch } from './lib/quark-public-index.mjs';
 import { createQuarkBrowserSearch } from './lib/quark-browser-client.mjs';
 import { createQuarkTelegramSearch } from './lib/quark-telegram-search.mjs';
 import { createQuarkQasTelegramSearch } from './lib/quark-qas-telegram.mjs';
@@ -95,7 +96,12 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const ratingService = ratings ?? createRatings({ store });
   const danmakuService = danmaku ?? createDanmaku({ store });
   const transcodeService = transcoder ?? createTranscoder({ media, logger });
-  const searchPool = quarkSearchPool ?? createQuarkSearchPool({ store, getSearchApi: async () => (await quarkService.settings()).searchApi, telegramSearch: createQuarkTelegramSearch({ resolveChannels: createQuarkChannelCatalog({ store }).resolve }), qasTelegramSearch, ...(process.env.QUARK_BROWSER_URL === 'http://quark-browser:3020' ? { renderSearch: createQuarkBrowserSearch() } : {}) });
+  const searchPool = quarkSearchPool ?? createQuarkSearchPool({
+    store, getSearchApi: async () => (await quarkService.settings()).searchApi,
+    telegramSearch: createQuarkTelegramSearch({ resolveChannels: createQuarkChannelCatalog({ store }).resolve }),
+    publicIndexSearch: createQuarkPublicIndexSearch(), qasTelegramSearch,
+    ...(process.env.QUARK_BROWSER_URL === 'http://quark-browser:3020' ? { renderSearch: createQuarkBrowserSearch() } : {}),
+  });
   const qasTelegramConfigured = typeof qasTelegramSearch === 'function';
   const quarkStatus = result => ({ ...result, searchPool: searchPool.status(), ...(qasTelegramConfigured ? { qasTelegramConfigured: true } : {}) });
   let expanded;

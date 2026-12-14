@@ -1,12 +1,14 @@
 import { validateUrl } from './network.mjs';
 import { extractQuarkArticle, quarkPasswordDate, quarkSearchPageState, quarkSearchTitleVariants } from './quark-google-search.mjs';
 
-// Verified public channels; each default has a readable, same-channel post containing Quark links.
+// Each default has a readable, same-channel post containing Quark links.
+// Search the first group with alternate titles as well as the original.
 export const DEFAULT_QUARK_TELEGRAM_CHANNELS = Object.freeze([
-  'Quark_Movies', 'panpansou', 'ucquark', 'QuarkFree', 'kuakedongman', 'guoman4K', 'PanjClub', 'SharePanFilms',
-  'Netdisk_Movies', 'yunpanquark', 'quark_res', 'baicaoZY', 'tgsearchers7', 'yunpanx', 'yydf_hzl',
-  'Aliyun_4K_Movies', 'shareAliyun', 'dianying4k', 'WPpindao', 'Panzi88com', 'zh_vip', 'rbzhwpzy',
-  'gokuapan', 'jxwpzy', 'TG654TG', 'yoyokuakeduanju', 'Q66Share', 'leoziyuan'
+  'Quark_Movies', 'WFYSFX03', 'panpansou', 'seedhub_pro', 'ucquark', 'QuarkFree', 'xvth5', 'mqte5',
+  'kuakedongman', 'guoman4K', 'PanjClub', 'SharePanFilms', 'fcij5', 'jpnd5', 'yunpanNB', 'phzvip',
+  'Netdisk_Movies', 'yunpanquark', 'quark_res', 'baicaoZY', 'tgsearchers7', 'yunpanx', 'yydf_hzl', 'alyp_17362',
+  'Aliyun_4K_Movies', 'shareAliyun', 'dianying4k', 'WPpindao', 'Panzi88com', 'zh_vip', 'rbzhwpzy', 'CBduanju',
+  'gokuapan', 'jxwpzy', 'TG654TG', 'yoyokuakeduanju', 'Q66Share', 'leoziyuan', 'wpan8', 'zdqxm'
 ]);
 export const QUARK_TELEGRAM_CHANNELS = DEFAULT_QUARK_TELEGRAM_CHANNELS;
 const MAX_BODY = 512 * 1024;
@@ -180,6 +182,12 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       }
       const maximum = active.size === 1 ? Number(page) > 0 && reset ? 3 : Math.min(2, names.length) : 8;
       const available = () => queries.filter(query => active.has(query.channel) && !query.exhausted && !failed.has(query.channel));
+      // Six batches cover 40 primary searches and eight alternate lookups.
+      // A long discovered list must not crowd out the compact title or alias.
+      const sample = new Set(channels.slice(0, names.length > 2 ? 4 : 8));
+      const preferred = [new Set(channels.slice(0, DEFAULT_QUARK_TELEGRAM_CHANNELS.length)), sample, sample];
+      const rank = query => !query.depth && preferred[query.index]?.has(query.channel)
+        ? query.index - preferred.length : query.depth * names.length + query.index;
       const snapshot = () => [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
       let readFailure = '', queueBlocked = false;
       const fetchQuery = async query => {
@@ -238,7 +246,7 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       };
       for (let requests = 0; requests < maximum && !queueBlocked && now() < end;) {
         signal?.throwIfAborted();
-        const remaining = available(), rank = query => query.depth * names.length + query.index;
+        const remaining = available();
         const first = Math.min(...remaining.map(rank)), wave = remaining.filter(query => rank(query) === first).slice(0, Math.min(2, maximum - requests));
         if (!wave.length) break;
         requests += wave.length;

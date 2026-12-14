@@ -332,10 +332,22 @@ test('does not accept redirects outside the public channel and preserves bounded
 const channelPost = (channel, ...args) => post(...args).replaceAll('Quark_Movies', channel);
 
 test('default catalog covers verified film, series and animation channels without duplicate usernames', () => {
-  assert.equal(DEFAULT_QUARK_TELEGRAM_CHANNELS.length, 28);
-  assert.equal(new Set(DEFAULT_QUARK_TELEGRAM_CHANNELS.map(value => value.toLowerCase())).size, 28);
-  for (const channel of ['Quark_Movies', 'panpansou', 'Netdisk_Movies', 'kuakedongman', 'guoman4K', 'yunpanx']) assert.ok(DEFAULT_QUARK_TELEGRAM_CHANNELS.includes(channel));
+  assert.equal(DEFAULT_QUARK_TELEGRAM_CHANNELS.length, 40);
+  assert.equal(new Set(DEFAULT_QUARK_TELEGRAM_CHANNELS.map(value => value.toLowerCase())).size, 40);
+  for (const channel of ['Quark_Movies', 'panpansou', 'Netdisk_Movies', 'kuakedongman', 'guoman4K', 'yunpanx', 'WFYSFX03', 'seedhub_pro', 'mqte5', 'jpnd5']) assert.ok(DEFAULT_QUARK_TELEGRAM_CHANNELS.includes(channel));
   assert.ok(Object.isFrozen(DEFAULT_QUARK_TELEGRAM_CHANNELS));
+});
+
+test('the first batch can find a dated Chinese title in a new channel without inheriting a different year', async () => {
+  const calls = [], search = createTelegramSearch();
+  const rows = await search('我,许可', { year: 2026, now: () => now, read: async value => {
+    const channel = new URL(value).pathname.split('/').at(-1);
+    calls.push(channel);
+    return channel === 'WFYSFX03' ? channelPost(channel, 20, '我，许可 (2026)', link)
+      + channelPost(channel, 19, '我许可 (2021)', link.replace('abc', 'def')) : '';
+  } });
+  assert.equal(calls.length, 8);
+  assert.deepEqual(rows.map(row => row.url), [link]);
 });
 
 test('channel admission inspects only same-channel post text and actual public Quark links', () => {
@@ -379,12 +391,33 @@ test('more searches untouched channels before aliases or older pages even after 
   const first = await search('希望', options);
   assert.equal(first.length, 8); assert.equal(first.pending, true);
   assert.equal(first.progress.attemptedChannels, 8);
-  for (let batch = 1; batch < 4; batch++) await search('希望', { ...options, page: 1 });
-  assert.equal(calls.length, 32); assert.equal(maximumActive, 2);
+  for (let batch = 1; batch < 6; batch++) await search('希望', { ...options, page: 1 });
+  assert.equal(calls.length, 48); assert.equal(maximumActive, 2);
   const channels = DEFAULT_QUARK_TELEGRAM_CHANNELS.length;
   assert.deepEqual(calls.slice(0, channels).map(call => call.channel), [...DEFAULT_QUARK_TELEGRAM_CHANNELS]);
   assert.ok(calls.slice(0, channels).every(call => call.q === '希望' && call.before === null));
   assert.ok(calls.slice(channels).every(call => call.q === 'Hope' && call.before === null));
+});
+
+test('a large discovered list leaves room for compact and official aliases before resuming untouched channels', async () => {
+  const extras = Array.from({ length: 88 }, (_, i) => 'OtherChannel' + i), calls = [];
+  const search = createTelegramSearch({ resolveChannels: async () => [...DEFAULT_QUARK_TELEGRAM_CHANNELS, ...extras] });
+  const title = '生化危机:爆发夜', options = { aliases: ['Resident Evil'], year: 2026, now: () => now, read: async value => {
+    const url = new URL(value), channel = url.pathname.split('/').at(-1), q = url.searchParams.get('q');
+    calls.push({ channel, q });
+    return q === 'Resident Evil' && channel === 'WFYSFX03' ? channelPost(channel, 20, 'Resident Evil (2026)', link) : '';
+  } };
+  let results;
+  for (let batch = 0; batch < 6; batch++) results = await search(title, { ...options, page: batch });
+  assert.equal(results.progress.totalChannels, 128);
+  assert.equal(calls.length, 48);
+  assert.deepEqual(calls.slice(0, 40).map(row => row.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS);
+  assert.equal(calls.filter(row => row.q === '生化危机爆发夜').length, 4);
+  assert.equal(calls.filter(row => row.q === 'Resident Evil').length, 4);
+  assert.deepEqual(results.map(row => row.url), [link]);
+  await search(title, { ...options, page: 1 });
+  assert.deepEqual(calls.slice(48).map(row => row.channel), extras.slice(0, 8));
+  assert.ok(calls.slice(48).every(row => row.q === title));
 });
 
 test('publishes partial results while another channel is still being read and deduplicates cross-channel dates and codes', async () => {
