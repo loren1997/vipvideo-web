@@ -3811,6 +3811,52 @@ try {
     });
   }
 
+  async function verifyTvPasswordPad() {
+    const box = await browser.newContext({ viewport: { width: 960, height: 540 }, userAgent: 'Mozilla/5.0 (Linux; Android 9) Chrome/66.0.0.0 VIPVideoWebTV/1.1.9 VIPVideoRemotePad' });
+    try {
+      // Exercise the same legacy bundle as the box, with no external requests.
+      await box.addInitScript(() => { delete Object.hasOwn; });
+      const attempts = [];
+      await box.route('**/*', route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== base) return route.abort();
+        if (url.pathname === '/api/auth') return route.fulfill({ json: { authenticated: false } });
+        if (url.pathname === '/api/auth/login') {
+          attempts.push(route.request().postDataJSON().password);
+          return route.fulfill({ status: 401, json: { error: '测试密码不正确' } });
+        }
+        return route.continue();
+      });
+      const p = await box.newPage(), pad = p.locator('#tv-password-pad'), field = p.locator('#password');
+      const press = async (...keys) => { for (const key of keys) await p.keyboard.press(key); };
+      const focused = () => pad.locator('button:focus').innerText({ timeout: 2000 });
+      await p.goto(base); await pad.waitFor();
+      assert.equal(await focused(), '1');
+      assert.ok(await pad.locator('button').evaluateAll(keys => keys.every(key => {
+        const r = key.getBoundingClientRect();
+        return key.type === 'button' && r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+      })), '960×540 下遥控键盘完整可见');
+      await press('Escape');
+      assert.ok(await pad.isHidden() && await field.evaluate(el => el.readOnly && document.activeElement === el));
+      await press('Enter', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'Enter');
+      assert.equal(await focused(), '小写');
+      await press('ArrowUp', 'ArrowUp', 'ArrowUp', 'Enter', 'ArrowUp', 'ArrowRight', 'Enter');
+      await press('ArrowDown', 'ArrowDown', ...Array(8).fill('ArrowRight'), 'Enter');
+      assert.equal(await field.inputValue(), 'Q2.');
+      assert.equal(await field.getAttribute('type'), 'password');
+      assert.ok(!(await p.locator('#login-view').innerText()).includes('Q2.'));
+      await press('ArrowDown', 'ArrowDown', 'ArrowLeft', 'Enter');
+      assert.equal(await field.inputValue(), 'Q2');
+      assert.equal(attempts.length, 0, '遥控输入及删除不触发登录');
+      await press('ArrowRight', 'Enter');
+      await p.locator('#login-error').getByText('测试密码不正确').waitFor();
+      assert.deepEqual(attempts, ['Q2'], '一次确定只提交一次');
+      assert.ok(await pad.isVisible());
+      await p.locator('#tv-input-toggle').click();
+      assert.ok(await pad.isHidden() && await field.isEditable(), '仍可切回系统输入法');
+    } finally { await box.close(); }
+  }
+
   async function verifyTvRemote() {
     const before = app.store.config(), savedQuark = structuredClone(quarkSettings); let isolated;
     const tvChannel = { id: 'tv-remote-fixture', name: '遥控直播样例', group: '测试频道', streams: [{ name: '测试直连', type: 'mp4', status: 'ok', url: 'https://fixtures.example/tv-remote.mp4?token=fixture' }] };
@@ -3837,6 +3883,7 @@ try {
         await loginPage.keyboard.press('ArrowDown'); assert.equal(await loginPage.locator('#login-form button').evaluate(el => el === document.activeElement), true, '失败后仍可用方向键到登录按钮');
         await loginPage.keyboard.press('ArrowUp'); assert.equal(await loginPage.locator('#password').evaluate(el => el === document.activeElement), true);
       } finally { await loginContext.close(); }
+      await verifyTvPasswordPad();
       isolated = await context({ width: 1920, height: 1080 }, true, false, '#home', 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 VIPVideoWebTV/1.0'); const p = isolated.page;
       await p.locator('.poster-link').first().waitFor(); assert.equal(await p.locator('html').getAttribute('data-tv'), 'true');
       assert.equal(await p.evaluate(() => window.__vipTvFocus), true, '既有APK不重复安装方向键处理');

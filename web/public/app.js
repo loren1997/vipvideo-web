@@ -4292,11 +4292,111 @@ async function renderRoute() {
   finally { if (stamp === routeVersion) { content.setAttribute('aria-busy', 'false'); if (tvRoutePending || tvMode && document.activeElement === document.body) tvFocusRoute(true); } }
 }
 
+// Some TV boxes ship an IME which opens over the WebView but ignores the D-pad.
+// Keep input in the original masked field and submit through the existing form.
+function createTvPasswordPad() {
+  const view = $('#login-view'), form = $('#login-form'), input = $('#password');
+  const submit = $('button[type="submit"]', form), error = $('#login-error');
+  const side = node('div', undefined, 'tv-login-side');
+  const toggle = button('', () => mode(input.readOnly ? 'system' : 'pad'), 'button subtle');
+  toggle.id = 'tv-input-toggle';
+  const pad = node('section'); pad.id = 'tv-password-pad'; pad.hidden = true;
+  pad.setAttribute('aria-label', '遥控键盘');
+  const heading = node('div', undefined, 'tv-pad-heading');
+  heading.append(node('strong', '遥控键盘'), node('span', '方向键选择 · 确定输入 · 返回收起'));
+  const keys = node('div', undefined, 'tv-pad-keys');
+  pad.append(heading, keys);
+  side.append(form, toggle);
+  view.append(side, pad);
+  let uppercase = false, symbols = false;
+  const letters = '1234567890qwertyuiopasdfghjkl.zxcvbnm-_@';
+  const special = '!@#$%^&*()-_=+[]{};:' + "'\"\\|,.<>/?" + '`~，。？！：（）、';
+  function edit(value) {
+    if (submit.disabled) return;
+    input.value = value;
+    error.textContent = '';
+  }
+  const chars = Array.from(letters, () => {
+    const key = button('', () => edit(input.value + key.textContent), 'tv-key');
+    keys.append(key);
+    return key;
+  });
+  const shift = button('', () => { uppercase = !uppercase; symbols = false; labels(); }, 'tv-key');
+  const change = button('', () => { symbols = !symbols; labels(); }, 'tv-key');
+  const space = button('空格', () => edit(input.value + ' '), 'tv-key');
+  const erase = button('删除', () => edit(Array.from(input.value).slice(0, -1).join('')), 'tv-key');
+  const login = button('登录', () => submit.click(), 'tv-key tv-key-login');
+  keys.append(shift, change, space, erase, login);
+  function labels() {
+    const layout = symbols ? special : uppercase ? letters.toUpperCase() : letters;
+    chars.forEach((key, index) => { key.textContent = layout[index]; });
+    shift.textContent = uppercase ? '小写' : '大写';
+    change.textContent = symbols ? '字母' : '符号';
+  }
+  function mode(name) {
+    const open = name === 'pad';
+    input.readOnly = name !== 'system';
+    input.placeholder = open ? '用右侧键盘输入' : input.readOnly ? '按确定打开遥控键盘' : '';
+    toggle.textContent = input.readOnly ? '切换到系统输入法' : '使用遥控键盘';
+    view.classList.toggle('tv-pad-open', open);
+    pad.hidden = !open;
+    submit.hidden = open;
+    if (open) labels();
+    (open ? chars[0] : input).focus({ preventScroll: true });
+  }
+  function close() {
+    if (pad.hidden) return false;
+    mode('closed');
+    return true;
+  }
+  input.addEventListener('click', () => { if (input.readOnly) mode('pad'); });
+  view.addEventListener('keydown', event => {
+    const { key, target } = event;
+    if (key === 'Escape' && close()) { event.preventDefault(); return; }
+    if (target === input && input.readOnly && key === 'Enter') {
+      event.preventDefault(); mode('pad'); return;
+    }
+    if (pad.hidden) return;
+    if (key === 'Backspace') { event.preventDefault(); erase.click(); return; }
+    if (key === 'Enter' && event.repeat) { event.preventDefault(); return; }
+    if (!/^Arrow/.test(key)) return;
+    event.preventDefault();
+    const index = Array.prototype.indexOf.call(keys.children, target);
+    if (index < 0) {
+      if (key === 'ArrowRight') chars[0].focus();
+      return;
+    }
+    const actions = index >= 40;
+    const column = actions ? (index - 40) * 2 : index % 10;
+    if (key === 'ArrowLeft' && !column) { toggle.focus(); return; }
+    let next = index;
+    if (key === 'ArrowLeft') next--;
+    if (key === 'ArrowRight' && column < (actions ? 8 : 9)) next++;
+    if (key === 'ArrowUp' && index >= 10) next = actions ? 30 + column : index - 10;
+    if (key === 'ArrowDown' && !actions) next = index < 30 ? index + 10 : 40 + Math.floor(column / 2);
+    keys.children[next].focus();
+  });
+  return {
+    show() {
+      uppercase = symbols = false;
+      mode(/\bVIPVideoRemotePad\b/.test(navigator.userAgent) ? 'pad' : 'system');
+    },
+    retry() { (pad.hidden ? input : erase).focus({ preventScroll: true }); },
+    close
+  };
+}
+let tvPasswordPad;
+if (tvMode) $('#password').removeAttribute('autofocus');
+
 function showLogin() {
   quarkCatalogWatch?.abort();
   resourceSnapshots.clear();
   quarkLibraryPage = undefined;
-  routeVersion++; void stopPlayer(); $('#app-view').hidden = true; $('#login-view').hidden = false; $('#password').focus({ preventScroll: true });
+  routeVersion++; void stopPlayer(); $('#app-view').hidden = true; $('#login-view').hidden = false;
+  if (tvMode) {
+    tvPasswordPad ||= createTvPasswordPad();
+    tvPasswordPad.show();
+  } else $('#password').focus({ preventScroll: true });
 }
 
 async function boot() {
@@ -4306,9 +4406,17 @@ async function boot() {
 }
 
 $('#login-form').addEventListener('submit', async event => {
-  event.preventDefault(); const submit = $('button', event.currentTarget); submit.disabled = true; $('#login-error').textContent = '';
+  event.preventDefault();
+  const submit = $('button[type="submit"]', event.currentTarget);
+  if (submit.disabled) return;
+  if (!$('#password').value) { $('#login-error').textContent = '请先输入家庭访问密码'; return; }
+  submit.disabled = true; $('#login-error').textContent = '';
   try { await api('/api/auth/login', { method: 'POST', body: { password: $('#password').value } }); $('#password').value = ''; await boot(); }
-  catch (error) { $('#login-error').textContent = error.message; $('#password').focus({ preventScroll: true }); }
+  catch (error) {
+    $('#login-error').textContent = error.message;
+    if (tvMode && tvPasswordPad) tvPasswordPad.retry();
+    else $('#password').focus({ preventScroll: true });
+  }
   finally { submit.disabled = false; }
 });
 $('#logout').addEventListener('click', async () => {
@@ -4333,6 +4441,7 @@ if (typeof ResizeObserver === 'function') {
   }).observe(content);
 }
 window.__vipTvBack = function () {
+  if (!$('#login-view').hidden && tvPasswordPad?.close()) return true;
   if (!tvMode || $('#app-view').hidden) return false;
   if (tvPlayerBack()) return true;
   if (document.fullscreenElement) return false;
@@ -4413,4 +4522,4 @@ window.addEventListener('pagehide', () => {
   if (!current.transcodePause || current.transcodePause.error) void stopTranscode(current.transcodeId, true); current.transcodeId = null;
 });
 window.addEventListener('pageshow', event => { if (event.persisted && !$('#app-view')?.hidden) void renderRoute(); });
-void boot().catch(error => { $('#login-view').hidden = false; $('#login-error').textContent = error.message; });
+void boot().catch(error => { showLogin(); $('#login-error').textContent = error.message; });

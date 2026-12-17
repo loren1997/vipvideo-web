@@ -1,4 +1,31 @@
 .tv-key-help { display:none; }
+.tv-login-side { max-width:100%; }
+#tv-input-toggle { display:block; margin:16px auto 0; color:var(--text); }
+html[data-tv="true"] #tv-input-toggle:focus { background:var(--accent); color:#071617; outline-offset:2px; }
+.tv-pad-open .tv-login-side { width:29%; max-width:420px; margin-right:3vw; }
+html[data-tv="true"] .tv-pad-open .login-card { width:100%; padding:2vw; background:none; border:none; box-shadow:none; }
+.tv-pad-open .login-card .brand-mark { margin-bottom:14px; }
+.tv-pad-open .login-card h1 { font-size:2.4vw; }
+.tv-pad-open .login-card .muted { display:none; }
+.tv-pad-open .login-card label { margin-top:3vh; font-size:18px; }
+.tv-pad-open .login-card input { margin:0; font-size:18px; }
+.tv-pad-open #login-error { font-size:16px; }
+#tv-password-pad { width:67%; max-width:1050px; background:#171f2c; padding:2vw; border:1px solid #33424f; border-radius:16px; }
+.tv-pad-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:2.8vh; }
+.tv-pad-heading strong { font-size:22px; }
+.tv-pad-heading span { font-size:16px; color:var(--muted); }
+.tv-pad-keys { display:grid; grid-template-columns:repeat(10,minmax(0,1fr)); grid-gap:.8vw; }
+.tv-key { background:#273346; color:var(--text); border:1px solid #35445a; border-radius:8px; height:8.6vh; min-height:44px; max-height:84px; padding:0; font-size:22px; }
+.tv-key:nth-child(n+41) { grid-column:span 2; font-size:18px; font-weight:600; background:#33435b; }
+.tv-pad-keys .tv-key-login { background:var(--accent-dim); color:var(--accent); border-color:var(--accent); }
+html[data-tv="true"] .tv-key:focus { background:var(--accent); color:#071617; outline:2px solid #e4fffa; outline-offset:1px; border-color:var(--accent); box-shadow:none; }
+@media(max-width:850px) {
+  .tv-pad-open { padding:12px; }
+  .tv-pad-open .tv-login-side { margin-right:1vw; }
+  .tv-pad-heading span,.tv-pad-open .login-card input { font-size:14px; }
+  .tv-key { min-height:36px; font-size:20px; }
+  .tv-key:nth-child(n+41) { font-size:16px; }
+}
 html[data-tv="true"] { --rail:clamp(188px,16vw,256px); --tv-text:clamp(18px,1.22vw,26px); }
 html[data-tv="true"] .sidebar { width:var(--rail); padding:4vh 1.25vw; overflow:auto; }
 html[data-tv="true"] .workspace { margin-left:var(--rail); width:calc(100% - var(--rail)); padding:0 2.4vw; }

@@ -23,7 +23,7 @@
   var modern = Object.hasOwn && Array.prototype.at && Element.prototype.replaceChildren;
   var script = document.createElement('script');
   if (modern) script.type = 'module';
-  script.src = modern ? '/app.js' : '/app-legacy.js';
+  script.src = modern ? '/app.js' : '/app-legacy.js?v=3';
   script.onerror = failed;
   document.head.appendChild(script);
 })();

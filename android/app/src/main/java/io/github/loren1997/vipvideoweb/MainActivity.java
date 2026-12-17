@@ -348,7 +348,14 @@ public final class MainActivity extends Activity {
         settings.setAllowFileAccessFromFileURLs(false); settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(true); settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        if (television) settings.setUserAgentString(settings.getUserAgentString() + " VIPVideoWebTV/" + BuildConfig.VERSION_NAME);
+        if (television) {
+            // Remote-only IPTV boxes often expose a touch-only IME. Standard
+            // TV devices keep their system keyboard and can switch manually.
+            boolean remotePad = !getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                    && !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
+            settings.setUserAgentString(settings.getUserAgentString() + " VIPVideoWebTV/" + BuildConfig.VERSION_NAME
+                    + (remotePad ? " VIPVideoRemotePad" : ""));
+        }
         CookieManager.getInstance().setAcceptCookie(true); CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         view.setBackgroundColor(BACKGROUND); view.setFocusable(true); view.setFocusableInTouchMode(true);
     }
@@ -477,13 +484,12 @@ public final class MainActivity extends Activity {
                 if ("file".equalsIgnoreCase(scheme) || "content".equalsIgnoreCase(scheme) || "intent".equalsIgnoreCase(scheme)) {
                     return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                 }
-                // Older NAS versions use the unversioned script directly. New
-                // versions select /app-legacy.js in boot.js and serve their own CSS.
+                // Supply the TV login pad to pre-versioned NAS pages too.
                 String base = currentBase;
                 if (legacy && !request.isForMainFrame() && "GET".equals(request.getMethod()) && !base.isEmpty()) {
                     String url = request.getUrl().toString();
-                    boolean script = url.equals(base + "/app.js");
-                    if (script || url.equals(base + "/tv.css")) {
+                    boolean script = url.equals(base + "/app.js") || url.equals(base + "/app-legacy.js");
+                    if (script || url.equals(base + "/tv.css") || url.equals(base + "/tv.css?v=2")) {
                         try {
                             return new WebResourceResponse(script ? "application/javascript" : "text/css", "UTF-8",
                                     200, "OK", java.util.Collections.singletonMap("Cache-Control", "no-store"),
