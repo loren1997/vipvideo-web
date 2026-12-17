@@ -6,13 +6,14 @@ android {
     namespace 'io.github.loren1997.vipvideoweb'
     compileSdk 35
     buildToolsVersion '35.0.0'
+    buildFeatures { buildConfig true }
 
     defaultConfig {
         applicationId 'io.github.loren1997.vipvideoweb'
         minSdk 23
         targetSdk 35
         versionCode appVersionCode
-        versionName "1.0.${appVersionCode}"
+        versionName "1.1.${appVersionCode}"
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

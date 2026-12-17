@@ -221,8 +221,8 @@ try {
   const network = [];
   const media = silentMedia();
   const videoMedia = readFileSync(new URL('./assets/player-h264-aac.mp4', import.meta.url));
-  async function context(viewport, nativeMedia = true, realServices = false, initialHash = '', userAgent = '') {
-    const value = await browser.newContext({ viewport, ...(userAgent ? { userAgent } : {}) });
+  async function context(viewport, nativeMedia = true, realServices = false, initialHash = '', userAgent = '', hasTouch = false) {
+    const value = await browser.newContext({ viewport, hasTouch, ...(userAgent ? { userAgent } : {}) });
     const contextId = ++nextContextId;
     await value.route('**/*', async route => {
       const url = route.request().url();
@@ -852,6 +852,9 @@ try {
       await p.locator('nav a[href="#history"]').click();
       await p.getByRole('button', { name: `继续观看 ${cloudFilm.title}`, exact: true }).click();
       await p.getByRole('button', { name: '继续播放已转存文件', exact: true }).waitFor();
+      const discovery = p.locator('.quark-discovery');
+      assert.equal(await discovery.evaluate(element => element.open), false, '已有续播资产默认折叠其他版本');
+      await discovery.locator('summary').filter({ hasText: '搜索其他版本' }).click();
       await p.getByLabel('夸克视频文件', { exact: true }).locator('option[value="file-1"]').waitFor({ state: 'attached' });
       assert.equal(quarkCount('/api/quark/prepare'), prepares + 2, '已有续播资产时不因重新搜索而自动转存另一个版本');
     });
@@ -884,6 +887,112 @@ try {
     const first = await video.evaluate(video => ({ width: video.videoWidth, height: video.videoHeight, frames: video.getVideoPlaybackQuality().totalVideoFrames, time: video.currentTime }));
     assert.ok(first.width > 0 && first.height > 0 && first.frames > 0, `${label}必须有实际视频画面`);
     await until(() => video.evaluate(video => ({ frames: video.getVideoPlaybackQuality().totalVideoFrames, time: video.currentTime })).then(next => next.frames > first.frames && next.time > first.time), `${label}视频帧与时间递增`);
+  }
+
+  async function verifyLibraryInteractions() {
+    const before = app.store.config();
+    const movie = { key: 'library-first', title: '我，许可', year: '2026', source: 'first', type: 'movie', id: 'library-first' };
+    const other = { ...movie, key: 'library-next', title: '回到夏天', year: '2024', id: 'library-next' };
+    const url = 'https://fixtures.example/library-direct.mp4';
+    const link = { key: 'link:' + url, url, title: 'fixtures.example', position: 7, duration: 30, mode: 'direct' };
+    const saved = ['favorites', 'history'].map(kind => [kind, app.store.list(kind)]);
+    const errorsAtStart = errors.length;
+    let mobile, desktop, tv;
+    try {
+      app.store.setConfig({ ...before, showAdult: false, sources: [{ id: 'first', name: '第一源', api: 'https://api.example.com/first', enabled: true }] });
+      for (const [kind] of saved) {
+        app.store.remove(kind, null);
+        for (const row of [movie, other, { ...movie, category: 'adult', key: 'hidden', title: '隐藏影片' }]) app.store.save(kind, row);
+      }
+      app.store.save('history', link);
+      desktop = await context({ width: 1280, height: 800 }, true, false, '#history');
+      const p = desktop.page;
+      const delayed = async (endpoint, trigger, next) => {
+        const request = p.waitForRequest(r => r.method() === 'DELETE' && r.url().startsWith(base + endpoint));
+        let resume;
+        const gate = new Promise(resolve => { resume = resolve; });
+        const handler = async route => {
+          const response = await route.fetch();
+          await gate;
+          await route.fulfill({ response });
+        };
+        await p.route(base + endpoint + '*', handler);
+        try {
+          await trigger(); await request; await next();
+          const settled = p.waitForEvent('requestfinished', r => r.method() === 'DELETE' && r.url().startsWith(base + endpoint));
+          resume(); await settled;
+          await p.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        } finally { resume(); await p.unroute(base + endpoint + '*', handler); }
+      };
+      p.once('dialog', dialog => dialog.accept());
+      await delayed('/api/history', () => p.getByRole('button', { name: '清空观看记录' }).click(), async () => {
+        await p.locator('nav a[href="#favorites"]').click();
+        await p.getByRole('button', { name: '播放 我，许可' }).waitFor();
+      });
+      assert.equal(await p.getByRole('button', { name: '播放 我，许可' }).isVisible(), true, '清空历史后迟到的响应不能覆盖收藏页');
+      let video;
+      await delayed('/api/favorites', () => p.getByRole('button', { name: '移除 回到夏天' }).click(), async () => {
+        await p.evaluate(url => { location.hash = '#link?url=' + encodeURIComponent(url); }, url);
+        video = await p.locator('video').elementHandle();
+      });
+      assert.ok(await video.evaluate(v => v.isConnected), '取消收藏后迟到的响应不能卸载新播放器');
+      await desktop.value.close(); desktop = null;
+      app.store.save('history', link); app.store.save('history', movie); app.store.save('favorites', other);
+      mobile = await context({ width: 390, height: 844 }, true, false, '#link?url=' + encodeURIComponent(url) + '&resume=1', '', true);
+      const m = mobile.page, player = m.locator('video'), controls = m.locator('#full-film-controls');
+      await until(() => player.evaluate(v => v.readyState >= 2 && !v.paused && v.currentTime >= 6.9).catch(() => false), '刷新链接续播页仍从服务器历史恢复');
+      await player.evaluate(v => { v.loop = true; });
+      await controls.waitFor({ state: 'hidden' });
+      const behindPlay = await player.evaluate(v => {
+        const button = document.querySelector('#full-film-controls .player-toolbar button').getBoundingClientRect();
+        const frame = v.getBoundingClientRect();
+        return { x: button.left + button.width / 2 - frame.left, y: button.top + button.height / 2 - frame.top };
+      });
+      await player.tap({ position: behindPlay });
+      await controls.waitFor({ state: 'visible' });
+      assert.equal(await player.evaluate(v => v.paused), false, '首次轻触只唤醒控件');
+      await controls.tap({ position: { x: 2, y: 2 } });
+      assert.equal(await player.evaluate(v => v.paused), false, '控制区空白不切换播放');
+      await player.tap({ position: { x: 30, y: 30 } });
+      assert.equal(await player.evaluate(v => v.paused), true, '控件可见时轻触画面可以暂停');
+      await m.locator('nav a[href="#history"]').click();
+      const filter = m.getByRole('searchbox', { name: '筛选观看记录' });
+      await filter.waitFor();
+      const reads = apiReads.filter(r => r.contextId === mobile.contextId).length;
+      await filter.fill('我许可 ２０２６');
+      assert.equal(await m.locator('.media-card:visible').count(), 1);
+      assert.equal(await m.locator('.link-history-item:visible').count(), 0);
+      assert.equal(await m.getByRole('button', { name: '清空观看记录' }).isVisible(), false, '筛选时不显示清空全部记录按钮');
+      await filter.fill('FIXTURES');
+      assert.equal(await m.locator('.media-card:visible').count(), 0);
+      assert.equal(await m.locator('.link-history-item:visible').count(), 1);
+      await filter.fill('隐藏影片');
+      await m.getByText('没有匹配的记录').waitFor();
+      assert.ok(await m.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await m.getByRole('button', { name: '重置筛选' }).tap();
+      assert.equal(await m.locator('.media-card:visible').count(), 1);
+      assert.equal(apiReads.filter(r => r.contextId === mobile.contextId).length, reads, '本地筛选不重新请求服务器');
+      tv = await context({ width: 1280, height: 720 }, true, false, '#favorites', 'VIPVideoWebTV/1.1');
+      const t = tv.page, tvFilter = t.getByRole('searchbox', { name: '筛选我的收藏' });
+      await tvFilter.fill('第一源');
+      await t.keyboard.press('ArrowDown');
+      assert.ok(await t.locator('.poster-link:focus').count(), '遥控从筛选框可进入海报');
+      const remove = t.getByRole('button', { name: '移除 我，许可' });
+      assert.ok((await remove.boundingBox()).height >= 48);
+      await remove.focus(); await t.keyboard.press('Enter');
+      await remove.waitFor({ state: 'detached' });
+      assert.equal(await tvFilter.inputValue(), '第一源');
+      assert.equal(await t.locator('.poster-link:focus').getAttribute('aria-label'), '播放 回到夏天');
+      assert.deepEqual(errors.slice(errorsAtStart), []);
+      console.log('PASS 收藏与历史本地筛选、延迟删除隔离、遥控焦点、链接续播和触屏唤醒');
+    } finally {
+      for (const isolated of [desktop, mobile, tv]) await isolated?.value.close();
+      app.store.setConfig(before);
+      for (const [kind, rows] of saved) {
+        app.store.remove(kind, null);
+        for (const row of rows.reverse()) app.store.save(kind, row);
+      }
+    }
   }
 
   async function verifyNativeFullscreenControls() {
@@ -2307,7 +2416,14 @@ try {
       await panel.getByRole('button', { name: '重试搜索', exact: true }).click(); await p.getByLabel('夸克视频文件', { exact: true }).locator('option[value="file-1"]').waitFor({ state: 'attached' });
       assert.equal(quarkCount('/api/quark/resources'), count + 1); await p.getByLabel('夸克视频文件', { exact: true }).selectOption('file-1'); assert.equal(await panel.getByRole('button', { name: '转存所选单集', exact: true }).isDisabled(), true);
       const google = new URL(await panel.getByRole('link', { name: '用浏览器查 Google ↗', exact: true }).getAttribute('href')); assert.equal(google.searchParams.get('q'), `${cloudFilm.title} ${cloudFilm.year} 夸克 网盘`); assert.equal(google.searchParams.get('tbs'), 'sbd:1'); assert.equal(google.searchParams.get('hl'), 'zh-CN'); assert.equal(google.searchParams.has('udm'), false); assert.equal(google.searchParams.has('num'), false);
-      await panel.getByRole('button', { name: '查找更多公开资源', exact: true }).click(); await panel.getByText(/找到新增3条可用分享/).waitFor(); assert.equal(await p.locator('video').count(), 0);
+      await panel.getByText(/找到新增3条可用分享/).waitFor();
+      const retry = quarkRequests.filter(row => row.path === '/api/quark/resources').at(-1);
+      assert.equal(retry.query.web, '1'); assert.equal(retry.query.restart, '1');
+      await panel.getByRole('button', { name: '查找更多公开资源', exact: true }).click();
+      await panel.getByText(/本轮未发现新增可用资源/).waitFor();
+      assert.equal(quarkCount('/api/quark/resources'), count + 2, '更多搜索请求下一批，重复分享不计作新增');
+      assert.equal(await p.getByLabel('夸克视频文件', { exact: true }).inputValue(), 'file-1');
+      assert.equal(await p.locator('video').count(), 0);
       console.log('PASS 未连接账号仍查匿名分享/文件、失败可手动重试和更多搜索、Google日期参数；个人转存保持禁用且不加载播放器');
     });
   }
@@ -2538,9 +2654,11 @@ try {
   }
 
   async function verifyQuarkChoices() {
-    await withCloudFixture(async open => {
-      quarkChoicesFixture = true;
-      for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
+    // Both layouts start without a saved file. A previous transfer would
+    // intentionally suppress automatic search and the held file request.
+    for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
+      await withCloudFixture(async open => {
+        quarkChoicesFixture = true;
         quarkFilesFixture = 'hold'; const { page: p } = await open({ viewport }); const share = p.getByLabel('夸克分享资源', { exact: true }), files = p.getByLabel('夸克视频文件', { exact: true }), transfer = p.getByRole('button', { name: '转存所选单集', exact: true });
         await until(() => heldQuarkFileReads.has('share-first'), '首分享文件加载中');
         if (!await p.locator('.quark-discovery').evaluate(el => el.open)) await p.locator('.quark-discovery > summary').click();
@@ -2550,9 +2668,9 @@ try {
         const playCalls = quarkCount('/api/quark/playback'); await transfer.click(); await p.getByRole('button', { name: '夸克播放', exact: true }).waitFor(); assert.equal(quarkCount('/api/quark/playback'), playCalls); assert.equal(await p.locator('video').count(), 0); await playCloudFile(p);
         assert.deepEqual({ source: quarkRequests.filter(row => row.path === '/api/quark/prepare').at(-1).body.source, auto: quarkRequests.filter(row => row.path === '/api/quark/prepare').at(-1).body.auto }, { source: 'quark-library', auto: false });
         await p.getByLabel('夸克当前集数', { exact: true }).selectOption('1'); await until(() => files.isEnabled(), '切集重新列文件'); quarkFilesFixture = 'account'; await share.selectOption('share-first'); await p.getByText(/夸克账号登录已失效/).waitFor(); assert.equal(await p.locator('#app-view').isVisible(), true);
-      }
-      console.log('PASS 独立手选文件加载/403重试/旧响应隔离、切集账号401不退出家庭登录、长标题手机桌面无溢出、手动转存完成仍须明确播放');
-    });
+      });
+    }
+    console.log('PASS 独立手选文件加载/403重试/旧响应隔离、切集账号401不退出家庭登录、长标题手机桌面无溢出、手动转存完成仍须明确播放');
   }
 
   async function verifyQuarkAutoplay() {
@@ -2594,7 +2712,12 @@ try {
     const before = app.store.config(); let isolated;
     try {
       isolated = await context({ width: 1440, height: 1000 }, true, false, '#settings'); const p = isolated.page;
-      const panels = p.locator('details.settings-section'); await panels.first().waitFor(); assert.equal(await panels.count(), 9); assert.equal(await p.locator('details.settings-section[open]').count(), 0, '长列表默认收起');
+      const panels = p.locator('details.settings-section'); await panels.first().waitFor();
+      assert.deepEqual(await panels.locator(':scope > summary > h2').allTextContents(), [
+        '分类显示', '导入资源配置', '夸克片库收录进度', '影视源维护', '夸克网盘',
+        '影视源', '影视源订阅', '电视直播源', '平台入口', '解析线路',
+      ], '设置目录包含片库收录进度和全部配置入口');
+      assert.equal(await p.locator('details.settings-section[open]').count(), 0, '长列表默认收起');
       const desktopHeight = await p.locator('.settings-directory').evaluate(element => element.getBoundingClientRect().height); assert.ok(desktopHeight < 650, '桌面首屏为简短设置目录');
       await p.screenshot({ path: join(output, 'desktop-settings-compact.png'), fullPage: true });
       await p.setViewportSize({ width: 390, height: 844 }); const phoneHeight = await p.locator('.settings-directory').evaluate(element => element.getBoundingClientRect().height); assert.ok(phoneHeight < 850, '手机设置目录无需翻多页'); assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1);
@@ -2631,6 +2754,28 @@ try {
   }
 
   async function verifyQuarkProgressReadiness() {
+    await withCloudFixture(async open => {
+      quarkMode = 'hls';
+      const { page: p } = await open({ clock: true });
+      await prepareCloudFile(p);
+      await playCloudFile(p);
+      const video = p.locator('video'), progress = quarkProgress.length;
+      await until(() => video.evaluate(v => v.currentTime > .25 && !v.paused), 'HLS 已播放部分正片');
+      const { position, duration, detached } = await video.evaluate(v => {
+        const instance = window.cloudHlsInstances.at(-1), destroy = instance.destroy.bind(instance);
+        // Model Hls.js releasing the media source synchronously on destroy.
+        instance.destroy = () => { destroy(); v.removeAttribute('src'); v.load(); };
+        const position = v.currentTime, duration = v.duration;
+        window.dispatchEvent(new PageTransitionEvent('pagehide'));
+        return { position, duration, detached: v.readyState === 0 };
+      });
+      assert.equal(detached, true);
+      await until(() => quarkProgress.slice(progress).some(row => row.position === position && row.duration === duration), '离页前保留夸克 HLS 的时间与原片时长');
+      await until(() => {
+        const saved = app.store.get('history', cloudFilm.key);
+        return saved?.position === position && saved.duration === duration;
+      }, '家庭记录与离页时的视频进度一致');
+    });
     await withCloudFixture(async open => {
       quarkMode = 'requires'; quarkAssetPosition = 5; transcodeMode = 'enabled'; transcodeDuration = null; holdTranscode = true;
       const { page: p } = await open({ clock: true }); await prepareCloudFile(p); const progress = quarkProgress.length;
@@ -2800,6 +2945,42 @@ try {
       await playCloudFile(p);
       const video = p.locator('video'), frame = p.locator('.player-frame'), controls = p.locator('#full-film-controls'), timeline = p.getByLabel('原片进度', { exact: true }), volume = p.getByLabel('音量', { exact: true });
       const seekBadge = p.locator('#full-film-preview');
+      const checkRemote = async fullscreen => {
+        const tvOutput = resolve(process.env.TV_TEST_OUTPUT || '.test-output'); await mkdir(tvOutput, { recursive: true });
+        const press = async (key, selector) => {
+          await p.keyboard.press(key);
+          const focus = await p.evaluate(selector => ({ expected: document.activeElement.matches(selector), actual: document.activeElement.outerHTML.slice(0, 130) }), selector);
+          assert.ok(focus.expected, `电视遥控 ${key} 应聚焦 ${selector}，实际 ${focus.actual}`);
+        };
+        const back = async () => {
+          if (fullscreen) assert.equal(await p.evaluate(() => window.__vipTvBack()), true, '电视系统返回优先收起播放器子层');
+          else await p.keyboard.press('Escape');
+        };
+        const play = '.player-film-controls > .player-toolbar > button:first-child', subtitle = '[aria-controls="player-subtitle-menu"]';
+        const quality = p.getByLabel('播放画质', { exact: true }), before = await quality.inputValue();
+        await video.focus(); await press('ArrowDown', play);
+        await press('ArrowRight', '[aria-label="播放画质"]'); await press('ArrowRight', subtitle);
+        assert.equal(await quality.inputValue(), before, '横向经过画质选择不会触发重新转码');
+        const name = `${fullscreen ? 'full' : 'inline'}-${p.viewportSize().width}`;
+        assert.ok(await controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), '电视播放控制条无需内层滚动');
+        await frame.screenshot({ path: join(tvOutput, `tv-remote-${name}.png`) });
+        await press('Enter', '.subtitle-choice[aria-pressed=true]');
+        await frame.screenshot({ path: join(tvOutput, `tv-subtitles-${name}.png`) });
+        await press('ArrowUp', '.subtitle-close'); await press('ArrowDown', '.subtitle-choice');
+        await press('ArrowDown', '.subtitle-choice,.subtitle-actions button');
+        await back();
+        assert.ok(await p.evaluate(selector => document.activeElement.matches(selector), subtitle), '关闭字幕面板回到字幕键');
+        await press('ArrowRight', 'button');
+        assert.equal(await p.evaluate(() => document.activeElement.textContent), fullscreen ? '退出全屏' : '全屏');
+        await press('ArrowUp', '#full-film-progress'); await press('ArrowDown', play);
+        await back();
+        assert.ok(await video.evaluate(v => document.activeElement === v), '收起控制条应恢复视频焦点');
+        await video.dispatchEvent('pause');
+        await frame.dispatchEvent('pointerenter', { pointerType: 'mouse', clientX: 140, clientY: 130 });
+        assert.equal(await controls.isVisible(), false, '返回可立即收起遥控控制条');
+        assert.equal(await p.evaluate(() => Boolean(document.fullscreenElement)), fullscreen, '关闭控制条不提前退出全屏');
+        await press('ArrowDown', play); await press('ArrowUp', '#full-film-progress'); await press('ArrowUp', 'video');
+      };
       const seekGeometry = () => timeline.evaluate(input => {
         const badge = document.querySelector('#full-film-preview'), panel = input.closest('#full-film-controls');
         return { range: input.getBoundingClientRect().toJSON(), badge: badge.getBoundingClientRect().toJSON(), panel: panel.getBoundingClientRect().toJSON(), pageOverflow: document.documentElement.scrollWidth - innerWidth, panelOverflow: panel.scrollWidth - panel.clientWidth, verticalOverflow: panel.scrollHeight - panel.clientHeight };
@@ -2906,7 +3087,11 @@ try {
         await p.keyboard.press('ArrowLeft'); assert.ok(Math.abs(await video.evaluate(v => v.volume) - .95) < .001);
         await p.keyboard.press('ArrowRight'); assert.equal(await video.evaluate(v => v.volume), 1); assert.equal(await video.evaluate(v => v.muted), false);
       }
-      if (!tv) {
+      if (tv) {
+        const original = p.viewportSize();
+        await p.setViewportSize({ width: 1024, height: 576 }); await checkRemote(false);
+        await p.setViewportSize(original); await checkRemote(false);
+      } else {
         await openPlaybackSubtitles(p);
         await p.getByLabel('添加字幕文件', { exact: true }).setInputFiles({ name: 'timeline.srt', mimeType: 'text/plain', buffer: Buffer.from('1\n01:40:00,000 --> 01:40:03,000\n全片定位字幕\n') });
         await p.getByText('本机字幕已添加。', { exact: true }).waitFor();
@@ -2965,6 +3150,7 @@ try {
         for (const viewport of [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }]) {
           await p.setViewportSize(viewport);
           await rangeEdges(timeline, '原片进度'); await rangeEdges(volume, '音量'); await overlay();
+          await checkRemote(true);
           for (const button of await controls.getByRole('button').all()) for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']) {
             await button.focus(); await p.keyboard.press(key);
             assert.equal(await p.evaluate(() => document.fullscreenElement.contains(document.activeElement)), true, `TV全屏${key}不把焦点移到屏外控件`);
@@ -3153,7 +3339,8 @@ try {
       await video.evaluate(v => { window.qualityVideo = v; window.qualityEvents = []; for (const type of ['pause', 'play', 'loadedmetadata', 'loadeddata', 'playing', 'seeking', 'seeked']) v.addEventListener(type, () => window.qualityEvents.push({ type, token: new URL(v.currentSrc || location.href).searchParams.get('token'), time: v.currentTime, paused: v.paused, ready: v.readyState })); v.currentTime = 4; });
       await openPlaybackSubtitles(p); await p.getByLabel('添加字幕文件', { exact: true }).setInputFiles({ name: 'quality.srt', mimeType: 'text/plain', buffer: Buffer.from('1\n00:00:00,000 --> 00:00:10,000\n画质切换字幕\n') });
       await p.getByText('本机字幕已添加。', { exact: true }).waitFor();
-      await subtitleToolbarButton(p).click();
+      if (tv) await p.getByRole('button', { name: '关闭字幕面板' }).click();
+      else await subtitleToolbarButton(p).click();
       assert.deepEqual(await quality.locator('option').allTextContents(), ['4K', '1080p', '720p']); assert.equal(await quality.inputValue(), 'q1', '默认保持服务端选中的1080而非最高4K'); assert.match(await mode.textContent(), /夸克官方播放/);
       await p.locator('.player-frame').evaluate(frame => { frame.requestFullscreen = () => Promise.reject(new Error('本次全屏被浏览器拒绝')); });
       await p.getByRole('button', { name: '全屏', exact: true }).click(); await p.getByText('本次全屏被浏览器拒绝', { exact: true }).waitFor();
@@ -3164,13 +3351,18 @@ try {
       assert.deepEqual(await quality.evaluate(select => ['ArrowDown', 'Enter'].map(key => { const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }); select.dispatchEvent(event); return event.defaultPrevented; })), [false, false], '方向及确认键交给画质select');
       if (tv) { await p.keyboard.press('ArrowUp'); await p.keyboard.press('Enter'); } else await quality.selectOption('q0');
       try { await until(() => video.evaluate(v => v.currentSrc.includes('token=q0') && v.readyState >= 2 && !v.seeking && !v.paused && v.currentTime >= 4).catch(() => false), '官方MP4切档保留实际位置并继续播放'); }
-      catch (error) { console.error('官方切档诊断', { errors: errors.slice(-5), media: await p.evaluate(() => ({ events: window.qualityEvents, note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, duration: window.qualityVideo.duration, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }
+      catch (error) { console.error('官方切档诊断', { tv, errors: errors.slice(-5), media: await p.evaluate(() => ({ focus: document.activeElement.tagName, events: window.qualityEvents.map(e => e.type + '@' + e.time), note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, duration: window.qualityVideo.duration, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }
       const fullscreenSurface = p.locator('.player-frame .player-surface');
       await fullscreenSurface.hover({ position: { x: 100, y: 100 } }); await video.evaluate(v => v.focus()); await p.keyboard.press('Shift'); await p.clock.fastForward(4000); assert.equal(await quality.isVisible(), false, '官方全屏播放闲置时隐藏画质控件'); await fullscreenSurface.hover({ position: { x: 120, y: 100 } }); await quality.waitFor();
       assert.equal(await video.evaluate(v => v === window.qualityVideo), true, '切档保留同一播放器及全屏'); assert.equal(await p.evaluate(() => Boolean(document.fullscreenElement)), true);
       const subtitlePanel = await openPlaybackSubtitles(p);
       assert.equal(await subtitleChoice(subtitlePanel, 'quality.srt').getAttribute('aria-pressed'), 'true');
-      await subtitleToolbarButton(p).click();
+      if (tv) {
+        assert.equal(await subtitleChoice(subtitlePanel, 'quality.srt').evaluate(el => el === document.activeElement), true, '遥控重开字幕回到已选字幕');
+        await p.keyboard.press('ArrowUp'); assert.ok(await subtitleOff(subtitlePanel).evaluate(el => el === document.activeElement));
+        await p.keyboard.press('ArrowDown'); assert.ok(await subtitleChoice(subtitlePanel, 'quality.srt').evaluate(el => el === document.activeElement));
+        assert.equal(await p.evaluate(() => window.__vipTvBack()), true);
+      } else await subtitleToolbarButton(p).click();
       await until(() => p.locator('video track').evaluate(t => t.track.cues?.[0]?.text === '画质切换字幕'), '切档恢复外挂字幕');
       await video.evaluate(v => { v.currentTime = 5; v.pause(); }); await until(() => video.evaluate(v => v.paused && !v.seeking && Math.abs(v.currentTime - 5) < .1), '原档实际暂停并完成定位'); await quality.selectOption('q2');
       try { await until(() => video.evaluate(v => v.currentSrc.includes('token=q2') && v.readyState >= 2 && v.paused && Math.abs(v.currentTime - 5) < .1).catch(() => false), '暂停中切官方HLS档保留暂停和位置'); }
@@ -3729,14 +3921,35 @@ try {
       for (const viewport of [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }]) {
         await p.setViewportSize(viewport);
         await p.locator('nav a[href="#home"]').focus(); await p.keyboard.press('Enter');
-        const genre = p.getByLabel('影片类型', { exact: true }); await genre.waitFor(); await genre.focus();
-        const previousGenre = await genre.elementHandle(); await p.keyboard.press('ArrowDown');
+        const toggle = p.locator('.tv-filter-toggle');
+        const firstHome = p.locator('#browse-results .poster-link').first();
+        await firstHome.waitFor();
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        await p.locator('.category-tabs .selected').focus(); await p.keyboard.press('ArrowDown');
+        assert.ok(await firstHome.evaluate(el => el === document.activeElement), '分类下一步直达海报');
+        await captureLayout(`tv-${viewport.width}-home`);
+        await p.keyboard.press('ArrowLeft');
+        assert.equal(await p.evaluate(() => document.activeElement.getAttribute('href')), '#home');
+        await p.keyboard.press('ArrowRight');
+        assert.ok(await firstHome.evaluate(el => el === document.activeElement), '侧栏右键回到刚才的海报');
+        await p.keyboard.press('ArrowUp');
+        assert.ok(await p.locator('.category-tabs .selected').evaluate(el => el === document.activeElement));
+        await toggle.focus(); await p.keyboard.press('Enter');
+        const genre = p.getByLabel('影片类型', { exact: true }); await genre.waitFor();
+        assert.ok(await genre.evaluate(el => el === document.activeElement));
+        await p.keyboard.press('ArrowDown');
+        assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), '影片平台');
+        await p.keyboard.press('ArrowUp');
+        const previousGenre = await genre.elementHandle(); await genre.selectOption({ index: 1 });
         await until(() => previousGenre.evaluate(el => !el.isConnected), 'TV筛选路由完成重绘'); await previousGenre.dispose();
         await until(() => genre.inputValue().then(value => value !== ''), 'TV遥控类型筛选');
         try { await until(() => genre.evaluate(el => el === document.activeElement), '筛选刷新保留原控件焦点'); }
         catch (error) { console.error('TV_FILTER_FOCUS', JSON.stringify(await p.evaluate(() => ({ width: innerWidth, hash: location.hash, active: document.activeElement.outerHTML.slice(0, 500) })))); throw error; }
         await p.keyboard.press('ArrowRight'); assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), '上映年份', '选择器可用左右键离开，不困在选项里');
         await captureLayout(`tv-${viewport.width}-home-filters`);
+        assert.equal(await p.evaluate(() => window.__vipTvBack()), true);
+        assert.ok(await toggle.evaluate(el => el === document.activeElement && el.getAttribute('aria-expanded') === 'false'));
+        assert.equal(await p.evaluate(() => window.__vipTvBack()), false, '首页返回交还应用菜单');
         await p.locator('nav a[href="#settings"]').focus(); await p.keyboard.press('Enter');
         const summaries = p.locator('details.settings-section > summary'); await summaries.first().waitFor();
         await summaries.first().focus();
@@ -3756,6 +3969,9 @@ try {
         assert.equal(await p.evaluate(() => Boolean(document.activeElement.closest('details.settings-section[open]'))), true, `末尾设置展开后控件可达 ${await p.evaluate(() => JSON.stringify({ width: innerWidth, active: document.activeElement.outerHTML.slice(0, 300) }))}`);
         await captureLayout(`tv-${viewport.width}-settings-scroll`);
         await p.locator('nav a[href="#quark"]').focus(); await p.keyboard.press('Enter');
+        await p.locator('.quark-library-section .tv-filter-toggle').waitFor();
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        await toggle.focus(); await p.keyboard.press('Enter');
         const cinemaSort = quarkFilter(p, '影片排序');
         const release = filterTag(cinemaSort, '最新'), score = filterTag(cinemaSort, '高分好评');
         await filterTag(cinemaSort, '最热').focus(); await p.keyboard.press('ArrowRight');
@@ -3768,6 +3984,11 @@ try {
         const cloudPoster = p.getByRole('button', { name: `查看 ${cloudMovie.title}`, exact: true }); await cloudPoster.waitFor();
         await p.locator('.category-tabs button').first().focus(); await p.keyboard.press('ArrowDown');
         assert.equal(await p.evaluate(() => Boolean(document.activeElement.closest('.quark-filter-tags'))), true, 'TV影院分类下键进入筛选');
+        await captureLayout(`tv-${viewport.width}-cinema-filters`);
+        await p.keyboard.press('Escape');
+        assert.ok(await toggle.evaluate(el => el === document.activeElement && el.getAttribute('aria-expanded') === 'false'));
+        await p.keyboard.press('ArrowDown');
+        assert.ok(await p.locator('#quark-library-results .poster-link').first().evaluate(el => el === document.activeElement));
         await cloudPoster.focus(); await captureLayout(`tv-${viewport.width}-cinema`); await p.keyboard.press('Enter');
         await p.locator('#quark-resources').waitFor();
         const moreResources = p.getByRole('button', { name: '查找更多公开资源', exact: true });
@@ -3950,16 +4171,22 @@ try {
         const { page: tv } = await open({ hash: '#quark', tv: true, viewport: { width: 1280, height: 720 } });
         await tv.getByRole('button', { name: '查看 夸克新片样例', exact: true }).waitFor();
         const tvCountry = quarkFilter(tv, '制片国家/地区'), china = filterTag(tvCountry, '中国');
-        await filterTag(tvCountry, '全部国家/地区').focus(); await tv.keyboard.press('ArrowRight');
+        await tv.locator('.tv-filter-toggle').focus(); await tv.keyboard.press('Enter');
+        for (let i = 0; i < 3; i++) await tv.keyboard.press('ArrowDown');
+        assert.ok(await filterTag(tvCountry, '全部国家/地区').evaluate(el => el === document.activeElement));
+        await tv.keyboard.press('ArrowRight');
         assert.ok(await china.evaluate(el => el === document.activeElement), '遥控右键可导航至中国标签');
         await tv.keyboard.press('Enter');
         await until(() => china.evaluate(el => el === document.activeElement && el.getAttribute('aria-pressed') === 'true'), '遥控确定地区后保留选择和焦点');
+        await tv.keyboard.press('ArrowDown'); await tv.keyboard.press('Enter');
+        assert.ok(await tv.locator('.tv-filter-panel').isHidden(), '查看影片收起筛选');
         await verifyCatalogFilterStates(p);
       });
     } finally { facetScenario = wasEnabled; }
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
-  if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
+  if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
+  else if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
   else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkCatalogStatus(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyAutomaticQuarkSubtitles]) await verify(); }
   else if (process.argv.includes('--quark-qas-only')) await verifyQuarkTelegramSearch();
@@ -3997,6 +4224,12 @@ try {
   assert.equal(await page.getByRole('button', { name: '三级', exact: true }).count(), 0, '默认隐藏三级分类');
   await page.screenshot({ path: join(output, 'desktop-home.png'), fullPage: true });
   console.log('PASS 桌面登录与初始空配置');
+  const release = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  assert.ok((await page.locator('.page-footer').textContent()).includes('VipVideo Web ' + release));
+  assert.deepEqual(await page.locator('.client-downloads a').evaluateAll(links => links.map(a => a.href)), [
+    'https://github.com/loren1997/vipvideo-web/releases/download/windows-latest/VipVideo-Windows.msi',
+    'https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-Web.apk',
+  ]);
 
   await page.locator('nav a[href="#settings"]').click();
   await openSettingsSection(page, '导入资源配置');
@@ -4364,20 +4597,21 @@ try {
   assert.deepEqual(app.store.config().subscriptions.map(item => [item.id, item.enabled]), [['extra-subscription', false], ['main-subscription', true]]);
   assert.equal(app.store.config().showAdult, false, '新增配置不能覆盖共享显示偏好');
   await openSettingsSection(page, '影视源维护');
+  const sourceStatus = page.locator('.settings-section').filter({ has: page.getByRole('heading', { name: '影视源维护', exact: true }) }).locator('.maintenance-status');
   await page.getByRole('button', { name: '立即检测影视源', exact: true }).click();
-  await until(() => page.locator('.maintenance-status').textContent().then(text => text.includes('固定检测失败')), '检测结果持久展示');
+  await until(() => sourceStatus.textContent().then(text => text.includes('固定检测失败')), '检测结果持久展示');
   assert.equal(maintenance.probeCount, 1);
   await page.getByRole('button', { name: '立即更新订阅', exact: true }).click();
   await until(() => app.store.config().sources.some(item => item.id === 'subscription-imported'), '订阅按标识新增影视源');
   await until(() => page.getByLabel('影视源 5 显示名称', { exact: true }).inputValue().then(value => value === '订阅导入源').catch(() => false), '订阅更新后刷新可编辑配置');
-  await page.locator('.maintenance-status').getByText(/最近订阅更新/).waitFor();
-  assert.match(await page.locator('.maintenance-status').textContent(), /最近订阅更新/);
+  await sourceStatus.getByText(/最近订阅更新/).waitFor();
+  assert.match(await sourceStatus.textContent(), /最近订阅更新/);
   await page.getByRole('button', { name: '发现新订阅', exact: true }).click();
   await until(() => app.store.config().subscriptions.some(item => item.id === 'discovered-fixture'), '公开订阅发现自动加入配置');
   await until(() => page.getByLabel('影视源订阅 3 显示名称', { exact: true }).inputValue().then(value => value === '新发现订阅样例').catch(() => false), '发现后刷新设置草稿');
   assert.equal(maintenance.discoverCount, 1);
-  await page.locator('.maintenance-status').getByText(/新增 1 个订阅/).waitFor();
-  assert.match(await page.locator('.maintenance-status').textContent(), /新增 1 个订阅/);
+  await sourceStatus.getByText(/新增 1 个订阅/).waitFor();
+  assert.match(await sourceStatus.textContent(), /新增 1 个订阅/);
   const reads = maintenance.statusReads; await page.waitForTimeout(250); assert.equal(maintenance.statusReads, reads, '设置页不启用常驻状态轮询');
   console.log('PASS 订阅和直播源新增编辑排序停用、手动检测失败状态、订阅更新刷新配置');
 
@@ -4939,6 +5173,7 @@ try {
   assert.equal(await qp.getByRole('button', { name: '播放频道 卫视清晰度样例', exact: true }).count(), 0);
   await qualityContext.value.close(); channels.splice(channels.indexOf(qualityChannel), 3);
   console.log('PASS 卫视/地方/央视入口、manifest/bitstream可信质量标记、HD名称不冒充质量、最高质量raw选线和故障720p备用、派生URL及Hls起始层、手机桌面');
+  await verifyLibraryInteractions();
   await verifyBitstreamInitialLevel();
   await verifyProgressiveMetadata();
   await verifyAdSkipping();

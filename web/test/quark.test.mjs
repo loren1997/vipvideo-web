@@ -3108,6 +3108,18 @@ test('explicit zero-day retention survives restart and still protects incomplete
   await assert.rejects(restarted.configure({ retentionDays: -1 }), cause => cause.status === 400);
 });
 
+test('a stale near-end save cannot replace a rewind or enable watched-file cleanup', async t => {
+  const { service, state, connect, save } = await fixture(t);
+  await connect({ cleanupEnabled: true });
+  const saved = await save();
+  await service.progress(saved.assetId, { position: 15, duration: 100, ended: false });
+  const result = await service.progress(saved.assetId, { position: 100, duration: 100, ended: true }, () => false);
+  assert.deepEqual(result, { saved: false, stale: true });
+  state.clock += 8 * DAY;
+  assert.equal((await service.cleanup()).checked, 0);
+  assert.equal(state.deletes.length, 0);
+});
+
 test('a known near-end position marks watched after a paused seek; replay and active leases block deletion', async t => {
   const { service, state, connect, save } = await fixture(t); await connect({ cleanupEnabled: true }); const saved = await save();
   assert.equal((await service.progress(saved.assetId, { position: 97, duration: 100, ended: false })).ended, false); assert.equal((await service.progress(saved.assetId, { position: 50, duration: 100, ended: true })).watchedAt, null);

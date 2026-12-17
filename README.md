@@ -1,5 +1,19 @@
 # VipVideo Web 播放器（Docker / NAS）
 
+## 在其他设备上观看
+
+各端连接同一台 NAS 即可共享收藏和观看记录。第一次连接请填写服务器根地址，例如 `http://192.168.1.20:3000`。安装客户端后仍需运行 NAS 服务。
+
+| 设备 | 安装包 | 说明 |
+| --- | --- | --- |
+| Windows 10 / 11 | [映家 MSI](https://github.com/loren1997/vipvideo-web/releases/download/windows-latest/VipVideo-Windows.msi) · [SHA256](https://github.com/loren1997/vipvideo-web/releases/download/windows-latest/VipVideo-Windows.msi.sha256) | [首次连接及地址设置](windows/README.md) |
+| Android 手机、平板和 Android TV | [通用 APK](https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-Web.apk) · [SHA256](https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-Web.apk.sha256) | [安装、遥控与本机字幕](README-ANDROID.md) |
+| 网页 | [NAS 部署与升级](README-WEB.md) | 浏览器访问服务器，登录后可在页脚查看网页版本和下载安装包 |
+
+1.1 系列支持在收藏和观看记录里按片名、年份或来源筛选。筛选时会隐藏清空全部记录的按钮。播放中离开页面会先读取进度，同一页中较早发出的保存请求晚到时会被忽略。安卓手机和电视可通过系统文件选择器打开本机字幕，触屏轻点画面可唤醒隐藏的控制栏。
+
+## 功能概览
+
 项目仓库：[loren1997/vipvideo-web](https://github.com/loren1997/vipvideo-web)。在原 VipVideo 上新增了家庭共享 Web 播放器，首页直接浏览电影、电视剧与动漫，点开自动选集播放，支持故障换源、手动换源、聚合搜索、收藏与续播。内置爱坤、暴风和豪华三个经过接口及 HLS 抽样检查的影视源。
 
 新增明确广告区间跳过、失效源隔离恢复，以及可选夸克资源发现、当前单集转存与网页播放。开启定期清理后，只删除本应用转存且已观看完并超过保留期的文件；默认保留 7 天。详见 [夸克设置与部署](README-QUARK.md)。

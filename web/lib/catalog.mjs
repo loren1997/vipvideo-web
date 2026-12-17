@@ -174,11 +174,13 @@ function aggregate(results, category) {
   for (const result of results) {
     if (result.error) failedSources.push({ source: result.source.id, name: result.source.name, error: result.error.message });
     for (const item of catalogItems(result, category)) {
-      const { source, id, ...fields } = item;
-      if (!groups.has(item.key)) groups.set(item.key, { ...fields, items: [] });
+      if (!groups.has(item.key)) {
+        const { source, id, ...fields } = item;
+        groups.set(item.key, { ...fields, items: [] });
+      }
       const group = groups.get(item.key);
       if (item.category === 'adult') group.category = 'adult';
-      if (!group.items.some(existing => existing.source === item.source && existing.id === item.id)) group.items.push({ ...fields, source, id });
+      if (!group.items.some(existing => existing.source === item.source && existing.id === item.id)) group.items.push(item);
       for (const field of ['poster', 'typeName', 'remarks']) if (!group[field] && item[field]) group[field] = item[field];
       if (item.releaseDate && (!group.releaseDate || item.releaseDate < group.releaseDate)) group.releaseDate = item.releaseDate;
       group.genres = [...new Set([...group.genres, ...item.genres])];
@@ -190,7 +192,7 @@ function aggregate(results, category) {
   return { groups: [...groups.values()], failedSources };
 }
 
-function browseSnapshot(entry, category) {
+function catalogSnapshot(entry, category) {
   return entry.snapshot ??= aggregate(entry.results.filter(Boolean), category);
 }
 
@@ -454,7 +456,9 @@ export function createCatalog({ request = networkRequest } = {}) {
       const key = JSON.stringify([signature(config), q]);
       return batch(searchCache, key, 30000, sources,
         async source => ({ videos: (await classifiedVideos(source, await query(source, { wd: q }))).filter(video => config.showAdult === true || !adultVideo(video)) }),
-        results => aggregate(results), progressive);
+        // batch invalidates the snapshot as each source finishes. Keep the
+        // per-request completion and pending flags out of the cached groups.
+        (_, entry) => ({ ...catalogSnapshot(entry) }), progressive);
     },
 
     async browse(config, { category = 'movie', page = 1, source: sourceId, progressive = false, resume = false, genre = '', year = '', country = '', platform = '', sort = 'updated' } = {}) {
@@ -474,7 +478,7 @@ export function createCatalog({ request = networkRequest } = {}) {
       const scope = JSON.stringify([signature(config), category, sourceId, genre]);
       const key = JSON.stringify([scope, page, year]);
       return batch(browseCache, key, 180000, sources, (source, signal, partialPages) => sourceBrowse(source, category, page, filters, signal, partialPages), (results, entry) => {
-        const snapshot = browseSnapshot(entry, category);
+        const snapshot = catalogSnapshot(entry, category);
         const facets = { genres: Object.keys(GENRES), years: new Set(), countries: new Set() };
         const matches = item => (!year || item.year === year) && (!country || item.countries.includes(country)) && (!platform || item.netflix);
         const result = { ...snapshot, groups: snapshot.groups.filter(matches) };
@@ -493,7 +497,7 @@ export function createCatalog({ request = networkRequest } = {}) {
         entry.facetScope = scope;
         for (const other of browseCache.values()) {
           if (other === entry || other.facetScope !== scope || other.done && other.expires <= Date.now()) continue;
-          const rows = browseSnapshot(other, category).groups;
+          const rows = catalogSnapshot(other, category).groups;
           collect(rows);
           if (!includeKnown || known.length >= 100) continue;
           for (const row of rows) {

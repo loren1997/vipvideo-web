@@ -145,6 +145,21 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const requireSession = owner => {
     if (!store.authenticated(owner)) throw Object.assign(new Error('登录会话已结束，请重新登录'), { status: 401 });
   };
+  // Keep only recent, per-document write numbers. A late save must not undo
+  // a seek, but a different page or family member may legitimately rewind.
+  const progressSequences = new Map();
+  const acceptProgress = (owner, path, key, order) => {
+    requireSession(owner);
+    if (order === undefined) return true;
+    if (typeof order?.page !== 'string' || !/^[a-f0-9]{32}$/.test(order.page) ||
+        !Number.isSafeInteger(order.sequence) || order.sequence < 1) throw badRequest('观看进度顺序无效');
+    const id = hashToken(JSON.stringify([owner, path, key, order.page]));
+    if (order.sequence <= (progressSequences.get(id) || 0)) return false;
+    progressSequences.delete(id);
+    progressSequences.set(id, order.sequence);
+    if (progressSequences.size > 512) progressSequences.delete(progressSequences.keys().next().value);
+    return true;
+  };
   const cloudSelection = async (input, owner) => {
     requireSession(owner);
     const snapshot = store.config(), line = Number(input?.line ?? 0), episode = Number(input?.episode ?? 0);
@@ -381,10 +396,10 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           return;
         }
         if (path === '/api/quark/progress' && method === 'POST') {
-          const input = await readBody(req);
-          return json(res, 200, await quarkService.progress(text(input?.assetId, '夸克影片标识', 200), {
+          const input = await readBody(req), assetId = text(input?.assetId, '夸克影片标识', 200);
+          return json(res, 200, await quarkService.progress(assetId, {
             position: input?.position, duration: input?.duration, ended: input?.ended,
-          }));
+          }, () => acceptProgress(hashToken(token), path, assetId, input.writeOrder)));
         }
         const cloudAsset = /^\/api\/quark\/media\/([a-f0-9]{32})$/.exec(path);
         if (cloudAsset && ['GET', 'HEAD'].includes(method)) return await cloudMedia.serve(req, res, cloudAsset[1], url.searchParams.get('token'));
@@ -616,7 +631,13 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         for (const kind of ['favorites', 'history']) {
           if (path !== `/api/${kind}`) continue;
           if (method === 'GET') return json(res, 200, visibleEntries(kind));
-          if (method === 'POST') return json(res, 200, store.save(kind, validateRecord(await readBody(req), kind === 'history')));
+          if (method === 'POST') {
+            const input = await readBody(req), record = validateRecord(input, kind === 'history');
+            if (kind === 'history' && !acceptProgress(hashToken(token), path, record.key, input.writeOrder)) {
+              return json(res, 200, { saved: false, stale: true });
+            }
+            return json(res, 200, store.save(kind, record));
+          }
           if (method === 'DELETE') {
             const key = url.searchParams.get('key');
             if (kind === 'favorites' && !key) throw badRequest('请指定要删除的收藏');

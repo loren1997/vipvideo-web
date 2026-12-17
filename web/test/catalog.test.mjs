@@ -185,6 +185,40 @@ test('progressive browse displays a ready source while a slow source continues, 
   assert.equal(complete.groups.length, 2); assert.equal(calls, 4);
 });
 
+test('search polling reuses merged groups until a source completes and isolates each response', async t => {
+  let release, calls = 0;
+  const slow = new Promise(resolve => { release = resolve; });
+  const catalog = createCatalog({ request: async url => {
+    calls++;
+    if (url.hostname === 'b.example') await slow;
+    return response([video(1, '同名作品', '2026', { vod_class: url.hostname === 'a.example' ? '喜剧' : '科幻' })]);
+  } });
+  const clone = globalThis.structuredClone, snapshots = [];
+  t.mock.method(globalThis, 'structuredClone', value => {
+    if (value?.groups) snapshots.push(value.groups);
+    return clone(value);
+  });
+  const poll = () => catalog.search(config, '同名', { progressive: true });
+  const first = await poll();
+  assert.equal(first.complete, false);
+  first.groups[0].items[0].title = 'mutated';
+  first.groups[0].genres.push('错误标签');
+  const second = await poll();
+  assert.equal(second.groups[0].items[0].title, '同名作品');
+  assert.deepEqual(second.groups[0].genres, ['喜剧']);
+  assert.deepEqual(second.pendingSources.map(item => item.source), ['b']);
+  assert.equal(snapshots[0], snapshots[1]);
+  release();
+  const complete = await catalog.search(config, '同名');
+  assert.notEqual(snapshots[1], snapshots[2]);
+  assert.deepEqual(complete.groups[0].genres, ['喜剧', '科幻']);
+  assert.deepEqual(complete.groups[0].items.map(item => item.source), ['a', 'b']);
+  assert.equal('pendingSources' in complete, false);
+  assert.equal((await poll()).complete, true);
+  assert.equal(snapshots[2], snapshots[3]);
+  assert.equal(calls, 2);
+});
+
 test('progressive request returns its loading state after 150ms even when all sources are stalled', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let release;

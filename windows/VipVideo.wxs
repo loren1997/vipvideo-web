@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="映家 VipVideo" Language="2052" Codepage="936" Version="$(var.Version)"
+           Manufacturer="VipVideo" UpgradeCode="F746828D-D2E3-4E63-953A-B0324DF0A9DC">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的映家。" />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="VipVideo.ico" SourceFile="VipVideo.ico" />
+    <Property Id="ARPPRODUCTICON" Value="VipVideo.ico" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLDIR" Name="VipVideoClient">
+          <Component Id="Client" Guid="1B111EF7-47EA-421F-913D-D59A48114570">
+            <File Id="Exe" Source="VipVideo.exe" />
+            <File Id="License" Source="LICENSE.txt" />
+            <RegistryValue Root="HKCU" Key="Software\VipVideo" Name="Version" Value="[ProductVersion]" Type="string" KeyPath="yes" />
+            <RemoveFolder Id="RemoveApp" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="Menu" Name="映家 VipVideo">
+          <Component Id="MenuLinks" Guid="840998F8-F0EA-4F70-9271-16B69435DBCA">
+            <Shortcut Id="Launch" Name="映家" Target="[INSTALLDIR]VipVideo.exe" WorkingDirectory="INSTALLDIR" Icon="VipVideo.ico" />
+            <Shortcut Id="Settings" Name="映家连接设置" Target="[INSTALLDIR]VipVideo.exe" Arguments="--settings" WorkingDirectory="INSTALLDIR" Icon="VipVideo.ico" />
+            <RegistryValue Root="HKCU" Key="Software\VipVideo" Name="Menu" Type="integer" Value="1" KeyPath="yes" />
+            <RemoveFolder Id="RemoveMenu" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="DesktopFolder">
+        <Component Id="DesktopLink" Guid="20000173-D869-4D4B-8AC6-DBDC1ACCB50A">
+          <Shortcut Id="Desktop" Name="映家" Target="[INSTALLDIR]VipVideo.exe" WorkingDirectory="INSTALLDIR" Icon="VipVideo.ico" />
+          <RegistryValue Root="HKCU" Key="Software\VipVideo" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="VipVideo" Title="映家" Level="1">
+      <ComponentRef Id="Client" />
+      <ComponentRef Id="MenuLinks" />
+      <ComponentRef Id="DesktopLink" />
+    </Feature>
+    <UIRef Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
+  </Product>
+</Wix>

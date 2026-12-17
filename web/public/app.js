@@ -19,6 +19,14 @@ let playVersion = 0;
 let toastTimer;
 let historyQueue = Promise.resolve();
 let quarkProgressQueue = Promise.resolve();
+// A pagehide keepalive can reach the server before earlier queued requests.
+// Order writes from this document without comparing device clocks or positions.
+const progressPage = window.crypto?.getRandomValues
+  ? Array.from(window.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('') : '';
+let progressSequence = 0;
+function progressWrite(body) {
+  return progressPage ? { ...body, writeOrder: { page: progressPage, sequence: ++progressSequence } } : body;
+}
 let importWarnings = [];
 const openSettingsSections = new Set();
 const defaultPreferences = { introSeconds: 0, outroSeconds: 0, autoNext: true, speed: 1, danmakuEnabled: true, danmakuRows: 1, skipAds: false, adRanges: [] };
@@ -48,15 +56,25 @@ function tvControls(root = document) {
 function tvFocusKey(element) {
   return `${element.closest('[data-focus-scope]')?.dataset.focusScope || ''}:${element.tagName}:${element.getAttribute('aria-label') || element.id || element.getAttribute('href') || element.textContent.trim().slice(0, 120)}`;
 }
+function tvAim(element) {
+  if (!element) return;
+  element.focus({ preventScroll: true });
+  const card = element.matches('.poster-link') && element.closest('.media-card');
+  (card || element).scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  tvRoutePending = false;
+}
 function tvFocusRoute(final = false) {
   if (!tvMode || $('#app-view').hidden) return;
   const controls = tvControls(content), saved = tvFocusHistory.get(location.hash);
   if (!controls.length && !final) return;
   let target = saved && controls.find(element => tvFocusKey(element) === saved.key);
   if (saved && !target && !final && !document.fullscreenElement) return;
-  const home = !location.hash || location.hash.split('?')[0] === '#home';
-  target ||= saved && controls[saved.index] || home && controls.find(element => element.matches('.category-tabs .selected')) || controls.find(element => element.matches('video,.poster-link,.channel-card')) || controls[0] || tvControls().find(element => element.matches('nav a[aria-current="page"]'));
-  if (target) { target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest', inline: 'nearest' }); tvRoutePending = false; }
+  target ||= controls.find(element => element.matches('.tv-catalog .category-tabs .selected'))
+    || saved && controls[saved.index]
+    || controls.find(element => element.matches('video,.poster-link,.channel-card,.quark-ready .primary,.quark-saved-file > button'))
+    || controls.find(element => element.matches('.quark-episode-choice select,.detail-actions .primary'))
+    || controls[0] || tvControls().find(element => element.matches('nav a[aria-current="page"]'));
+  tvAim(target);
 }
 document.addEventListener('focusin', event => {
   if (!tvMode || !content.contains(event.target)) return;
@@ -69,11 +87,65 @@ new MutationObserver(() => { if (tvRoutePending) tvFocusRoute(); else if (tvMode
 function moveTvFocus(key, current) {
   const candidates = tvControls(), horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
   if (!candidates.includes(current)) { tvFocusRoute(true); return; }
-  const sortGroup = key === 'ArrowDown' && current.closest('.quark-browse-controls .category-tabs') && $('.quark-filter-group', content);
+  const step = key === 'ArrowDown' || key === 'ArrowRight' ? 1 : -1;
+  const nav = $('nav a.active') || $('nav a');
+  if (current.matches('.sidebar nav a')) {
+    if (key === 'ArrowRight') tvFocusRoute(true);
+    else if (!horizontal) {
+      const links = tvControls(current.closest('nav'));
+      tvAim(links[links.indexOf(current) + step]);
+    }
+    return;
+  }
+  const catalog = current.closest('.tv-catalog');
+  if (catalog) {
+    const tabs = $('.browse-controls', catalog), toggle = $('.tv-filter-toggle', catalog);
+    const panel = $('.tv-filter-panel', catalog);
+    const first = $('.poster-link', catalog);
+    if (tabs.contains(current)) {
+      if (horizontal) {
+        const row = tvControls(tabs);
+        return tvAim(row[row.indexOf(current) + step] || (step < 0 && nav));
+      }
+      if (step < 0) return tvAim($('.quark-search-form input', catalog) || $('#logout'));
+      if (!panel.hidden) return tvAim(tvControls(panel)[0]);
+      if (first) return tvAim(first);
+    }
+    if (panel.contains(current)) {
+      const group = current.closest('.quark-filter-group');
+      if (current.matches('select')) {
+        const fields = tvControls(panel).filter(element => element.matches('select'));
+        const index = fields.indexOf(current) + step * (horizontal ? 1 : 3);
+        return tvAim(index < 0 ? toggle : fields[index] || $('.tv-filter-done', panel));
+      }
+      if (group && horizontal) {
+        const choices = tvControls(group);
+        return tvAim(choices[choices.indexOf(current) + step]);
+      }
+      if (!horizontal && (group || current.matches('.tv-filter-done'))) {
+        const rows = [...panel.querySelectorAll('.quark-filter-group,.tv-filter-done')];
+        const next = rows[rows.indexOf(group || current) + step];
+        if (next?.matches('.quark-filter-group')) return tvAim($('[aria-pressed="true"]', next) || $('button', next));
+        if (group) return tvAim(next || toggle);
+        if (step > 0) return current.click();
+      }
+    }
+    if (current.matches('.poster-link')) {
+      const rect = current.getBoundingClientRect(), start = first.getBoundingClientRect();
+      if (key === 'ArrowLeft' && Math.abs(rect.left - start.left) < 2) return tvAim(nav);
+      if (key === 'ArrowUp' && Math.abs(rect.top - start.top) < 2) return tvAim(panel.hidden ? $('.selected', tabs) : $('.tv-filter-done', panel));
+    }
+  }
+  if (key === 'ArrowDown' && current.closest('.library-search')) {
+    // The small remove buttons sit higher than each poster's centre.
+    // Enter results on a play target, never on a destructive action.
+    const first = candidates.find(el => el.matches('.library-page .poster-link,.library-page .link-history-item button:first-of-type'));
+    if (first) { first.focus(); tvRoutePending = false; return; }
+  }
   const rect = current.getBoundingClientRect(), x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
   let best, score = Infinity;
   for (const candidate of candidates) {
-    if (candidate === current || sortGroup && !sortGroup.contains(candidate)) continue;
+    if (candidate === current) continue;
     const box = candidate.getBoundingClientRect(), dx = box.left + box.width / 2 - x, dy = box.top + box.height / 2 - y;
     const primary = key === 'ArrowRight' ? dx : key === 'ArrowLeft' ? -dx : key === 'ArrowDown' ? dy : -dy;
     if (primary <= 3) continue;
@@ -81,7 +153,8 @@ function moveTvFocus(key, current) {
     const distance = primary + (overlap ? 0 : Math.abs(horizontal ? dy : dx) * 3 + 10000);
     if (distance < score) { score = distance; best = candidate; }
   }
-  if (best) { best.focus({ preventScroll: true }); best.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+  if (best?.matches('.sidebar nav a')) best = nav;
+  tvAim(best);
   tvRoutePending = false;
 }
 
@@ -524,6 +597,35 @@ function browseParams(category, source = '', filters = {}) {
   return { category, ...(source ? { source } : {}), ...(filters.genre ? { genre: filters.genre } : {}), ...(filters.year ? { year: filters.year } : {}), ...(filters.country ? { country: filters.country } : {}), ...(filters.platform ? { platform: filters.platform } : {}), ...(filters.sort && filters.sort !== 'updated' ? { sort: filters.sort } : {}) };
 }
 
+function mountFilters(page, controls, row, filters, source) {
+  if (!tvMode) { page.append(row); return; }
+  page.classList.add('tv-catalog');
+  const panel = node('div', undefined, 'tv-filter-panel');
+  panel.id = 'tv-filters';
+  if (source) {
+    const label = node('label', undefined, 'browse-filter');
+    label.append(node('span', '影视源'), source); row.append(label);
+  }
+  const count = Object.values(filters).filter(value => value && value !== 'updated').length;
+  function display(open) {
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.textContent = open ? '收起筛选' : count ? '筛选 · ' + count : '筛选';
+  }
+  const toggle = button('筛选', () => {
+    display(panel.hidden);
+    tvAim(panel.hidden ? toggle : tvControls(panel)[0]);
+  }, 'button tv-filter-toggle');
+  toggle.setAttribute('aria-controls', panel.id);
+  const done = button('查看影片', () => {
+    display(false); tvAim($('.poster-link', page) || toggle);
+  }, 'button tv-filter-done');
+  panel.append(row, done);
+  controls.append(toggle); page.append(panel);
+  const saved = tvFocusHistory.get(location.hash);
+  display(Boolean(saved?.editingFilters));
+}
+
 function catalogFilterRow(filters, onChange) {
   const row = node('div', undefined, 'browse-filters');
   function field(key, label, aria) {
@@ -670,7 +772,7 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
   select.addEventListener('change', () => goto('home', browseParams(category, select.value, filters)));
   controls.append(tabs, select); catalog.append(controls);
   const filterBar = catalogFilterRow(filters, next => goto('home', browseParams(category, selectedSource, next)));
-  catalog.append(filterBar.row);
+  mountFilters(catalog, controls, filterBar.row, { ...filters, source: selectedSource }, select);
   const sortNote = node('p', filters.sort === 'year' ? '排序仅针对已加载影片，按上映年份从新到旧排列。' : '排序仅针对已加载影片；没有完整上映日期的影片排在末尾。', 'filter-note muted'); sortNote.hidden = filters.sort === 'updated'; catalog.append(sortNote);
   const listing = node('div'); listing.id = 'browse-results'; catalog.append(listing);
   const more = button('加载更多', () => void loadPage(), 'button subtle'); more.hidden = true; more.classList.add('load-more'); catalog.append(more);
@@ -828,7 +930,7 @@ async function renderQuarkLibrary(params, stamp) {
   for (const [id, title] of Object.entries(categories)) { const tab = button(title, () => goto('quark', { category: id, ...filters, genre: '', ...searchArgs }), `button${category === id ? ' selected' : ''}`); tab.setAttribute('aria-pressed', String(category === id)); tabs.append(tab); }
   const controls = node('div', undefined, 'browse-controls quark-browse-controls'); controls.append(tabs); page.append(controls);
   const filterBar = quarkFilterTags(filters, next => goto('quark', { category, ...next, ...searchArgs }));
-  page.append(filterBar.row);
+  mountFilters(page, controls, filterBar.row, filters);
   const sortNote = node('p', undefined, 'filter-note muted'); page.append(sortNote);
   const scopeNotice = node('div', undefined, 'filter-note muted');
   scopeNotice.hidden = true;
@@ -1075,42 +1177,81 @@ async function renderQuarkLibrary(params, stamp) {
   await load();
 }
 
-async function removeRecord(kind, item) {
-  try {
-    if (kind === 'history') await historyQueue.catch(error => console.warn('等待记录保存时失败', error));
-    await api(`/api/${kind}?${new URLSearchParams({ key: item.key })}`, { method: 'DELETE' });
-    library[kind] = library[kind].filter(record => record.key !== item.key);
-    await renderRoute(); notify(kind === 'favorites' ? '已取消收藏' : '已移除记录');
-  } catch (error) { notify(error.message, true); }
-}
-
-function linkHistory(items) {
-  const list = node('div', undefined, 'link-history');
-  for (const item of items) {
-    const row = node('article', undefined, 'link-history-item');
-    const text = node('div'); text.append(node('strong', item.title), node('p', item.url || item.key.slice(5)));
-    const remove = button('×', () => void removeRecord('history', item), 'button subtle small'); remove.setAttribute('aria-label', `移除 ${item.title}`);
-    row.append(text, button('继续播放', () => openItem(item, true), 'button small'), remove); list.append(row);
-  }
-  return list;
+function linkHistoryRow(item, onRemove) {
+  const row = node('article', undefined, 'link-history-item');
+  const text = node('div'); text.append(node('strong', item.title), node('p', item.url || item.key.slice(5)));
+  const remove = button('×', onRemove, 'button subtle small'); remove.setAttribute('aria-label', `移除 ${item.title}`);
+  row.append(text, button('继续播放', () => openItem(item, true), 'button small'), remove);
+  return row;
 }
 
 function renderLibrary(kind) {
-  const items = library[kind].filter(visibleItem);
-  const page = section(kind === 'favorites' ? '留给下一次的好故事' : '接着上次，继续看', `${items.length} 条`);
-  const films = items.filter(item => !item.key.startsWith('link:'));
-  if (films.length) page.append(grid(films, item => ({ resume: kind === 'history', remove: () => void removeRecord(kind, item) })));
-  const links = items.filter(item => item.key.startsWith('link:'));
-  if (links.length) page.append(linkHistory(links));
-  if (!items.length) page.append(empty(kind === 'favorites' ? '收藏夹还是空的' : '还没有观看记录', '从搜索找到一部想看的影片。', button('搜索影片', () => goto('search'), 'button primary')));
-  if (kind === 'history' && items.length) {
-    const clear = button('清空观看记录', async () => {
-      if (!window.confirm('清空所有设备共用的观看记录？收藏会保留。')) return;
-      try { await historyQueue.catch(error => console.warn('等待记录保存时失败', error)); await api('/api/history', { method: 'DELETE' }); library.history = []; renderLibrary('history'); notify('观看记录已清空'); }
-      catch (error) { notify(error.message, true); }
-    }, 'button subtle danger');
-    clear.style.marginTop = '24px'; page.append(clear);
+  const items = library[kind].filter(visibleItem), history = kind === 'history', stamp = routeVersion;
+  const page = section(history ? '接着上次，继续看' : '留给下一次的好故事', `${items.length} 条`);
+  if (!items.length) {
+    page.append(empty(history ? '还没有观看记录' : '收藏夹还是空的', '从搜索找到一部想看的影片。', button('搜索影片', () => goto('search'), 'button primary')));
+    content.replaceChildren(page);
+    return;
   }
+  const count = $('h2 small', page), search = node('div', undefined, 'library-search'), input = node('input');
+  count.setAttribute('aria-live', 'polite');
+  input.type = 'search'; input.placeholder = '按片名、年份或来源筛选'; input.autocomplete = 'off';
+  input.setAttribute('aria-label', history ? '筛选观看记录' : '筛选我的收藏');
+  const reset = button('重置筛选', () => { input.value = ''; filter(); input.focus(); }, 'button subtle');
+  search.append(input, reset); page.classList.add('library-page'); $('.section-heading', page).append(search);
+  const films = node('div', undefined, 'poster-grid'), links = node('div', undefined, 'link-history');
+  const noMatch = empty('没有匹配的记录', '换个关键词，或重置筛选查看全部。');
+  const clear = button('清空观看记录', event => void remove(event.currentTarget), 'button subtle danger');
+  const normalize = value => value.normalize('NFKC').toLowerCase().replace(/[\s,、:·。._—()《》-]+/g, '');
+  const entries = new Map();
+  for (const item of items) {
+    const link = item.key.startsWith('link:');
+    const onRemove = event => void remove(event.currentTarget, item);
+    const row = link ? linkHistoryRow(item, onRemove) : card(item, { resume: history, remove: onRemove });
+    (link ? links : films).append(row);
+    const fields = [item.title, item.year, sourceName(item.source)].map(field => normalize(String(field || '')));
+    entries.set(item, { row, fields });
+  }
+  function filter() {
+    const terms = input.value.split(/\s+/).map(normalize).filter(Boolean);
+    let matched = 0;
+    for (const { row, fields } of entries.values()) {
+      row.hidden = !terms.every(term => fields.some(field => field.includes(term)));
+      if (!row.hidden) matched++;
+    }
+    count.textContent = terms.length ? `${matched} / ${entries.size} 条` : `${entries.size} 条`;
+    reset.hidden = !input.value;
+    clear.hidden = Boolean(input.value);
+    noMatch.hidden = matched !== 0;
+    films.hidden = !films.querySelector('article:not([hidden])');
+    links.hidden = !links.querySelector('article:not([hidden])');
+  }
+  const current = () => stamp === routeVersion && page.isConnected;
+  async function remove(action, item) {
+    if (!current() || action.getAttribute('aria-disabled') === 'true') return;
+    if (!item && (!history || input.value || !window.confirm('清空所有设备共用的观看记录？收藏会保留。'))) return;
+    const row = entries.get(item)?.row;
+    action.setAttribute('aria-disabled', 'true');
+    try {
+      if (history) await historyQueue.catch(error => console.warn('等待记录保存时失败', error));
+      await api(`/api/${kind}${item ? '?' + new URLSearchParams({ key: item.key }) : ''}`, { method: 'DELETE' });
+      // A late DELETE must never replace a different page or restart a new player.
+      if (!current()) return;
+      library[kind] = item ? library[kind].filter(record => record.key !== item.key) : [];
+      if (!item || entries.size === 1) renderLibrary(kind);
+      else {
+        const focus = row.contains(document.activeElement);
+        const next = row.nextElementSibling || row.previousElementSibling;
+        row.remove(); entries.delete(item); filter();
+        if (focus) (next && !next.hidden ? $('button', next) : input).focus();
+      }
+      notify(!item ? '观看记录已清空' : history ? '已移除记录' : '已取消收藏');
+    } catch (error) { if (current()) notify(error.message, true); }
+    finally { action.removeAttribute('aria-disabled'); }
+  }
+  input.addEventListener('input', filter); filter();
+  page.append(films, links, noMatch);
+  if (history) page.append(clear);
   content.replaceChildren(page);
 }
 
@@ -1938,7 +2079,7 @@ function queueQuarkProgress(current, ended = false, keepalive = false, completed
   const duration = playDuration(current);
   const position = ended && completed && duration > 0 ? duration : playPosition(current);
   if (!Number.isFinite(position) || position < 0 || duration <= 0 || duration > 86400 || position > duration + 2) return Promise.resolve();
-  const body = { assetId: current.quarkAsset, position, duration, ended };
+  const body = progressWrite({ assetId: current.quarkAsset, position, duration, ended });
   const save = () => api('/api/quark/progress', { method: 'POST', body, keepalive });
   const saved = keepalive ? save() : quarkProgressQueue.catch(error => console.warn('等待网盘进度时失败', error.message)).then(save);
   if (!keepalive) quarkProgressQueue = saved;
@@ -2041,7 +2182,9 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       current.showFilmControls?.(true);
       if (open) {
         current.alignSubtitleMenu();
-        choices.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        const selected = choices.querySelector('[aria-pressed="true"]:not(:disabled)') || panel.querySelector('.subtitle-close');
+        selected?.focus({ preventScroll: true });
+        if (tvMode) selected?.scrollIntoView({ block: 'nearest' });
       } else toggle.focus({ preventScroll: true });
     };
     toggle = button('字幕', () => setOpen(panel.hidden));
@@ -2055,7 +2198,9 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
     panel.addEventListener('keydown', closeOnEscape);
     const heading = node('div', undefined, 'subtitle-heading');
     const close = button('×', () => setOpen(false), 'subtitle-close'); close.setAttribute('aria-label', '关闭字幕面板');
-    heading.append(node('strong', '字幕'), close); panel.append(heading);
+    heading.append(node('strong', '字幕'));
+    if (tvMode) heading.append(node('span', '↑ ↓ 选择　确定应用　返回关闭', 'tv-player-hint'));
+    heading.append(close); panel.append(heading);
   } else panel.append(node('summary', '字幕'));
   const actions = node('div', undefined, 'subtitle-actions');
   const input = node('input'); input.type = 'file'; input.accept = '.srt,.vtt,.ass'; input.hidden = true; input.setAttribute('aria-label', '添加字幕文件');
@@ -3113,6 +3258,61 @@ function parserUrl(parser, original) {
   return httpUrl(parser ? (parser.url.includes('{url}') ? parser.url.replaceAll('{url}', encodeURIComponent(original)) : parser.url + encodeURIComponent(original)) : original);
 }
 
+function tvPlayerBack() {
+  const video = player?.video, frame = video?.closest('.player-frame');
+  if (!tvMode || !frame) return false;
+  const close = frame.querySelector('.player-subtitle-menu:not([hidden]) .subtitle-close');
+  if (close) { close.click(); return true; }
+  if (!frame.querySelector('.player-film-controls')?.contains(document.activeElement)) return false;
+  video.focus({ preventScroll: true });
+  player.hideTvControls();
+  return true;
+}
+
+function tvPlayerKey(event, current, target) {
+  const video = current?.video, frame = video?.closest('.player-frame');
+  if (!frame) return false;
+  const key = event.key, back = ['Escape', 'BrowserBack', 'GoBack'].includes(key);
+  const consume = () => { event.preventDefault(); event.stopPropagation(); return true; };
+  if (back) return tvPlayerBack() && consume();
+  if (!/^Arrow/.test(key)) return false;
+  const fullscreen = document.fullscreenElement === frame;
+  if (!frame.contains(target) && !(fullscreen && target === document.body)) return false;
+  const focus = element => {
+    if (!element) return false;
+    tvAim(element);
+    return consume();
+  };
+  const menu = frame.querySelector('.player-subtitle-menu:not([hidden])');
+  const adjacent = (controls, step) => {
+    const index = controls.indexOf(target);
+    return focus(controls[Math.max(0, Math.min(controls.length - 1, index + step))]) || consume();
+  };
+  if (menu) return adjacent(tvControls(menu), ['ArrowRight', 'ArrowDown'].includes(key) ? 1 : -1);
+  // The video and controls overlap. Spatial navigation would often select the
+  // seek bar or an unrelated item alongside the embedded player.
+  const toolbar = frame.querySelector('.player-film-controls > .player-toolbar');
+  if (!toolbar) return false;
+  if (target === video || target === document.body || target === frame) {
+    if (key === 'ArrowDown') return focus(tvControls(toolbar)[0]);
+    if (target !== video) return focus(video);
+    return fullscreen && key === 'ArrowUp' && consume();
+  }
+  if (target.matches('input[type="range"]')) {
+    if (key === 'ArrowUp') return focus(video);
+    if (key === 'ArrowDown') return focus(target.id === 'full-film-progress' ? tvControls(toolbar)[0] : toolbar.querySelector('.tv-mute'));
+    return false;
+  }
+  if (!toolbar.contains(target)) return false;
+  if (key === 'ArrowLeft' || key === 'ArrowRight') return adjacent(tvControls(toolbar), key === 'ArrowRight' ? 1 : -1);
+  if (target.matches('select')) return false; // Native up/down changes the selected value.
+  if (key === 'ArrowUp') {
+    const ranges = tvControls(frame.querySelector('.player-clock'));
+    return focus((target.matches('.tv-mute') ? ranges[ranges.length - 1] : ranges[0]) || video);
+  }
+  return focus(fullscreen ? video : tvControls($('#player-host')).find(el => !frame.contains(el)));
+}
+
 function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   const host = $('#player-host'); if (!host) return;
   host.replaceChildren();
@@ -3230,6 +3430,20 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   transport.append(play, backward, forward, speed, mute, volumeLabel, qualityBar); filmControls.append(transport);
   if (!current.live) mountSubtitles(current, filmControls, current.quarkAsset, transport);
   transport.append(full);
+  if (tvMode) {
+    const status = node('div', undefined, 'tv-player-status');
+    const hint = node('span', undefined, 'tv-player-hint');
+    status.append(playbackMode, node('span', current.live ? '确定 播放 / 暂停　↓ 控制栏' : '确定 播放 / 暂停　← → 快退 / 快进 10 秒　↓ 控制栏', 'tv-player-hint'), hint);
+    filmControls.addEventListener('focusin', ({ target }) => {
+      if (target === volume || target === timeline) hint.textContent = '← → 调整　↑ 回到画面　↓ 控制栏';
+      else if (target.matches('select')) hint.textContent = '↑ ↓ 选择　← → 切换功能　返回 回到画面';
+      else hint.textContent = target === mute ? '↑ 调音量　确定 切换静音　返回 回到画面' : '← → 切换功能　确定 选择　返回 回到画面';
+    });
+    filmControls.insertBefore(status, transport);
+    clock.append(volumeLabel);
+    backward.classList.add('tv-skip'); forward.classList.add('tv-skip'); mute.classList.add('tv-mute');
+    transport.append(speed, mute, backward, forward);
+  }
   for (const event of ['loadedmetadata', 'loadeddata', 'resize']) video.addEventListener(event, current.updatePlaybackMode);
   const updateTransport = () => {
     play.textContent = playbackPaused(current) ? '播放' : '暂停';
@@ -3256,8 +3470,12 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     clearTimeout(controlsTimer);
     if (player === current && canHideControls()) controlsTimer = setTimeout(hideControls, 3000);
   };
-  const showControls = (keyboard = keyboardControls) => {
-    if (player !== current) return;
+  // Back on a TV is an explicit dismissal, including while paused. A delayed
+  // media event or pointerenter from the layout change must not reopen it.
+  let tvDismissed = false;
+  const showControls = (keyboard = keyboardControls, wake = false) => {
+    if (player !== current || tvDismissed && !wake) return;
+    tvDismissed = false;
     keyboardControls = keyboard;
     frame.classList.remove('player-controls-idle');
     scheduleControls();
@@ -3267,11 +3485,15 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     if (controlsPointer !== event.pointerId) return;
     controlsPointer = null; showControls(false);
   };
-  let lastPointerX, lastPointerY;
+  let lastPointerX, lastPointerY, touchWakeOnly = false;
   const pointerActivity = event => {
     const fullscreen = isFullscreen();
     // A layout change can retarget a stationary pointer after the controls disappear.
     const entering = event.type === 'pointerenter' || event.type === 'mouseenter';
+    if (entering && tvDismissed) return;
+    // Touch enters immediately before pointerdown. Keep the idle state until
+    // then so a tap intended to reveal the toolbar doesn't pause playback.
+    if (entering && event.pointerType === 'touch' || event.type.startsWith('mouse') && event.sourceCapabilities?.firesTouchEvents) return;
     // Pointer events carry fractional pixels while matching mouse events use integers.
     const x = Math.floor(event.clientX), y = Math.floor(event.clientY);
     if (fullscreen && entering && event.target !== frame && pointerInside &&
@@ -3280,7 +3502,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     lastPointerY = y;
     pointerInside = true;
     controlsHovered = !fullscreen && event.pointerType !== 'touch' && filmControls.contains(event.target);
-    showControls(false);
+    showControls(false, true);
   };
   const onPointerMove = event => {
     if (isFullscreen()) {
@@ -3295,7 +3517,8 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   for (const event of ['pointerenter', 'mouseenter']) frame.addEventListener(event, pointerActivity, { ...controlOptions, capture: true });
   frame.addEventListener('focus', () => showControls(), controlOptions);
   window.addEventListener('focus', () => showControls(), controlOptions);
-  for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, () => {
+  for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, e => {
+    if (e.pointerType === 'touch' || e.sourceCapabilities?.firesTouchEvents) return;
     pointerInside = false; controlsHovered = false;
     // Fullscreen browser UI can take the pointer immediately after a move.
     // Keep the existing idle deadline instead of undoing that move.
@@ -3306,11 +3529,19 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     controlsHovered = false; scheduleControls();
   }, controlOptions);
   frame.addEventListener('pointerdown', event => {
+    touchWakeOnly = event.pointerType === 'touch' && surface.contains(event.target) && frame.classList.contains('player-controls-idle');
+    // Revealing the toolbar before Chrome dispatches the tap can redirect it
+    // to the newly visible seek bar or button under the finger.
+    if (touchWakeOnly) return;
     if (filmControls.contains(event.target) && !(isFullscreen() && event.target.closest('select'))) controlsPointer = event.pointerId;
     pointerActivity(event);
   }, controlOptions);
   frame.addEventListener('click', event => {
     if (event.button !== 0 || !(event.target instanceof Element) || event.target.closest('button,a,input,select,textarea,label,summary,.player-subtitles,[role=button],[role=slider]')) return;
+    // Keep the desktop gradient clickable, but allow a finger to miss a
+    // nearby control without toggling playback.
+    if ((event.pointerType === 'touch' || event.sourceCapabilities?.firesTouchEvents) && filmControls.contains(event.target)) return;
+    if (touchWakeOnly) { touchWakeOnly = false; pointerInside = true; controlsHovered = false; showControls(false, true); return; }
     if (isFullscreen() && event.target === surface) video.focus({ preventScroll: true });
     const resume = playbackPaused(current);
     togglePlayback(); showControls(false);
@@ -3323,14 +3554,19 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     if (!isFullscreen()) hideControls();
     else if (!frame.classList.contains('player-controls-idle')) scheduleControls();
   }, controlOptions);
-  filmControls.addEventListener('focusin', () => showControls(), controlOptions);
+  filmControls.addEventListener('focusin', () => showControls(undefined, true), controlOptions);
   filmControls.addEventListener('focusout', scheduleControls, controlOptions);
-  filmControls.addEventListener('click', () => showControls(false), controlOptions);
+  filmControls.addEventListener('click', event => {
+    const remote = tvMode && event.detail === 0;
+    if (remote && event.target === play) video.focus({ preventScroll: true });
+    showControls(remote);
+  }, controlOptions);
   frame.addEventListener('fullscreenchange', () => {
     full.textContent = isFullscreen() ? '退出全屏' : '全屏';
+    if (tvMode && isFullscreen() && [full, frame, document.body].includes(document.activeElement)) video.focus({ preventScroll: true });
     current.updatePlaybackMode();
     current.alignSubtitleMenu?.();
-    controlsHovered = false; controlsPointer = null; showControls();
+    controlsHovered = false; controlsPointer = null; showControls(undefined, true);
   }, controlOptions);
   for (const event of ['play', 'pause', 'playing', 'canplay', 'waiting', 'loadstart', 'ended', 'error']) video.addEventListener(event, () => {
     if (event === 'waiting' || event === 'loadstart') controlsBuffering = true;
@@ -3338,9 +3574,15 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     // Late pause/play and buffering events aren't mouse activity. User actions
     // already wake the controls, including keyboard and remote shortcuts.
     if (isFullscreen() && event !== 'ended' && event !== 'error') return;
+    if (event === 'ended' || event === 'error') tvDismissed = false;
     refreshControls();
   }, controlOptions);
-  current.showFilmControls = showControls;
+  current.showFilmControls = keyboard => showControls(keyboard, true);
+  if (tvMode) current.hideTvControls = () => {
+    tvDismissed = true;
+    clearTimeout(controlsTimer);
+    frame.classList.add('player-controls-idle');
+  };
   current.clearFilmControls = () => { clearTimeout(controlsTimer); clearTimeout(feedbackTimer); controlEvents.abort(); };
   const updateClock = () => {
     if (player !== current) return;
@@ -3607,13 +3849,14 @@ async function nextEpisode(current) {
   else notify('已播放到这条线路的最后一集。');
 }
 
-function saveHistory(current, ended = false, completed = false) {
+function saveHistory(current, ended = false, completed = false, keepalive = false) {
   if (current.live || current.started === false || Number.isFinite(current.quarkRestartPosition)) return Promise.resolve();
-  const record = historyRecord(current);
+  const record = historyRecord(current), body = progressWrite(record);
   library.history = [record, ...library.history.filter(item => item.key !== record.key)];
-  const saved = historyQueue.catch(() => {}).then(() => api('/api/history', { method: 'POST', body: record }));
+  const save = () => api('/api/history', { method: 'POST', body, keepalive });
+  const saved = keepalive ? save() : historyQueue.catch(() => {}).then(save);
   historyQueue = saved;
-  return Promise.all([saved.catch(error => { if (!current.saveFailed) { current.saveFailed = true; notify(`观看记录未保存：${error.message}`, true); } }), queueQuarkProgress(current, ended, false, completed)]);
+  return Promise.all([saved.catch(error => { if (!current.saveFailed) { current.saveFailed = true; notify(`观看记录未保存：${error.message}`, true); } }), queueQuarkProgress(current, ended, keepalive, completed)]);
 }
 
 function stopPlayer(invalidate = true) {
@@ -3989,7 +4232,9 @@ async function renderRoute() {
   if (!returningToQuark && (view !== 'quark-detail' || cachedQuark?.returnFrom !== params.get('id'))) quarkLibraryPage = undefined;
   if (tvMode && !returningToQuark && (!tvFocusHistory.has(location.hash) || document.activeElement?.closest('.browse-filters,.browse-controls,.quark-filter-tags'))) {
     const active = document.activeElement;
-    if (content.contains(active) && active.matches('select,input,textarea,.quark-filter-tag[aria-pressed]')) tvFocusHistory.set(location.hash, { key: tvFocusKey(active), index: tvControls(content).indexOf(active) });
+    if (content.contains(active) && active.matches('select,input,textarea,.quark-filter-tag[aria-pressed]')) {
+      tvFocusHistory.set(location.hash, { key: tvFocusKey(active), index: tvControls(content).indexOf(active), editingFilters: Boolean(active.closest('.tv-filter-panel')) });
+    }
     else window.scrollTo(0, 0);
   }
   tvRoutePending = tvMode;
@@ -4009,7 +4254,7 @@ async function renderRoute() {
   content.setAttribute('aria-busy', 'true');
   content.replaceChildren(node('div', '正在加载…', 'loading'));
   try {
-    const needsState = ['home', 'favorites', 'history', 'detail', 'quark-detail'].includes(selectedView);
+    const needsState = ['home', 'favorites', 'history', 'detail', 'quark-detail'].includes(selectedView) || selectedView === 'link' && params.get('resume') === '1';
     const statePromise = needsState ? historyQueue.catch(error => console.warn('等待记录保存时失败', error)).then(() => api('/api/state')).catch(error => { if (stamp === routeVersion) notify(`共享记录暂时未同步：${error.message}`, true); return null; }) : Promise.resolve(null);
     const latestConfig = await api('/api/config');
     if (stamp !== routeVersion) return;
@@ -4082,10 +4327,32 @@ if (typeof ResizeObserver === 'function') {
     quarkLibraryPage?.updateBackToTop();
   }).observe(content);
 }
+window.__vipTvBack = function () {
+  if (!tvMode || $('#app-view').hidden) return false;
+  if (tvPlayerBack()) return true;
+  if (document.fullscreenElement) return false;
+  const filters = $('.tv-filter-toggle[aria-expanded="true"]', content);
+  if (filters) { filters.click(); return true; }
+  const settings = document.activeElement?.closest('details.settings-section[open]');
+  if (settings) { settings.open = false; $('summary', settings).focus(); return true; }
+  if (location.hash.startsWith('#quark-detail')) location.hash = quarkLibraryHash;
+  else if (location.hash.startsWith('#detail') && history.length > 1) history.back();
+  else if (location.hash && location.hash.split('?')[0] !== '#home') goto('home');
+  else return false;
+  return true;
+};
 window.addEventListener('keydown', event => {
   const current = player, target = event.target;
   if ((current?.fullFilmControls || document.fullscreenElement?.classList.contains('player-frame')) && target instanceof Element && (event.key === 'Tab' || /^Media/.test(event.key) || tvMode && target === document.body && /^Arrow/.test(event.key) || $('#player-host')?.contains(target))) current.showFilmControls?.(true);
   if (tvMode && !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing && target instanceof Element) {
+    if (tvPlayerKey(event, current, target)) return;
+    if (event.key === 'Enter' && target.matches('.sidebar nav a') && target.hash === location.hash) { event.preventDefault(); tvFocusRoute(true); return; }
+    if (target.matches('.tv-filter-panel select,.quark-episode-choice select,.quark-choices select') && (/^Arrow/.test(event.key) || event.key === 'Escape')) {
+      event.preventDefault();
+      if (event.key === 'Escape') window.__vipTvBack();
+      else moveTvFocus(event.key, target);
+      return;
+    }
     if (target.matches('input[type="number"]') && event.key === 'Enter') { event.preventDefault(); moveTvFocus('ArrowDown', target); return; }
     if (target.matches('textarea')) {
       if (event.key === 'ArrowUp' && target.selectionStart === 0 || event.key === 'ArrowDown' && target.selectionEnd === target.value.length) { event.preventDefault(); moveTvFocus(event.key, target); }
@@ -4103,8 +4370,7 @@ window.addEventListener('keydown', event => {
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); moveTvFocus(event.key, target); return; }
     if (['Escape', 'BrowserBack', 'GoBack'].includes(event.key)) {
       if (document.fullscreenElement) { if (event.key !== 'Escape') { event.preventDefault(); void document.exitFullscreen().catch(error => notify(error.message, true)); } return; }
-      if (location.hash.startsWith('#quark-detail')) { event.preventDefault(); location.hash = quarkLibraryHash; return; }
-      if (location.hash.startsWith('#detail')) { event.preventDefault(); if (history.length > 1) history.back(); else goto('home'); return; }
+      if (window.__vipTvBack()) event.preventDefault();
     }
     return;
   }
@@ -4133,15 +4399,13 @@ window.addEventListener('pagehide', () => {
   if (!player) return;
   const current = player;
   playVersion++; player = null;
+  // Detaching HLS resets currentTime, duration and readyState synchronously.
+  void saveHistory(current, false, false, true);
   current.clearFilmControls?.();
   clearInterval(current.timer); clearInterval(current.danmakuTimer); clearTimeout(current.loadTimer); clearTimeout(current.stallTimer); clearDanmaku(current);
   if (hls) { hls.destroy(); hls = null; }
   current.video?.pause();
   if (!current.transcodePause || current.transcodePause.error) void stopTranscode(current.transcodeId, true); current.transcodeId = null;
-  if (current.live || current.started === false) return;
-  const record = historyRecord(current);
-  void queueQuarkProgress(current, false, true);
-  void fetch('/api/history', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(record), keepalive: true }).catch(error => console.warn('离开页面时未能保存观看记录', error));
 });
 window.addEventListener('pageshow', event => { if (event.persisted && !$('#app-view')?.hidden) void renderRoute(); });
 void boot().catch(error => { $('#login-view').hidden = false; $('#login-error').textContent = error.message; });

@@ -1388,9 +1388,10 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
     current(context);
     return { episode: { url: target, type, colorSpace }, ...(variants ? { variants } : {}), ...(candidates ? { candidates } : {}), ...(qualityOptions?.length ? { qualityOptions } : {}), headers: { referer: REFERER, 'user-agent': PLAYBACK_UA, ...(origins.length ? { cookie: mediaCookie } : {}) }, allowCookieOrigins: origins, metadata: { assetId: asset.id, name: asset.name, size: asset.size, category: asset.category || '', mode, sourceColorSpace, version: hash(JSON.stringify([asset.fid, mode, target, quality || null, colorSpace, sourceColorSpace, ...(variants ? [variants.map(({ width, height }) => [width, height])] : []), ...(candidates ? [candidates] : []), ...(qualityOptions?.length ? [qualityOptions] : [])])).slice(0, 24), ...(quality ? { quality } : {}), colorSpace, requiresCompatibility: !['hls', 'mp4', 'webm'].includes(type) || colorSpace !== 'sdr' } };
   }
-  async function progress(assetId, input) {
+  async function progress(assetId, input, acceptWrite) {
     const context = await snapshot(), asset = findAsset(assetId, context);
     if (asset.status !== 'ready' || !input || typeof input.ended !== 'boolean' || !Number.isFinite(input.position) || !Number.isFinite(input.duration) || input.position < 0 || input.duration <= 0 || input.duration > 86400 || input.position > input.duration + 2) throw failure('夸克观看进度无效', 400);
+    if (acceptWrite && !acceptWrite()) return { saved: false, stale: true };
     asset.leaseUntil = now() + 120000; asset.lastActivity = now(); asset.position = input.position; asset.duration = input.duration;
     const ended = input.position >= Math.max(input.duration - 2, input.duration * .98);
     if (ended) { if (!(asset.watchedAt > 0)) asset.watchedAt = now(); } else delete asset.watchedAt;

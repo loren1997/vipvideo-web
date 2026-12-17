@@ -1,6 +1,6 @@
 {
   "name": "vipvideo-web",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "VipVideo 家庭 Web 播放器",

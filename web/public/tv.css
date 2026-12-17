@@ -1,0 +1,47 @@
+.tv-key-help { display:none; }
+html[data-tv="true"] { --rail:clamp(188px,16vw,256px); --tv-text:clamp(18px,1.22vw,26px); }
+html[data-tv="true"] .sidebar { width:var(--rail); padding:4vh 1.25vw; overflow:auto; }
+html[data-tv="true"] .workspace { margin-left:var(--rail); width:calc(100% - var(--rail)); padding:0 2.4vw; }
+html[data-tv="true"] .brand { margin:0 8px 5vh; font-size:clamp(26px,1.8vw,40px); }
+html[data-tv="true"] :is(.brand small,.nav-caption,.sidebar-foot,.eyebrow,.page-footer,.skip-link) { display:none; }
+html[data-tv="true"] nav a { min-height:clamp(50px,7.4vh,82px); font-size:clamp(19px,1.3vw,30px); padding:8px 12px; }
+html[data-tv="true"] .tv-key-help { margin-top:auto; padding:24px 6px 0; display:grid; grid-template-columns:auto auto; gap:9px 14px; align-items:center; color:var(--muted); font-size:clamp(16px,1.05vw,22px); }
+.tv-key-help span { color:var(--text); background:var(--surface2); border:1px solid #405069; border-radius:6px; padding:2px 6px; text-align:center; }
+html[data-tv="true"] .topbar { min-height:clamp(76px,9vh,112px); margin-bottom:2.5vh; }
+html[data-tv="true"] .topbar .status-pill { display:none; }
+html[data-tv="true"] .tv-catalog > .section-heading h2,
+html[data-tv="true"] .tv-catalog:not(.quark-library-section) > .section-heading,
+html[data-tv="true"] .tv-catalog .quark-pagination-top { display:none; }
+html[data-tv="true"] .tv-catalog .quark-search-form { margin:0; max-width:620px; }
+html[data-tv="true"] .tv-catalog .browse-controls { flex-wrap:nowrap; margin:0 0 2.6vh; gap:14px; }
+html[data-tv="true"] .tv-catalog .category-tabs { gap:12px; }
+html[data-tv="true"] .tv-catalog .button { font-size:var(--tv-text); padding-inline:1.15vw; }
+html[data-tv="true"] .tv-filter-toggle { flex:none; color:var(--accent); background:var(--accent-dim); }
+html[data-tv="true"] .tv-filter-panel { padding:18px 22px; background:var(--surface); border:1px solid var(--line); border-radius:12px; margin-bottom:26px; }
+html[data-tv="true"] .tv-filter-panel .browse-filters { grid-template-columns:repeat(3,minmax(0,1fr)); margin:0 0 22px; gap:16px 22px; }
+html[data-tv="true"] .tv-filter-panel .browse-filter { display:grid; gap:6px; }
+html[data-tv="true"] .tv-filter-panel .quark-filter-options { flex-wrap:nowrap; overflow-x:auto; gap:12px; padding:8px; scrollbar-width:none; scroll-padding-inline:12px; }
+html[data-tv="true"] .tv-filter-panel .quark-filter-options::-webkit-scrollbar { display:none; }
+html[data-tv="true"] .tv-filter-panel .quark-filter-label { align-self:center; padding:0; font-size:var(--tv-text); }
+html[data-tv="true"] .tv-filter-panel .quark-filter-group { grid-template-columns:7.6em minmax(0,1fr); }
+html[data-tv="true"] .tv-filter-panel .quark-filter-tag { font-size:var(--tv-text); }
+html[data-tv="true"] .tv-filter-done { min-width:155px; }
+html[data-tv="true"] .card-title { font-size:clamp(20px,1.4vw,32px); }
+html[data-tv="true"] :is(.detail-info .meta,.detail-description,.quark-resources p,.quark-choice span,.quark-catalog-count,.film-ratings,.section-heading h2 small,.section-heading .text-link) { font-size:clamp(16px,1.1vw,22px); }
+html[data-tv="true"] .quark-resources > h3 { display:none; }
+html[data-tv="true"] .detail-info h2 { font-size:clamp(27px,2vw,40px); }
+html[data-tv="true"] .quark-saved-file > button:not(:disabled) { background:var(--accent-dim); color:var(--accent); }
+html[data-tv="true"] .quark-saved-file > button:focus { background:var(--accent); color:#071617; }
+html[data-tv="true"] .media-card:focus-within .card-title { color:var(--accent); }
+html[data-tv="true"] :is(.sidebar nav a,.tv-catalog .button,.quark-filter-tag,.episode-grid .button):focus {
+  color:#071617; background:var(--accent); border-color:var(--accent); outline:3px solid #e4fffa; outline-offset:3px;
+}
+html[data-tv="true"] .sidebar nav a:focus span { color:inherit; }
+@media(max-height:620px) {
+  html[data-tv="true"] .tv-key-help { display:none; }
+  html[data-tv="true"] .sidebar { padding-top:18px; }
+}
+@media(max-width:1050px) {
+  html[data-tv="true"] .tv-catalog .category-tabs { flex-wrap:nowrap; overflow:auto; padding:9px; margin:-9px; }
+  html[data-tv="true"] .tv-catalog .category-tabs .button { flex:none; }
+}

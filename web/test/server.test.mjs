@@ -877,6 +877,57 @@ test('config import is atomic; collections sync and last saved position wins', a
   assert.equal(state.history.length, 1); assert.equal(state.history[0].mode, 'parser');
 });
 
+test('a late progress save cannot rewind a newer save from the same document', async t => {
+  const { app, call, login } = await running(t);
+  const cookie = await login(), otherCookie = await login();
+  const page = 'a'.repeat(32);
+  const write = (sequence, position, overrides = {}, session = cookie) => call('/api/history',
+    { ...detail, position, duration: 100, writeOrder: { page, sequence }, ...overrides }, session);
+  assert.equal((await write(3, 80)).status, 200);
+  assert.deepEqual(await (await write(2, 20)).json(), { saved: false, stale: true });
+  assert.deepEqual(await (await write(3, 5)).json(), { saved: false, stale: true });
+  assert.equal(app.store.get('history', detail.key).position, 80);
+  assert.equal('writeOrder' in app.store.get('history', detail.key), false);
+  assert.equal((await (await write(4, 10)).json()).position, 10, 'deliberate rewind');
+  assert.equal((await (await write(1, 50, { key: 'other' })).json()).position, 50);
+  assert.equal((await (await write(1, 40, { writeOrder: { page: 'b'.repeat(32), sequence: 1 } })).json()).position, 40);
+  assert.equal((await (await write(1, 30, {}, otherCookie)).json()).position, 30);
+  assert.equal((await (await write(1, 15, { writeOrder: undefined })).json()).position, 15, 'older clients');
+  for (const order of [null, {}, { page, sequence: 0 }, { page: '', sequence: 1 }, { page, sequence: 1.5 }]) {
+    assert.equal((await write(5, 65, { writeOrder: order })).status, 400);
+  }
+  assert.equal((await write(10, -1)).status, 400);
+  assert.equal((await (await write(5, 25)).json()).position, 25, 'invalid writes do not advance the sequence');
+  await call('/api/history?key=film', undefined, cookie, 'DELETE');
+  assert.deepEqual(await (await write(4, 8)).json(), { saved: false, stale: true });
+  assert.equal(app.store.get('history', detail.key), undefined);
+});
+
+test('Quark progress order is checked when the asset is ready and is independent of family history', async t => {
+  const calls = [];
+  let release, started;
+  const hold = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { started = resolve; });
+  const { call, login } = await running(t, { quark: {
+    async progress(id, input, acceptWrite) {
+      if (input.position === 5) { started(); await hold; }
+      if (!acceptWrite()) return { saved: false, stale: true };
+      calls.push(input.position);
+      return { saved: true };
+    },
+  } });
+  const cookie = await login(), page = 'a'.repeat(32);
+  const write = (sequence, position) => call('/api/quark/progress',
+    { assetId: detail.key, position, duration: 100, ended: false, writeOrder: { page, sequence } }, cookie);
+  await call('/api/history', { ...detail, position: 60, duration: 100, writeOrder: { page, sequence: 8 } }, cookie);
+  const first = write(1, 5);
+  await waiting;
+  try { assert.deepEqual(await (await write(2, 40)).json(), { saved: true }); }
+  finally { release(); }
+  assert.deepEqual(await (await first).json(), { saved: false, stale: true });
+  assert.deepEqual(calls, [40]);
+});
+
 test('hiding adult records applies to every collection endpoint and preserves them for later', async (t) => {
   const { app, call, login } = await running(t);
   const cookie = await login();
