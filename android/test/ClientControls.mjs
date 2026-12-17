@@ -11,9 +11,32 @@ async function script(file, name) {
 const install = await script('DocumentChooser', 'INSTALL');
 const close = await script('MainActivity', 'CLOSE_SUBTITLES');
 const tvBack = await script('MainActivity', 'TV_BACK') + close;
+const pageReady = await script('MainActivity', 'PAGE_READY');
 const browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE, args: ['--mute-audio'] });
 try {
   const page = await browser.newPage();
+  // An HTTP 200 shell with both views hidden is the old-WebView black screen.
+  await page.setContent('<a href="#content">跳到内容</a><section id="login-view" hidden>登录</section><div id="app-view" hidden>首页</div>');
+  assert.equal(await page.evaluate(pageReady), false);
+  await page.evaluate(() => { document.querySelector('#login-view').hidden = false; });
+  assert.equal(await page.evaluate(pageReady), true);
+  await page.evaluate(() => {
+    document.querySelector('#login-view').hidden = true;
+    document.body.insertAdjacentHTML('beforeend', '<div id="boot-status">加载中</div>');
+  });
+  assert.equal(await page.evaluate(pageReady), false);
+  await page.evaluate(() => { document.querySelector('#boot-status').dataset.failed = 'true'; });
+  assert.equal(await page.evaluate(pageReady), true);
+  await page.evaluate(() => {
+    document.querySelector('#boot-status').hidden = true;
+    document.querySelector('#app-view').hidden = false;
+  });
+  assert.equal(await page.evaluate(pageReady), true);
+  await page.setContent('<body></body>');
+  assert.equal(await page.evaluate(pageReady), false);
+  await page.setContent('<form>Sign in</form>');
+  assert.equal(await page.evaluate(pageReady), true);
+  console.log('PASS Android startup detects blank documents, delayed login / home and visible startup failure');
   await page.setContent('<button id="open">字幕</button><section class="player-subtitles" id="player-subtitle-menu">' +
     '<button class="subtitle-close">×</button><div class="subtitle-actions"><button>本机文件</button>' +
     '<input type="file" accept=".srt,.vtt,.ass" hidden></div></section><input type="file" class="import-file">' +

@@ -3,7 +3,9 @@ html[data-tv="true"] { --rail:clamp(188px,16vw,256px); --tv-text:clamp(18px,1.22
 html[data-tv="true"] .sidebar { width:var(--rail); padding:4vh 1.25vw; overflow:auto; }
 html[data-tv="true"] .workspace { margin-left:var(--rail); width:calc(100% - var(--rail)); padding:0 2.4vw; }
 html[data-tv="true"] .brand { margin:0 8px 5vh; font-size:clamp(26px,1.8vw,40px); }
-html[data-tv="true"] :is(.brand small,.nav-caption,.sidebar-foot,.eyebrow,.page-footer,.skip-link) { display:none; }
+html[data-tv="true"] .brand small,html[data-tv="true"] .nav-caption,
+html[data-tv="true"] .sidebar-foot,html[data-tv="true"] .eyebrow,
+html[data-tv="true"] .page-footer,html[data-tv="true"] .skip-link { display:none; }
 html[data-tv="true"] nav a { min-height:clamp(50px,7.4vh,82px); font-size:clamp(19px,1.3vw,30px); padding:8px 12px; }
 html[data-tv="true"] .tv-key-help { margin-top:auto; padding:24px 6px 0; display:grid; grid-template-columns:auto auto; gap:9px 14px; align-items:center; color:var(--muted); font-size:clamp(16px,1.05vw,22px); }
 .tv-key-help span { color:var(--text); background:var(--surface2); border:1px solid #405069; border-radius:6px; padding:2px 6px; text-align:center; }
@@ -33,7 +35,8 @@ html[data-tv="true"] .detail-info h2 { font-size:clamp(27px,2vw,40px); }
 html[data-tv="true"] .quark-saved-file > button:not(:disabled) { background:var(--accent-dim); color:var(--accent); }
 html[data-tv="true"] .quark-saved-file > button:focus { background:var(--accent); color:#071617; }
 html[data-tv="true"] .media-card:focus-within .card-title { color:var(--accent); }
-html[data-tv="true"] :is(.sidebar nav a,.tv-catalog .button,.quark-filter-tag,.episode-grid .button):focus {
+html[data-tv="true"] .sidebar nav a:focus,html[data-tv="true"] .tv-catalog .button:focus,
+html[data-tv="true"] .quark-filter-tag:focus,html[data-tv="true"] .episode-grid .button:focus {
   color:#071617; background:var(--accent); border-color:var(--accent); outline:3px solid #e4fffa; outline-offset:3px;
 }
 html[data-tv="true"] .sidebar nav a:focus span { color:inherit; }
@@ -44,4 +47,50 @@ html[data-tv="true"] .sidebar nav a:focus span { color:inherit; }
 @media(max-width:1050px) {
   html[data-tv="true"] .tv-catalog .category-tabs { flex-wrap:nowrap; overflow:auto; padding:9px; margin:-9px; }
   html[data-tv="true"] .tv-catalog .category-tabs .button { flex:none; }
+}
+
+/* Android TV WebView 66/74 keeps unsupported clamp() tokens in custom properties,
+   which otherwise invalidates both the fixed rail and the workspace width. */
+@supports not (width:clamp(1px,2vw,3px)) {
+  html[data-tv="true"] { --rail:204px; --tv-text:18px; }
+  @media(min-width:1500px) {
+    html[data-tv="true"] { --rail:256px; --tv-text:22px; }
+  }
+  html[data-tv="true"] .sidebar { top:0; left:0; }
+  html[data-tv="true"] .brand-mark,html[data-tv="true"] nav a span { margin-right:12px; }
+  html[data-tv="true"] nav a + a { margin-top:10px; }
+  html[data-tv="true"] .category-tabs > button,html[data-tv="true"] .quark-filter-tag,
+  html[data-tv="true"] .player-toolbar > *,html[data-tv="true"] .detail-actions > *,
+  html[data-tv="true"] .quark-actions > *,html[data-tv="true"] .line-tabs > * { margin:0 12px 8px 0; }
+  html[data-tv="true"] .search-form > button,html[data-tv="true"] .library-search > button,
+  html[data-tv="true"] .url-form > button,html[data-tv="true"] .detail-info { margin-left:12px; }
+  html[data-tv="true"] .player-film-controls .player-toolbar .button,
+  html[data-tv="true"] .player-film-controls .player-toolbar select {
+    padding:8px 10px; border:1px solid #ffffff3d; background:#1b2635; font-size:var(--tv-text);
+  }
+  html[data-tv="true"] .player-film-controls .player-toolbar .button:focus { background:var(--accent); }
+  html[data-tv="true"] .player-timeline { margin:0 12px; min-width:0; }
+  html[data-tv="true"] .player-subtitle-menu { width:100%; max-width:600px; }
+  html[data-tv="true"] .subtitle-choices { max-height:32vh; }
+  @media(max-width:1440px) {
+    html[data-tv="true"] .player-toolbar .tv-skip { display:none; }
+  }
+}
+
+/* Reserve space even before a poster or video has loaded. */
+@supports not (aspect-ratio:1/1) {
+  html[data-tv="true"] .poster-link { height:0; padding-top:150%; }
+  html[data-tv="true"] .detail-poster { height:158px; }
+  html[data-tv="true"] .channel-cover { height:0; padding-top:68.75%; }
+  html[data-tv="true"] .player-surface { height:0; padding-top:56.25%; }
+  html[data-tv="true"] .poster-link img,html[data-tv="true"] .channel-cover img,
+  html[data-tv="true"] .player-surface video,html[data-tv="true"] .player-surface iframe {
+    position:absolute; top:0; left:0;
+  }
+  html[data-tv="true"] .poster-fallback,html[data-tv="true"] .channel-fallback,
+  html[data-tv="true"] .danmaku-overlay { top:0; right:0; bottom:0; left:0; }
+  html[data-tv="true"] .player-placeholder { position:absolute; top:50%; transform:translateY(-50%); }
+  html[data-tv="true"] .player-frame:fullscreen > .player-surface { height:100%; padding:0; }
+  html[data-tv="true"] .player-frame:-webkit-full-screen { width:100%; height:100%; background:#000; }
+  html[data-tv="true"] .player-frame:-webkit-full-screen > .player-surface { width:100%; height:100%; padding:0; border:0; border-radius:0; }
 }

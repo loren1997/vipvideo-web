@@ -2,11 +2,21 @@ plugins { id 'com.android.application' }
 
 def appVersionCode = (System.getenv('ANDROID_VERSION_CODE') ?: '1').toInteger()
 
+// Older NAS pages load /app.js directly. Only these two public files are
+// needed to open them on a TV with an older, non-upgradable WebView.
+def legacyDir = layout.buildDirectory.dir('generated/legacyWebAssets')
+def legacyAssets = tasks.register('legacyWebAssets', Sync) {
+    from('../../web/public') { include 'app-legacy.js', 'tv.css' }
+    into(legacyDir)
+}
+tasks.named('preBuild').configure { dependsOn legacyAssets }
+
 android {
     namespace 'io.github.loren1997.vipvideoweb'
     compileSdk 35
     buildToolsVersion '35.0.0'
     buildFeatures { buildConfig true }
+    sourceSets.main.assets.srcDir(legacyDir)
 
     defaultConfig {
         applicationId 'io.github.loren1997.vipvideoweb'

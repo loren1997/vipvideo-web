@@ -7,10 +7,17 @@
     <meta name="description" content="家庭共享的影视搜索与播放器">
     <title>映家 · VipVideo Web</title>
     <link rel="stylesheet" href="/styles.css">
-    <link rel="stylesheet" href="/tv.css">
-    <script type="module" src="/app.js"></script>
+    <link rel="stylesheet" href="/tv.css?v=2">
+    <script defer src="/boot.js"></script>
   </head>
   <body>
+    <div id="boot-status" class="login-view" role="status">
+      <div class="login-card">
+        <h1>映家</h1>
+        <p>正在打开家庭影院…</p>
+        <a class="button primary" href="/">重新加载</a>
+      </div>
+    </div>
     <a class="skip-link" href="#content">跳到内容</a>
     <section id="login-view" class="login-view" hidden aria-labelledby="login-title">
       <form id="login-form" class="login-card">

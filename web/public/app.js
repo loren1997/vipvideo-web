@@ -3513,10 +3513,15 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     } else if (!(event.target instanceof Node) || !frame.contains(event.target)) return;
     pointerActivity(event);
   };
-  for (const event of ['pointermove', 'mousemove']) window.addEventListener(event, onPointerMove, { ...controlOptions, capture: true });
+  // WebView 66/74 ignores the signal option on DOM listeners.
+  function listenWindow(event, handler, capture = false) {
+    window.addEventListener(event, handler, { ...controlOptions, capture });
+    controlEvents.signal.addEventListener('abort', () => window.removeEventListener(event, handler, capture), { once: true });
+  }
+  for (const event of ['pointermove', 'mousemove']) listenWindow(event, onPointerMove, true);
   for (const event of ['pointerenter', 'mouseenter']) frame.addEventListener(event, pointerActivity, { ...controlOptions, capture: true });
   frame.addEventListener('focus', () => showControls(), controlOptions);
-  window.addEventListener('focus', () => showControls(), controlOptions);
+  listenWindow('focus', () => showControls());
   for (const event of ['pointerleave', 'mouseleave']) frame.addEventListener(event, e => {
     if (e.pointerType === 'touch' || e.sourceCapabilities?.firesTouchEvents) return;
     pointerInside = false; controlsHovered = false;
@@ -3548,12 +3553,12 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     clearTimeout(feedbackTimer); actionFeedback.dataset.action = resume ? 'play' : 'pause'; actionFeedback.textContent = resume ? '▶' : 'Ⅱ'; actionFeedback.setAttribute('aria-label', resume ? '继续播放' : '暂停播放'); actionFeedback.hidden = false;
     feedbackTimer = setTimeout(() => { actionFeedback.hidden = true; }, 800);
   }, controlOptions);
-  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) window.addEventListener(event, releaseControls, controlOptions);
-  window.addEventListener('blur', () => {
+  for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) listenWindow(event, releaseControls);
+  listenWindow('blur', () => {
     pointerInside = false; controlsPointer = null; controlsHovered = false; keyboardControls = false;
     if (!isFullscreen()) hideControls();
     else if (!frame.classList.contains('player-controls-idle')) scheduleControls();
-  }, controlOptions);
+  });
   filmControls.addEventListener('focusin', () => showControls(undefined, true), controlOptions);
   filmControls.addEventListener('focusout', scheduleControls, controlOptions);
   filmControls.addEventListener('click', event => {
@@ -4122,7 +4127,7 @@ function quarkSettingsPanel(stamp) {
 
 function renderSettings() {
   const stamp = routeVersion;
-  const draft = structuredClone({ subscriptions: [], liveSources: [], ...config });
+  const draft = JSON.parse(JSON.stringify({ subscriptions: [], liveSources: [], ...config }));
   const page = document.createDocumentFragment();
   const tools = node('div', undefined, 'settings-actions');
   const save = button('保存全部设置', async () => {

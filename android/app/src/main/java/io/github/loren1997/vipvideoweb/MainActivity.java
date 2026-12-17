@@ -17,6 +17,7 @@ import android.os.Message;
 import android.text.InputType;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -69,7 +70,7 @@ public final class MainActivity extends Activity {
     private int previousOrientation;
     private String lanBase = "";
     private String externalBase = "";
-    private String currentBase = "";
+    private volatile String currentBase = "";
     private long connectionVersion = 0;
     private Future<?> connectionTask;
     private boolean television;
@@ -77,12 +78,13 @@ public final class MainActivity extends Activity {
     private boolean editingAddress;
     private Runnable pendingBack;
     private boolean showedMenuTip;
+    private Startup startup;
+    private boolean paused;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         preferences = getSharedPreferences("server-addresses", MODE_PRIVATE);
-        UiModeManager mode = (UiModeManager) getSystemService(UI_MODE_SERVICE);
-        television = (mode != null && mode.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) || getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        television = isTelevision();
         if (television) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         root = new FrameLayout(this);
         root.setBackgroundColor(BACKGROUND);
@@ -97,6 +99,23 @@ public final class MainActivity extends Activity {
             externalBase = EndpointPolicy.normalize(preferences.getString("external", ""), false);
             connect(true);
         } catch (IllegalArgumentException error) { showSetup(""); }
+    }
+
+    private boolean isTelevision() {
+        UiModeManager mode = (UiModeManager) getSystemService(UI_MODE_SERVICE);
+        PackageManager features = getPackageManager();
+        if ((mode != null && mode.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION)
+                || features.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                || features.hasSystemFeature(PackageManager.FEATURE_TELEVISION)) return true;
+        // Some IPTV boxes report a phone UI and omit all TV features. A
+        // paired remote alone should not switch a touchscreen phone to TV.
+        if (features.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) return false;
+        if (getResources().getConfiguration().navigation == Configuration.NAVIGATION_DPAD) return true;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (device != null && device.supportsSource(InputDevice.SOURCE_DPAD)) return true;
+        }
+        return false;
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
@@ -155,6 +174,7 @@ public final class MainActivity extends Activity {
 
     private void invalidateConnection() {
         connectionVersion++;
+        if (startup != null) startup.cancel();
         cancelBack();
         documents.cancel();
         if (connectionTask != null) connectionTask.cancel(true);
@@ -178,7 +198,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showSetup(String message) {
-        editingAddress = browserShown() && !clearHistoryNext;
+        editingAddress = browserShown() && !clearHistoryNext && startup == null;
         invalidateConnection(); pauseWeb();
         LinearLayout column = panel();
         column.addView(text((television ? "连接映家 · " : "VIPVideo Web · ") + BuildConfig.VERSION_NAME, television ? 28 : 24));
@@ -279,9 +299,13 @@ public final class MainActivity extends Activity {
     }
 
     private void showOffline(String reason) {
+        showOffline("暂时连不上服务器", reason);
+    }
+
+    private void showOffline(String title, String reason) {
         invalidateConnection(); pauseWeb();
         LinearLayout column = panel();
-        column.addView(text("暂时连不上服务器", 24)); column.addView(text(reason, 17));
+        column.addView(text(title, 24)); column.addView(text(reason, 17));
         Button retry = button("重试连接", () -> connect(true));
         column.addView(retry);
         if (!externalBase.isEmpty() && !externalBase.equals(lanBase)) column.addView(button("只尝试外网地址", () -> connect(false)));
@@ -340,7 +364,82 @@ public final class MainActivity extends Activity {
         }
         root.removeAllViews(); root.addView(browserPanel);
         if (!television) connectionLabel.setText(selected.equals(lanBase) ? "VIPVideo · 局域网" : "VIPVideo · 外网");
+        startup = new Startup();
         webView.onResume(); webView.loadUrl(selected + "/"); webView.requestFocus();
+    }
+
+    // A successful HTTP load can still leave both views hidden if an old
+    // WebView could not execute the script. Never retry a failed page in a loop.
+    private final class Startup implements Runnable {
+        private final TextView message = text("正在打开映家…", 20);
+        private boolean checking;
+        private int generation;
+        private final Runnable timeout = () -> {
+            if (startup == this) showOffline("映家页面未能启动",
+                    "已连上 NAS，但页面长时间没有显示。请重试，或检查 NAS 上的映家服务和系统 WebView 版本。");
+        };
+
+        Startup() {
+            message.setGravity(Gravity.CENTER);
+            message.setBackgroundColor(BACKGROUND);
+            message.setClickable(true);
+            webHolder.addView(message, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (!paused) root.postDelayed(timeout, 20000);
+        }
+
+        void check() {
+            if (paused || checking) return;
+            checking = true;
+            run();
+        }
+
+        @Override public void run() {
+            if (startup != this || paused) return;
+            if (!EndpointPolicy.sameOrigin(currentBase, webView.getUrl())) { checking = false; return; }
+            int attempt = generation;
+            webView.evaluateJavascript(PAGE_READY, result -> {
+                if (startup != this || generation != attempt) return;
+                if (!EndpointPolicy.sameOrigin(currentBase, webView.getUrl())) { checking = false; return; }
+                if ("true".equals(result)) {
+                    cancel();
+                    installPageControls();
+                } else root.postDelayed(this, 400);
+            });
+        }
+
+        void pause() {
+            generation++;
+            checking = false;
+            root.removeCallbacks(this);
+            root.removeCallbacks(timeout);
+        }
+
+        void resume() {
+            root.removeCallbacks(timeout);
+            root.postDelayed(timeout, 20000);
+            check();
+        }
+
+        void cancel() {
+            pause();
+            webHolder.removeView(message);
+            startup = null;
+        }
+    }
+
+    private void installPageControls() {
+        webView.evaluateJavascript(DocumentChooser.INSTALL, null);
+        if (television) webView.evaluateJavascript(TV_FOCUS_SCRIPT, null);
+        if (television && !showedMenuTip) {
+            showedMenuTip = true;
+            Toast.makeText(this, "按菜单键或在首页按返回键打开连接设置", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private static boolean needsLegacyAssets(String userAgent) {
+        java.util.regex.Matcher version = java.util.regex.Pattern.compile("Chrome/(\\d{1,4})\\.").matcher(userAgent);
+        return version.find() && Integer.parseInt(version.group(1)) < 93;
     }
 
     private void createBrowser() {
@@ -354,11 +453,16 @@ public final class MainActivity extends Activity {
         }
         webHolder = new FrameLayout(this); browserPanel.addView(webHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         webView = new WebView(this); configureWebView(webView);
+        final boolean legacy = needsLegacyAssets(webView.getSettings().getUserAgentString());
         webHolder.addView(webView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         webView.setWebViewClient(new WebViewClient() {
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                 cancelBack();
                 documents.cancel();
+                if (browserShown() && startup == null && EndpointPolicy.sameOrigin(currentBase, url)) startup = new Startup();
+            }
+            @Override public void onPageCommitVisible(WebView view, String url) {
+                if (startup != null && EndpointPolicy.sameOrigin(currentBase, url)) startup.check();
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (!EndpointPolicy.isHttp(request.getUrl().toString())) return true;
@@ -373,18 +477,30 @@ public final class MainActivity extends Activity {
                 if ("file".equalsIgnoreCase(scheme) || "content".equalsIgnoreCase(scheme) || "intent".equalsIgnoreCase(scheme)) {
                     return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                 }
+                // Older NAS versions use the unversioned script directly. New
+                // versions select /app-legacy.js in boot.js and serve their own CSS.
+                String base = currentBase;
+                if (legacy && !request.isForMainFrame() && "GET".equals(request.getMethod()) && !base.isEmpty()) {
+                    String url = request.getUrl().toString();
+                    boolean script = url.equals(base + "/app.js");
+                    if (script || url.equals(base + "/tv.css")) {
+                        try {
+                            return new WebResourceResponse(script ? "application/javascript" : "text/css", "UTF-8",
+                                    200, "OK", java.util.Collections.singletonMap("Cache-Control", "no-store"),
+                                    getAssets().open(script ? "app-legacy.js" : "tv.css"));
+                        } catch (java.io.IOException missing) {
+                            Log.w("VipVideoWeb", "无法读取内置兼容文件");
+                        }
+                    }
+                }
                 return null;
             }
             @Override public void onPageFinished(WebView view, String url) {
                 if (!browserShown() || !EndpointPolicy.sameOrigin(currentBase, url)) return;
                 CookieManager.getInstance().flush();
                 if (clearHistoryNext) { view.clearHistory(); clearHistoryNext = false; }
-                view.evaluateJavascript(DocumentChooser.INSTALL, null);
-                if (television) view.evaluateJavascript(TV_FOCUS_SCRIPT, null);
-                if (television && !showedMenuTip) {
-                    showedMenuTip = true;
-                    Toast.makeText(MainActivity.this, "按菜单键或在首页按返回键打开连接设置", Toast.LENGTH_LONG).show();
-                }
+                if (startup != null) startup.check();
+                else installPageControls();
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (browserShown() && request.isForMainFrame() && EndpointPolicy.sameOrigin(currentBase, request.getUrl().toString())) pageFailed("页面加载失败，请检查连接后重试。");
@@ -528,16 +644,38 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        paused = true;
         cancelBack();
+        if (startup != null) startup.pause();
         if (webView != null) { webView.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(v){v.pause()})", null); webView.onPause(); CookieManager.getInstance().flush(); }
         super.onPause();
     }
-    @Override protected void onResume() { super.onResume(); if (browserShown() && webView != null) webView.onResume(); }
+    @Override protected void onResume() {
+        super.onResume();
+        paused = false;
+        if (browserShown() && webView != null) webView.onResume();
+        if (startup != null) startup.resume();
+    }
     @Override protected void onDestroy() {
         invalidateConnection(); connector.shutdownNow(); healthWorkers.shutdownNow(); hideFullScreen();
         if (webView != null) { webView.stopLoading(); webHolder.removeView(webView); webView.destroy(); webView = null; }
         super.onDestroy();
     }
+
+    private static final String PAGE_READY = """
+        (function() {
+          function visible(node) {
+            return node && !node.hidden && node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+          }
+          var login = document.getElementById('login-view'), home = document.getElementById('app-view');
+          var status = document.getElementById('boot-status');
+          if (visible(login) || visible(home)) return true;
+          if (visible(status) && status.getAttribute('data-failed') === 'true') return true;
+          if (login || home || status || document.readyState === 'loading') return false;
+          // A separate sign-in page in front of the NAS may have its own layout.
+          return !!document.body && !!document.body.innerText.trim();
+        })();
+        """;
 
     // Older servers only expose the subtitle close button. New TV pages own
     // their stack and signal when there is no further in-app layer to close.
