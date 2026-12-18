@@ -1,5 +1,13 @@
 # Android 手机 / 电视客户端
 
+## 电视端夸克影院选集
+
+从 1.1.11 起，电视、盒子和哈趣投影版可直接用遥控器选择集数、分享资源和视频文件。打开影视详情，选中「当前集数」并按确定。列表中按上下键移动、左右键翻页、确定应用，按返回取消。没有分集资料的影片可在「视频文件」中选择对应文件。
+
+按下键可进入分享区域。已有转存时，可直接选择「播放此文件」，也可展开「搜索其他版本」。选择分享和文件后，按现有的自动转存设置处理。关闭自动转存时，选中「转存所选单集」并按确定。
+
+新版电视安装包内置了适配 1.1.10 页面入口的脚本和样式。电脑和手机网页继续使用系统下拉框。
+
 ## 哈趣 K2 Pro 高亮版
 
 下载 [VIPVideo-HaQu-K2-Pro.apk](https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-HaQu-K2-Pro.apk) 或 [校验文件](https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-HaQu-K2-Pro.apk.sha256)。投影版与通用版共用包名和证书，可覆盖安装。投影版固定横屏并开启遥控操作，首次登录会显示遥控密码键盘。系统桌面中的应用名为 VIPVideo Web。

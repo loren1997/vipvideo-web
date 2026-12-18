@@ -772,7 +772,12 @@ try {
     }
   }
   async function chooseCloudFile(p, id = 'file-1') {
-    const files = p.getByLabel('夸克视频文件', { exact: true }); await files.locator(`option[value="${id}"]`).waitFor({ state: 'attached' }); await files.selectOption(id);
+    const files = p.getByLabel('夸克视频文件', { exact: true }); await files.locator(`option[value="${id}"]`).waitFor({ state: 'attached' });
+    if (await files.evaluate(el => el.hidden)) {
+      await p.locator('.quark-choice:nth-child(2) .tv-quark-trigger').click();
+      await p.locator(`.tv-quark-picker [data-value="${id}"]`).click();
+      assert.equal(await files.inputValue(), id);
+    } else await files.selectOption(id);
     await until(() => p.getByRole('button', { name: '转存所选单集', exact: true }).isEnabled(), '手动选择文件后允许转存');
   }
   async function prepareCloudFile(p, id = 'file-1') {
@@ -3554,12 +3559,30 @@ try {
         } else { await playCloudFile(p); await assertVideoFrames(p.locator('video'), '用户暂停前真实画面'); }
         await p.locator('video').evaluate(video => new Promise(resolve => { video.addEventListener('pause', () => resolve(), { once: true }); video.pause(); }));
         const plays = quarkCount('/api/quark/playback'), jobs = transcodeStarts.length;
+        // Count requests synchronously, including those still in transit to Playwright.
+        await p.evaluate(() => {
+          const send = window.fetch;
+          window.refreshesWhilePaused = 0;
+          window.fetch = (...args) => {
+            if (args[0] === '/api/quark/playback') window.refreshesWhilePaused++;
+            return send(...args);
+          };
+        });
         if (kind === 'network') await fail(p);
         else if (kind === 'decode') await p.locator('video').evaluate(video => { Object.defineProperty(video, 'error', { configurable: true, value: { code: 3 } }); video.dispatchEvent(new Event('error')); });
         await p.clock.fastForward(30000);
+        assert.equal(await p.evaluate(() => window.refreshesWhilePaused), 0, '暂停期间不启动地址刷新');
         assert.equal(quarkCount('/api/quark/playback'), plays, `用户先暂停后${kind}故障不能自动刷新地址`);
         assert.equal(transcodeStarts.length, jobs, `用户先暂停后${kind}故障不能自动启动兼容`);
         assert.equal(await p.locator('video').evaluate(video => video.paused), true, `用户先暂停后${kind}故障不能自动恢复播放`);
+        if (kind === 'startup') {
+          await p.locator('video').evaluate(video => new Promise(resolve => {
+            video.addEventListener('play', () => resolve(), { once: true });
+            void video.play().catch(() => {});
+          }));
+          await p.clock.fastForward(16000);
+          await until(() => quarkCount('/api/quark/playback') === plays + 1, '恢复播放后才重新检查首帧超时');
+        }
       } finally { releaseMedia(); await Promise.all(reads); }
     });
     for (const kind of ['http-401', 'http-403', 'http-410', 'http-412', 'hls-network', 'native-network', 'startup-timeout', 'server-error']) await withCloudFixture(async open => {
@@ -3862,6 +3885,107 @@ try {
     } finally { await box.close(); }
   }
 
+  async function verifyTvQuarkSelection() {
+    // All selection and confirmation is through D-pad input, including a device
+    // whose WebView cannot show a native select popup.
+    for (const viewport of [{ width: 1280, height: 720 }, { width: 1920, height: 1080 }]) await withCloudFixture(async open => {
+      const { page: p } = await open({ tv: true, hash: '#quark?category=tv', viewport });
+      if (viewport.width === 1280) {
+        await p.waitForURL('**/#quark?category=tv');
+        await p.addInitScript(() => { delete Object.hasOwn; });
+        await p.reload();
+        await p.locator('script[src^="/app-legacy.js"]').waitFor({ state: 'attached' });
+      }
+      const press = async (...keys) => { for (const key of keys) await p.keyboard.press(key); };
+      const expectFocus = async selector => assert.equal(await p.evaluate(s => document.activeElement.matches(s), selector), true, '遥控焦点应在 ' + selector);
+      const episode = '.quark-episode-choice .tv-quark-trigger', share = '.quark-choice:first-child .tv-quark-trigger';
+      const file = '.quark-choice:nth-child(2) .tv-quark-trigger', picker = '.tv-quark-picker[role="dialog"]';
+      const option = value => picker + ' [data-value="' + value + '"]';
+      const before = quarkRequests.length;
+      const requests = path => quarkRequests.slice(before).filter(row => row.path === '/api/quark/' + path);
+      const resources = ['first', 'second'].map(id => ({ id: 'share-' + id, name: id + '分享 · ' + '高清长标题'.repeat(16), url: 'https://pan.quark.cn/s/' + id }));
+      quarkResourceReply = { resources };
+      const episodes = Array.from({ length: 36 }, (_, i) => ({ name: '第' + (i + 1) + '集' }));
+      await p.route('**/api/quark/library/detail?*', route => route.fulfill({ json: { ...cloudFilm, episodeCount: viewport.width === 1280 ? null : episodes.length, lines: [{ name: '夸克网盘', episodes }] } }));
+      await p.locator('.media-card').filter({ hasText: cloudFilm.title }).locator('.poster-link').first().waitFor();
+      await press('ArrowDown', 'Enter');
+      await p.locator('.quark-choice select option[value="file-2"]').waitFor({ state: 'attached' });
+      await expectFocus(episode);
+      await press('Enter');
+      await expectFocus(option('0'));
+      await press('ArrowRight');
+      assert.ok(Number(await p.locator(picker + ' :focus').getAttribute('data-value')) > 1, '右键翻页');
+      assert.ok(await p.locator(picker + ' :focus').evaluate(el => {
+        const r = el.getBoundingClientRect();
+        return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth;
+      }), '翻页后焦点可见');
+      assert.equal(await p.evaluate(() => window.__vipTvBack()), true, 'Android 返回只收起选集');
+      await expectFocus(episode);
+      assert.equal(requests('saved').length, 1, '取消不重新读取或切换集数');
+      await press('Enter', 'ArrowDown', 'Enter');
+      await expectFocus(episode);
+      await p.locator('.quark-choice select option[value="file-2"]').waitFor({ state: 'attached' });
+      assert.equal(requests('files').at(-1).query.episode, '1');
+      assert.match(await p.locator(episode).innerText(), /第2集/);
+      await press('ArrowDown');
+      await expectFocus('.quark-discovery > summary');
+      await press('ArrowDown', 'Enter', 'ArrowDown');
+      await expectFocus(option('share-second'));
+      assert.ok(await p.locator(picker).evaluate(el => el.scrollWidth <= el.clientWidth), '资源长标题不撑宽弹层');
+      assert.equal(await p.locator(share).getAttribute('aria-expanded'), 'true');
+      await press('Escape');
+      await expectFocus(share);
+      assert.equal(await p.locator(share).getAttribute('aria-expanded'), 'false');
+      assert.equal(requests('files').length, 2, '取消分享选择不加载其他文件');
+      let releaseFiles;
+      const gate = new Promise(resolve => { releaseFiles = resolve; });
+      await p.route('**/api/quark/files?*', async route => { await gate; await route.fallback(); }, { times: 1 });
+      try {
+        await press('Enter', 'ArrowDown', 'Enter');
+        await expectFocus(share);
+        await press('ArrowRight', 'ArrowDown');
+        await expectFocus(share); // Don't jump to the external link while video files are loading.
+      } finally { releaseFiles(); }
+      await p.locator('.quark-choice select option[value="file-2"]').waitFor({ state: 'attached' });
+      assert.equal(requests('files').at(-1).query.shareId, 'share-second');
+      await press('ArrowRight');
+      await expectFocus(file);
+      await press('Enter');
+      await expectFocus(option('file-1'));
+      await press('ArrowDown', 'Enter');
+      await expectFocus(file);
+      assert.match(await p.locator(file).innerText(), /第2集/);
+      assert.equal(requests('prepare').length, 0, '手动转存模式不会因浏览或选择而转存');
+      await press('ArrowDown');
+      await expectFocus('.quark-actions > button');
+      await press('Enter');
+      await p.locator('.quark-ready .primary').waitFor();
+      assert.equal(requests('prepare').length, 1);
+      const { episode: number, shareId, fileId, auto } = requests('prepare')[0].body;
+      assert.deepEqual([number, shareId, fileId, auto], [1, 'share-second', 'file-2', false]);
+    });
+
+    await withCloudFixture(async open => {
+      const ids = ['one', 'two'].map(name => cloudAssetId('tv-saved', name));
+      for (const assetId of ids) quarkAssets.set(assetId, { name: assetId + '.mkv', body: { source: cloudFilm.source, id: cloudFilm.id, line: 0, episode: 0 } });
+      const { page: p } = await open({ tv: true, viewport: { width: 960, height: 540 } });
+      const press = async (...keys) => { for (const key of keys) await p.keyboard.press(key); };
+      const saved = p.locator('.quark-saved-file > button');
+      await saved.nth(1).waitFor();
+      const prepares = quarkCount('/api/quark/prepare'), plays = quarkCount('/api/quark/playback');
+      await press('ArrowDown', 'ArrowDown', 'ArrowDown');
+      assert.ok(await saved.nth(1).evaluate(el => document.activeElement === el), '已转存列表向下选择第二个播放按钮');
+      await press('ArrowDown', 'ArrowDown', 'Enter');
+      await p.locator('.quark-choice .tv-quark-trigger').first().waitFor();
+      await press('ArrowDown', 'Enter', 'ArrowDown', 'Enter');
+      await until(() => quarkRequests.filter(row => row.path === '/api/quark/files').at(-1)?.query.shareId === 'share-old', '折叠的搜索其他版本支持展开并切换');
+      await press('ArrowUp', 'ArrowUp', 'ArrowUp', 'Enter');
+      await until(() => quarkCount('/api/quark/playback') === plays + 1, '播放第二个已转存文件');
+      assert.equal(quarkRequests.filter(row => row.path === '/api/quark/playback').at(-1).body.assetId, ids[1]);
+      assert.equal(quarkCount('/api/quark/prepare'), prepares, '切换到已存文件不重复转存');
+    });
+    console.log('PASS 电视遥控夸克选集、返回取消、分享与文件选择、精确转存、展开搜索其他版本和已转存文件切换');
+  }
   async function verifyTvRemote() {
     const before = app.store.config(), savedQuark = structuredClone(quarkSettings); let isolated;
     const tvChannel = { id: 'tv-remote-fixture', name: '遥控直播样例', group: '测试频道', streams: [{ name: '测试直连', type: 'mp4', status: 'ok', url: 'https://fixtures.example/tv-remote.mp4?token=fixture' }] };
@@ -3892,6 +4016,7 @@ try {
       await verifyTvPasswordPad({ width: 1280, height: 720, projector: true });
       await verifyTvPasswordPad({ width: 1920, height: 1080, projector: true, legacy: false });
       console.log('PASS 哈趣投影版 720p/1080p 遥控键盘、旧手机偏好兼容、返回和删除');
+      await verifyTvQuarkSelection();
       isolated = await context({ width: 1920, height: 1080 }, true, false, '#home', 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 VIPVideoWebTV/1.0'); const p = isolated.page;
       await p.locator('.poster-link').first().waitFor(); assert.equal(await p.locator('html').getAttribute('data-tv'), 'true');
       assert.equal(await p.evaluate(() => window.__vipTvFocus), true, '既有APK不重复安装方向键处理');
@@ -4269,6 +4394,7 @@ try {
   else if (process.argv.includes('--quark-tail-only')) { for (const verify of [verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyNativeFullscreenControls, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
   else if (process.argv.includes('--quark-subtitles-only')) { await verifyQuarkSubtitles(); await verifyAutomaticQuarkSubtitles(); }
   else if (process.argv.includes('--playback-fixes-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyQuarkSubtitles, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
+  else if (process.argv.includes('--tv-quark-only')) await verifyTvQuarkSelection();
   else if (process.argv.includes('--tv-only')) { await verifyTvRemote(); await verifyFullFilmTimeline(); await verifyCompatibilityPauseRelease(); }
   else {
   const { page } = await context({ width: 1440, height: 1000 });

@@ -482,7 +482,7 @@ public final class MainActivity extends Activity {
         }
         webHolder = new FrameLayout(this); browserPanel.addView(webHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         webView = new WebView(this); configureWebView(webView);
-        final boolean legacy = haquProjector || needsLegacyAssets(webView.getSettings().getUserAgentString());
+        final boolean legacy = needsLegacyAssets(webView.getSettings().getUserAgentString());
         webHolder.addView(webView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         webView.setWebViewClient(new WebViewClient() {
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
@@ -506,17 +506,13 @@ public final class MainActivity extends Activity {
                 if ("file".equalsIgnoreCase(scheme) || "content".equalsIgnoreCase(scheme) || "intent".equalsIgnoreCase(scheme)) {
                     return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
                 }
-                // Supply the TV login pad to pre-versioned NAS pages too.
-                String base = currentBase;
-                if (legacy && !request.isForMainFrame() && "GET".equals(request.getMethod()) && !base.isEmpty()) {
-                    String url = request.getUrl().toString();
-                    boolean script = url.equals(base + "/app.js") || url.equals(base + "/app-legacy.js")
-                            || (haquProjector && url.equals(base + "/app-legacy.js?v=3"));
-                    if (script || url.equals(base + "/tv.css") || url.equals(base + "/tv.css?v=2")) {
+                if (!request.isForMainFrame() && "GET".equals(request.getMethod())) {
+                    String asset = EndpointPolicy.bundledAsset(currentBase, request.getUrl().toString(), television, legacy);
+                    if (asset != null) {
                         try {
-                            return new WebResourceResponse(script ? "application/javascript" : "text/css", "UTF-8",
+                            return new WebResourceResponse(asset.endsWith(".js") ? "application/javascript" : "text/css", "UTF-8",
                                     200, "OK", java.util.Collections.singletonMap("Cache-Control", "no-store"),
-                                    getAssets().open(script ? "app-legacy.js" : "tv.css"));
+                                    getAssets().open(asset));
                         } catch (java.io.IOException missing) {
                             Log.w("VipVideoWeb", "无法读取内置兼容文件");
                         }

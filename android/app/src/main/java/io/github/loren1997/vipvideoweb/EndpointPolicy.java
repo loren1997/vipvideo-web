@@ -63,6 +63,28 @@ public final class EndpointPolicy {
 
     private static int port(URI uri) { return uri.getPort() == -1 ? ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80) : uri.getPort(); }
 
+    // Match only the entry points shipped by older NAS versions. A new NAS
+    // keeps control of its own JS/CSS even after the APK has been installed.
+    static String bundledAsset(String base, String url, boolean television, boolean oldWebView) {
+        if ((!television && !oldWebView) || base.isEmpty() || !url.startsWith(base)) return null;
+        switch (url.substring(base.length())) {
+            case "/app.js":
+            case "/app-legacy.js":
+                return "app-legacy.js";
+            case "/tv.css":
+            case "/tv.css?v=2":
+                return "tv.css";
+            case "/app-legacy.js?v=3":
+            case "/app-legacy.js?v=4":
+            case "/app.js?v=4":
+                return television ? "app-legacy.js" : null;
+            case "/tv.css?v=3":
+                return television ? "tv.css" : null;
+            default:
+                return null;
+        }
+    }
+
     // Providers can return a URI in data, ClipData, or both. -1 means no ClipData.
     static <T> T singleDocument(T data, int clipCount, T clipUri) {
         if (clipCount == -1) return data;

@@ -61,6 +61,50 @@ html[data-tv="true"] .quark-resources > h3 { display:none; }
 html[data-tv="true"] .detail-info h2 { font-size:clamp(27px,2vw,40px); }
 html[data-tv="true"] .quark-saved-file > button:not(:disabled) { background:var(--accent-dim); color:var(--accent); }
 html[data-tv="true"] .quark-saved-file > button:focus { background:var(--accent); color:#071617; }
+html[data-tv="true"] .quark-episode-choice { font-size:18px; color:var(--muted); }
+html[data-tv="true"] .quark-choices { grid-template-columns:repeat(2,minmax(0,1fr)); grid-gap:16px; }
+html[data-tv="true"] .quark-actions { grid-column:1/-1; }
+html[data-tv="true"] .tv-quark-trigger {
+  display:block; min-width:0; width:100%; text-align:left; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  background:#243246; border:1px solid #435972; padding-right:42px; position:relative;
+}
+html[data-tv="true"] .quark-episode-choice .tv-quark-trigger { width:240px; margin-left:12px; }
+.tv-quark-trigger::after { content:'▾'; position:absolute; right:16px; }
+html[data-tv="true"] .tv-quark-trigger:focus,html[data-tv="true"] #quark-resources summary:focus,
+html[data-tv="true"] #quark-resources .button:focus {
+  background:var(--accent); color:#071617; border-radius:8px; outline:3px solid #e4fffa; outline-offset:2px;
+}
+.tv-quark-picker {
+  position:fixed; top:0; right:0; bottom:0; left:0; z-index:2000; display:flex; align-items:center;
+  justify-content:center; background:rgba(3,8,15,.8); color:#fff;
+}
+.tv-quark-picker section {
+  width:78vw; max-width:1100px; background:#171f2c; padding:3vh 2vw; border:1px solid #405069;
+  border-radius:16px; box-shadow:0 12px 64px #0008;
+}
+.tv-quark-picker header { display:flex; align-items:center; justify-content:space-between; margin-bottom:2vh; }
+.tv-quark-picker strong { font-size:23px; font-size:clamp(23px,1.65vw,36px); }
+.tv-quark-picker header span { color:var(--accent); font-size:20px; font-variant-numeric:tabular-nums; }
+.tv-quark-list { max-height:60vh; overflow-y:auto; overscroll-behavior:contain; padding:4px; }
+.tv-quark-option {
+  width:100%; display:block; text-align:left; line-height:1.35; min-height:50px; padding:12px 46px 12px 16px;
+  background:#253246; border:1px solid transparent; border-radius:8px; color:inherit; font-size:19px;
+  font-size:clamp(19px,1.35vw,28px); position:relative; white-space:normal; overflow-wrap:anywhere; word-break:break-word;
+}
+.tv-quark-option + .tv-quark-option { margin-top:7px; }
+.tv-quark-option[aria-pressed="true"] { border-color:var(--accent); }
+.tv-quark-option[aria-pressed="true"]::after { content:'✓'; position:absolute; right:16px; top:50%; transform:translateY(-50%); }
+html[data-tv="true"] .tv-quark-option:focus { color:#071617; background:var(--accent); outline:2px solid #fff; outline-offset:-2px; box-shadow:none; }
+.tv-quark-episodes section { max-width:680px; }
+.tv-quark-episodes .tv-quark-list { max-height:414px; }
+.tv-quark-episodes .tv-quark-option { height:52px; padding-top:4px; padding-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+@media(max-height:650px) { .tv-quark-episodes .tv-quark-list { max-height:296px; } }
+@media(max-height:460px) { .tv-quark-episodes .tv-quark-list { max-height:178px; } }
+.tv-quark-picker p { text-align:center; font-size:16px; font-size:clamp(16px,1.15vw,24px); color:#c2cede; margin:2vh 0 0; }
+@media(max-width:850px) {
+  html[data-tv="true"] .quark-choices { grid-template-columns:minmax(0,1fr); }
+  .tv-quark-picker section { width:90vw; }
+}
 html[data-tv="true"] .media-card:focus-within .card-title { color:var(--accent); }
 html[data-tv="true"] .sidebar nav a:focus,html[data-tv="true"] .tv-catalog .button:focus,
 html[data-tv="true"] .quark-filter-tag:focus,html[data-tv="true"] .episode-grid .button:focus {

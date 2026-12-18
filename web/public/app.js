@@ -42,7 +42,7 @@ const haquProjector = /\bVIPVideoHaQuK2Pro\b/.test(navigator.userAgent);
 const automaticTv = /VIPVideoWebTV|Android TV|GoogleTV|SMART-TV|SmartTV|HbbTV|NetCast/i.test(navigator.userAgent) || document.documentElement.dataset.tv === 'true';
 let tvPreference = 'auto';
 try { const saved = localStorage.getItem('vipvideo-tv-mode'); if (['auto', 'tv', 'standard'].includes(saved)) tvPreference = saved; } catch {}
-let tvMode = false, tvRoutePending = false;
+let tvMode = false, tvRoutePending = false, tvQuarkPicker;
 const tvFocusHistory = new Map();
 window.__vipTvFocus = true; // The page owns TV navigation; older APKs must not install a second handler.
 function applyTvMode() {
@@ -65,7 +65,7 @@ function tvAim(element) {
   tvRoutePending = false;
 }
 function tvFocusRoute(final = false) {
-  if (!tvMode || $('#app-view').hidden) return;
+  if (!tvMode || tvQuarkPicker || $('#app-view').hidden) return;
   const controls = tvControls(content), saved = tvFocusHistory.get(location.hash);
   if (!controls.length && !final) return;
   let target = saved && controls.find(element => tvFocusKey(element) === saved.key);
@@ -73,7 +73,7 @@ function tvFocusRoute(final = false) {
   target ||= controls.find(element => element.matches('.tv-catalog .category-tabs .selected'))
     || saved && controls[saved.index]
     || controls.find(element => element.matches('video,.poster-link,.channel-card,.quark-ready .primary,.quark-saved-file > button'))
-    || controls.find(element => element.matches('.quark-episode-choice select,.detail-actions .primary'))
+    || controls.find(element => element.matches('.quark-episode-choice .tv-quark-trigger,.detail-actions .primary'))
     || controls[0] || tvControls().find(element => element.matches('nav a[aria-current="page"]'));
   tvAim(target);
 }
@@ -83,7 +83,142 @@ document.addEventListener('focusin', event => {
   tvFocusHistory.set(location.hash, { key: tvFocusKey(event.target), index: controls.indexOf(event.target) });
   if (tvFocusHistory.size > 24) tvFocusHistory.delete(tvFocusHistory.keys().next().value);
 });
-new MutationObserver(() => { if (tvRoutePending) tvFocusRoute(); else if (tvMode && document.activeElement === document.body) tvFocusRoute(true); }).observe(content, { childList: true, subtree: true });
+new MutationObserver(() => {
+  if (tvQuarkPicker && !tvQuarkPicker.trigger.isConnected) tvQuarkPicker.close(false);
+  if (tvRoutePending) tvFocusRoute();
+  else if (tvMode && document.activeElement === document.body) tvFocusRoute(true);
+}).observe(content, { childList: true, subtree: true });
+
+// Native select dialogs are not consistently reachable with Android TV remotes.
+// Keep the select as the source of truth, and commit only on explicit confirmation.
+function mountTvQuarkChoice(select, title) {
+  if (!tvMode) return;
+  const trigger = button('', () => openTvQuarkPicker(select, trigger, title), 'button tv-quark-trigger');
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.setAttribute('aria-expanded', 'false');
+  select.hidden = true;
+  select.after(trigger);
+  function sync() {
+    const text = select.options[select.selectedIndex]?.textContent || title;
+    trigger.textContent = text;
+    trigger.setAttribute('aria-label', title + '，' + text);
+    trigger.disabled = select.disabled || !select.options.length;
+    if (tvQuarkPicker?.trigger === trigger) tvQuarkPicker.refresh();
+  }
+  select.addEventListener('change', sync);
+  new MutationObserver(sync).observe(select, { childList: true, attributes: true, attributeFilter: ['disabled'] });
+  sync();
+}
+
+function openTvQuarkPicker(select, trigger, title) {
+  if (tvQuarkPicker || !trigger.isConnected || trigger.disabled) return;
+  const shade = node('div', undefined, 'tv-quark-picker');
+  if (trigger.closest('.quark-episode-choice')) shade.classList.add('tv-quark-episodes');
+  shade.setAttribute('role', 'dialog');
+  shade.setAttribute('aria-modal', 'true');
+  shade.setAttribute('aria-label', title);
+  const panel = node('section'), heading = node('header'), position = node('span');
+  const list = node('div', undefined, 'tv-quark-list');
+  heading.append(node('strong', title), position);
+  panel.append(heading, list, node('p', '↑ ↓ 选择　 ← → 翻页　 确定应用　 返回取消'));
+  shade.append(panel);
+  let items = [], index = 0;
+  function close(restore = true) {
+    if (tvQuarkPicker?.trigger !== trigger) return;
+    tvQuarkPicker = undefined;
+    shade.remove();
+    trigger.setAttribute('aria-expanded', 'false');
+    if (restore && trigger.isConnected && !trigger.disabled) tvAim(trigger);
+  }
+  function commit(value) {
+    if (!trigger.isConnected || select.disabled || !Array.from(select.options).some(option => option.value === value && !option.disabled)) {
+      close(); return;
+    }
+    close();
+    if (select.value === value) return;
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  function aim(next) {
+    index = Math.max(0, Math.min(next, items.length - 1));
+    position.textContent = (index + 1) + ' / ' + items.length;
+    items[index].focus({ preventScroll: true });
+    items[index].scrollIntoView({ block: 'nearest' });
+  }
+  function refresh() {
+    const highlighted = items[index]?.dataset.value;
+    const options = Array.from(select.options).filter(option => option.value && !option.disabled);
+    const next = options.findIndex(option => option.value === (highlighted ?? select.value));
+    // Search polling can re-order or withdraw a share while the list is open.
+    if (select.disabled || !options.length || (highlighted && next < 0)) { close(); return; }
+    items = options.map(option => {
+      const item = button(option.textContent, () => commit(option.value), 'tv-quark-option');
+      item.dataset.value = option.value;
+      item.setAttribute('aria-pressed', String(option.selected));
+      return item;
+    });
+    list.replaceChildren(...items);
+    aim(next);
+  }
+  function keydown(event) {
+    const key = event.key;
+    event.preventDefault(); event.stopPropagation();
+    if (['Escape', 'BrowserBack', 'GoBack', 'Backspace'].includes(key)) return close();
+    if (['Enter', 'Select', ' '].includes(key)) {
+      if (!event.repeat) items[index].click();
+      return;
+    }
+    const page = Math.max(1, Math.floor((list.clientHeight - 1) / (items[index].offsetHeight + 7)));
+    const delta = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -page, ArrowRight: page, PageUp: -page, PageDown: page, Home: -index, End: items.length, Tab: event.shiftKey ? -1 : 1 };
+    if (Number.isFinite(delta[key])) aim(index + delta[key]);
+  }
+  shade.addEventListener('click', event => { if (event.target === shade) close(); });
+  tvQuarkPicker = { trigger, close, refresh, keydown };
+  trigger.setAttribute('aria-expanded', 'true');
+  document.body.append(shade);
+  refresh();
+}
+
+// Follow the visual order inside the Quark panel, including rows where the
+// play button is horizontally far from the disclosure and the file name.
+function moveQuarkFocus(key, current, candidates) {
+  const panel = $('#quark-resources');
+  if (!panel) return false;
+  const episode = $('.quark-episode-choice .tv-quark-trigger');
+  const actions = $('.detail-actions');
+  const header = current === episode || actions?.contains(current);
+  if (!header && !panel.contains(current)) return false;
+  const rows = [];
+  for (const control of candidates) {
+    if (!panel.contains(control)) continue;
+    const group = control.closest('.quark-saved-file,.quark-actions,.settings-actions,.quark-ready') || control;
+    if (rows[rows.length - 1]?.group !== group) rows.push({ group, controls: [] });
+    rows[rows.length - 1].controls.push(control);
+  }
+  const index = rows.findIndex(row => row.controls.includes(current));
+  const step = key === 'ArrowDown' || key === 'ArrowRight' ? 1 : -1;
+  let target;
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    if (header || index < 0) return false;
+    const row = rows[index].controls;
+    target = row[row.indexOf(current) + step];
+    if (!target && !current.closest('.quark-choices')) return false;
+  } else if (header) {
+    if (step < 0 && current !== episode) return false;
+    if (step < 0) target = tvControls(actions)[0];
+    else if (episode && current !== episode) target = episode;
+  }
+  if (!target && index === 0 && step < 0) target = episode || tvControls(actions)[0];
+  const next = rows[index + step]?.controls;
+  target ||= next?.find(el => el.matches('.quark-saved-file > button')) || next?.[0];
+  // Don't skip directly to an external link while the next control is loading.
+  if (step > 0 && target?.matches('a[target="_blank"]') &&
+      (current.matches('.quark-discovery > summary') && current.parentElement.getAttribute('aria-busy') === 'true'
+        || current.matches('.quark-choice .tv-quark-trigger') && $('.quark-choice[aria-busy="true"]', panel))) return true;
+  if (!target) return false;
+  tvAim(target);
+  return true;
+}
 
 function moveTvFocus(key, current) {
   const candidates = tvControls(), horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
@@ -98,6 +233,7 @@ function moveTvFocus(key, current) {
     }
     return;
   }
+  if (moveQuarkFocus(key, current, candidates)) return;
   const catalog = current.closest('.tv-catalog');
   if (catalog) {
     const tabs = $('.browse-controls', catalog), toggle = $('.tv-filter-toggle', catalog);
@@ -1711,10 +1847,11 @@ function renderDetail(data, candidates) {
   const favorite = button('', () => void toggleFavorite(data, favorite)); updateFavoriteButton(data, favorite);
   actions.append(...(data.source === 'quark-library' ? [button('返回夸克影院', () => { location.hash = quarkLibraryHash; }, 'button subtle'), favorite] : [start, favorite])); info.append(actions); summary.append(info);
   if (data.source === 'quark-library') {
-    if (Number.isSafeInteger(data.episodeCount) && data.episodeCount > 1) {
-      const field = node('label', '当前集数', 'quark-episode-choice'), select = node('select'); select.setAttribute('aria-label', '夸克当前集数');
+    if (data.lines[0]?.episodes.length > 1) {
+      const field = node(tvMode ? 'div' : 'label', '当前集数', 'quark-episode-choice'), select = node('select'); select.setAttribute('aria-label', '夸克当前集数');
       data.lines[0].episodes.forEach((episode, index) => { const option = node('option', episode.name); option.value = String(index); select.append(option); }); select.value = String(data.selectedEpisode || 0);
       select.addEventListener('change', () => mountQuarkStub(data, { resources: [], files: [], version: 0 }, Number(select.value))); field.append(select); info.append(field);
+      mountTvQuarkChoice(select, '选择集数');
     }
     const quark = node('div'); quark.id = 'quark-resources'; const host = node('div', undefined, 'player-host quark-player-host'); host.id = 'player-host';
     content.replaceChildren(summary, quark, host); void renderRatings(data, ratings); return;
@@ -2653,7 +2790,7 @@ function mountQuark(current) {
   const telegramNote = node('p', '点击查找 Telegram 资源后，可能向 Telegram 资源机器人发送 /start 消息。', 'muted');
   telegramNote.id = 'qas-telegram-note'; telegramNote.hidden = true; telegram.setAttribute('aria-describedby', telegramNote.id);
   const fileStatus = node('p', '', 'muted'); fileStatus.setAttribute('aria-live', 'polite');
-  current.cancelQuarkSearch = () => { clearTimeout(current.quarkSearchTimer); delete current.quarkSearchTimer; searchVersion++; loading = false; fileStatus.textContent = ''; more.disabled = retry.disabled = telegram.disabled = false; };
+  current.cancelQuarkSearch = () => { clearTimeout(current.quarkSearchTimer); delete current.quarkSearchTimer; searchVersion++; loading = false; discovery.removeAttribute('aria-busy'); fileStatus.textContent = ''; more.disabled = retry.disabled = telegram.disabled = false; };
   const googleQuery = new URLSearchParams({ q: [current.detail.title, current.detail.year, '夸克 网盘'].filter(Boolean).join(' '), hl: 'zh-CN', tbs: 'sbd:1' });
   const searchActions = node('div', undefined, 'settings-actions'); searchActions.append(retry, more, telegram, externalLink('用浏览器查 Google ↗', `https://www.google.com/search?${googleQuery}`, 'button subtle small')); panel.append(searchActions);
   const account = button('连接夸克账号', () => goto('settings'), 'button small'); account.hidden = true; searchActions.append(account);
@@ -2772,12 +2909,15 @@ function mountQuark(current) {
   }
   const shareSelect = node('select'); shareSelect.setAttribute('aria-label', '夸克分享资源');
   const fileSelect = node('select'); fileSelect.setAttribute('aria-label', '夸克视频文件');
-  const shareField = node('label', undefined, 'quark-choice'); shareField.append(node('span', '分享资源'), shareSelect);
-  const fileField = node('label', undefined, 'quark-choice'); fileField.append(node('span', '视频文件'), fileSelect);
+  const shareField = node(tvMode ? 'div' : 'label', undefined, 'quark-choice'); shareField.append(node('span', '分享资源'), shareSelect);
+  const fileField = node(tvMode ? 'div' : 'label', undefined, 'quark-choice'); fileField.append(node('span', '视频文件'), fileSelect);
+  mountTvQuarkChoice(shareSelect, '选择分享资源');
+  mountTvQuarkChoice(fileSelect, '选择视频文件');
   const transfer = button('转存所选单集', () => { const resource = state.resources.find(value => value.id === shareSelect.value), file = state.files.find(value => value.id === fileSelect.value); if (resource && file) void prepare(resource, file); }, 'button small'); transfer.disabled = true;
   const publicLink = externalLink('查看公开分享 ↗', '', 'button subtle small');
   const actions = node('div', undefined, 'quark-actions'); actions.append(transfer, publicLink);
   function filePlaceholder(message) {
+    fileField.removeAttribute('aria-busy');
     fileStatus.textContent = '';
     const option = node('option', message); option.value = ''; fileSelect.replaceChildren(option); fileSelect.disabled = true; fileSelect.title = message; state.files = []; transfer.disabled = true;
   }
@@ -2811,10 +2951,12 @@ function mountQuark(current) {
   async function loadFiles(automatic = false, resetReady = true) {
     const resource = state.resources.find(value => value.id === shareSelect.value); if (!resource || !valid()) return;
     clearTimeout(current.quarkTimer); const version = ++state.version; if (resetReady) { delete state.ready; result.replaceChildren(); clearPreparedSubtitles(); } delete state.selection; filePlaceholder('正在读取视频文件…'); shareSelect.title = resource.name || resource.id; fileStatus.textContent = '正在核对当前集的视频文件…';
+    fileField.setAttribute('aria-busy', 'true');
     const safe = httpUrl(resource.url); if (safe) { publicLink.href = safe; publicLink.removeAttribute('aria-disabled'); } else publicLink.removeAttribute('href');
     try {
       const data = await api(`/api/quark/files?${new URLSearchParams({ ...playbackSelection(current.detail, current.line, current.episode), shareId: resource.id })}`, { timeoutMs: 35000 });
       if (!valid() || version !== state.version) return;
+      fileField.removeAttribute('aria-busy');
       state.files = Array.isArray(data.files) ? data.files : [];
       if (!state.files.length) { filePlaceholder('此分享暂无匹配的视频文件'); fileStatus.textContent = data.reason || '此分享未找到当前集的视频文件，请选择其他分享资源。'; return; }
       const matching = state.files.filter(file => file.match === true);
@@ -2828,13 +2970,14 @@ function mountQuark(current) {
     if (loading) return;
     if (webSearch || qas) searchOnOpen = false;
     if (webSearch || qas) discovery.open = true;
-    current.cancelQuarkSearch(); loading = true;
+    current.cancelQuarkSearch(); loading = true; discovery.setAttribute('aria-busy', 'true');
     const search = searchVersion; let configured = false, pendingSearch = false, searchLimitMs = 60000; more.disabled = retry.disabled = telegram.disabled = true;
     const startedAt = Date.now(), initialResourceIds = new Set(state.resources.map(resource => resource.id));
     feedback.textContent = qas ? '正在查找 Telegram 资源…' : webSearch ? '正在查询 Google 和公开网页，按可确认的页面发布时间排序…' : '正在按作品名称查找夸克分享…';
     const currentSearch = () => valid() && search === searchVersion;
     function releaseSearchButtons() {
       if (!currentSearch()) return;
+      discovery.removeAttribute('aria-busy');
       loading = false; more.disabled = retry.disabled = !configured; telegram.disabled = !configured || qas && pendingSearch;
     }
     function stopPolling() {
@@ -2852,14 +2995,20 @@ function mountQuark(current) {
       if (!canTransfer && !current.quarkOnly) { feedback.textContent = '连接并启用夸克后，可为当前单集准备网盘版本。'; choices.replaceChildren(button('设置夸克账号', () => goto('settings'), 'button small')); return; }
       configured = current.quarkOnly || canTransfer;
       if (savedCount > 0 && automatic && !webSearch && !qas) {
-        searchOnOpen = !state.resources.length && !discovery.open;
-        if (!state.ready?.assetId) { feedback.textContent = '可播放已转存文件，也可继续搜索其他版本。'; return; }
+        searchOnOpen = !shareSelect.options.length && !discovery.open;
+        if (shareSelect.options.length) choices.replaceChildren(shareField, fileField, actions);
+        if (discovery.open && !shareSelect.options.length) {
+          // The user entered discovery before the saved-file request completed.
+          webSearch = true; automatic = false;
+          if (state.ready) ready(state.ready);
+        } else if (!state.ready?.assetId) { feedback.textContent = '可播放已转存文件，也可继续搜索其他版本。'; return; }
       }
       if (state.ready && !webSearch && !qas) { if (shareSelect.options.length) choices.replaceChildren(shareField, fileField, actions); ready(state.ready); feedback.textContent = current.quarkAsset === state.ready.assetId ? quarkPlaybackMessage(current) : '当前文件已准备，可点击夸克播放。'; if (savedCount || !state.ready.resume || current.quarkAsset) return; }
       let autoSaveAvailable = autoTransfer && automatic && !webSearch && !qas && !state.ready?.assetId && current.flow.quarkAutomatic !== false;
       let extended = false;
       async function update(poll = false) {
         if (!currentSearch()) return;
+        discovery.setAttribute('aria-busy', 'true');
         loading = true; more.disabled = retry.disabled = telegram.disabled = true;
         try { for (;;) {
           if (!currentSearch()) return;
@@ -3640,12 +3789,32 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
       if (current.preferences.introSeconds > 0) video.currentTime = Math.min(current.preferences.introSeconds, Math.max(0, video.duration - 1));
     }
   });
-  video.addEventListener('pause', () => { if (player === current && video.paused && video.readyState >= 1 && (!current.transcoded || current.transcodeReady && current.mediaPlayed || current.quarkPaused)) { clearQuarkStall(); if (current.quarkAsset && !current.transcodeLoading && !video.error && !current.qualityPausing) current.quarkPaused = true; if (current.quarkRefreshing) { current.quarkRefreshCancelled = true; current.failed = true; note.textContent = '已暂停自动恢复，可点击“重试夸克播放”继续。'; note.className = 'player-note error-message'; setQuarkPlaybackStatus(current, 'error'); } void saveHistory(current); pauseCompatibility(current); clearInterval(current.danmakuTimer); current.danmakuTimer = null; current.overlay?.classList.add('paused'); } });
+  let playingGeneration;
+  video.addEventListener('pause', () => {
+    if (player !== current || !video.paused) return;
+    // A user can pause a pending play() before even the metadata arrives.
+    // Ignore pauses queued by detaching a previous source.
+    if (current.quarkAsset && !current.transcoded && !current.transcodeLoading && !current.qualityPausing &&
+        playingGeneration && playingGeneration === current.mediaVersion && video.readyState < 2 && !video.error) {
+      current.quarkPaused = true;
+      clearTimeout(current.loadTimer);
+    }
+    if (video.readyState < 1 || (current.transcoded && !(current.transcodeReady && current.mediaPlayed || current.quarkPaused))) return;
+    clearQuarkStall();
+    if (current.quarkAsset && !current.transcodeLoading && !video.error && !current.qualityPausing) current.quarkPaused = true;
+    if (current.quarkRefreshing) { current.quarkRefreshCancelled = true; current.failed = true; note.textContent = '已暂停自动恢复，可点击“重试夸克播放”继续。'; note.className = 'player-note error-message'; setQuarkPlaybackStatus(current, 'error'); }
+    void saveHistory(current); pauseCompatibility(current);
+    clearInterval(current.danmakuTimer); current.danmakuTimer = null; current.overlay?.classList.add('paused');
+  });
   video.addEventListener('seeked', () => { if (player === current && current.quarkAsset) void saveHistory(current); });
   for (const event of ['seeking', 'seeked']) video.addEventListener(event, () => { if (player === current) updateClock(); });
   video.addEventListener('play', () => {
     if (player !== current) return;
     if (current.transcodePause) { if (!video.paused) resumeVideo(current); return; }
+    if (current.quarkAsset && !current.transcoded && playingGeneration === current.mediaVersion && video.readyState < 2) {
+      watchMediaStartup(current, current.mediaVersion);
+    }
+    playingGeneration = current.mediaVersion;
     current.quarkPaused = false;
   });
   video.addEventListener('ended', () => { if (player === current) { void saveHistory(current, true); if (current.catalog && !current.quarkOnly && current.preferences.autoNext && !current.nextPending) { current.nextPending = true; void nextEpisode(current); } } });
@@ -3797,6 +3966,16 @@ function attemptPlay(current, generation) {
   });
 }
 
+function watchMediaStartup(current, generation) {
+  clearTimeout(current.loadTimer);
+  const video = current.video;
+  current.loadTimer = setTimeout(() => {
+    if (player === current && generation === current.mediaVersion && (video.readyState < 2 || current.quarkAsset && !hasVideoFrame(video))) {
+      playbackError(current, { type: 'networkError', details: 'startupTimeout' });
+    }
+  }, 15000);
+}
+
 async function loadMedia(current, message = '正在连接播放地址…') {
   // Ignore queued pause events from the previous media until this load actually plays.
   current.mediaPlayed = false;
@@ -3823,7 +4002,7 @@ async function loadMedia(current, message = '正在连接播放地址…') {
     }
     if (player !== current || generation !== current.mediaVersion) return;
   }
-  current.loadTimer = setTimeout(() => { if (player === current && generation === current.mediaVersion && (video.readyState < 2 || current.quarkAsset && !hasVideoFrame(video))) playbackError(current, { type: 'networkError', details: 'startupTimeout' }); }, 15000);
+  watchMediaStartup(current, generation);
   if (current.type === 'hls' && window.Hls?.isSupported()) {
     const quality = current.live && !current.transcoded ? liveQuality(current.channel.streams[current.line]) : null;
     const selectLevel = Boolean(quality) || !current.live;
@@ -4231,6 +4410,7 @@ function updateSourceStatus() {
 
 async function renderRoute() {
   if ($('#app-view').hidden) return;
+  tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   const hash = location.hash;
   const [view, rawQuery = ''] = hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
@@ -4391,6 +4571,7 @@ let tvPasswordPad;
 if (tvMode) $('#password').removeAttribute('autofocus');
 
 function showLogin() {
+  tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   resourceSnapshots.clear();
   quarkLibraryPage = undefined;
@@ -4443,6 +4624,7 @@ if (typeof ResizeObserver === 'function') {
   }).observe(content);
 }
 window.__vipTvBack = function () {
+  if (tvQuarkPicker) { tvQuarkPicker.close(); return true; }
   if (!$('#login-view').hidden && tvPasswordPad?.close()) return true;
   if (!tvMode || $('#app-view').hidden) return false;
   if (tvPlayerBack()) return true;
@@ -4459,11 +4641,18 @@ window.__vipTvBack = function () {
 };
 window.addEventListener('keydown', event => {
   const current = player, target = event.target;
+  if (tvQuarkPicker) { tvQuarkPicker.keydown(event); return; }
   if ((current?.fullFilmControls || document.fullscreenElement?.classList.contains('player-frame')) && target instanceof Element && (event.key === 'Tab' || /^Media/.test(event.key) || tvMode && target === document.body && /^Arrow/.test(event.key) || $('#player-host')?.contains(target))) current.showFilmControls?.(true);
   if (tvMode && !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing && target instanceof Element) {
     if (tvPlayerKey(event, current, target)) return;
     if (event.key === 'Enter' && target.matches('.sidebar nav a') && target.hash === location.hash) { event.preventDefault(); tvFocusRoute(true); return; }
-    if (target.matches('.tv-filter-panel select,.quark-episode-choice select,.quark-choices select') && (/^Arrow/.test(event.key) || event.key === 'Escape')) {
+    if ((target.matches('.tv-quark-trigger') && ['Enter', 'Select', ' '].includes(event.key)) ||
+        (event.key === 'Select' && target.matches('#quark-resources button,#quark-resources summary'))) {
+      event.preventDefault();
+      if (!event.repeat) target.click();
+      return;
+    }
+    if (target.matches('.tv-filter-panel select') && (/^Arrow/.test(event.key) || event.key === 'Escape')) {
       event.preventDefault();
       if (event.key === 'Escape') window.__vipTvBack();
       else moveTvFocus(event.key, target);

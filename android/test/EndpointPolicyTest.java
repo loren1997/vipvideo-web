@@ -31,6 +31,22 @@ public final class EndpointPolicyTest {
         check(!EndpointPolicy.sameOrigin("http://192.168.1.20:3000", "http://192.168.1.20:4000"));
         check(!EndpointPolicy.sameOrigin("https://home.example", "https://other.example"));
         check(!EndpointPolicy.sameOrigin("https://home.example", "content://home.example/path"));
+        String baseUrl = "https://home.example";
+        for (boolean legacy : new boolean[] { true, false }) {
+            for (String script : List.of("/app.js", "/app-legacy.js", "/app-legacy.js?v=3", "/app.js?v=4", "/app-legacy.js?v=4"))
+                check("app-legacy.js".equals(EndpointPolicy.bundledAsset(baseUrl, baseUrl + script, true, legacy)));
+            for (String style : List.of("/tv.css", "/tv.css?v=2", "/tv.css?v=3"))
+                check("tv.css".equals(EndpointPolicy.bundledAsset(baseUrl, baseUrl + style, true, legacy)));
+            for (String path : List.of("/app.js?v=5", "/app-legacy.js?v=5", "/tv.css?v=4", "/app.js?v=40",
+                    "/app.js?v=4&debug=1", "/nested/app.js?v=4", "/api/info", ".evil.example/app.js?v=4", ":9999/tv.css?v=3"))
+                check(EndpointPolicy.bundledAsset(baseUrl, baseUrl + path, true, legacy) == null);
+            for (String path : List.of("/app-legacy.js?v=3", "/app.js?v=4", "/app-legacy.js?v=4", "/tv.css?v=3"))
+                check(EndpointPolicy.bundledAsset(baseUrl, baseUrl + path, false, legacy) == null);
+        }
+        check(EndpointPolicy.bundledAsset("", "/app.js", true, true) == null);
+        check(EndpointPolicy.bundledAsset(baseUrl, baseUrl + "/app.js", false, false) == null);
+        check("app-legacy.js".equals(EndpointPolicy.bundledAsset(baseUrl, baseUrl + "/app.js", false, true)));
+        check("tv.css".equals(EndpointPolicy.bundledAsset(baseUrl, baseUrl + "/tv.css?v=2", false, true)));
         List<String> calls = new ArrayList<>();
         check(EndpointPolicy.select("lan", "external", true, base -> { calls.add(base); return true; }).equals("lan"));
         check(calls.equals(List.of("lan"))); calls.clear();
