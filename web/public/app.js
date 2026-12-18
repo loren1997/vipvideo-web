@@ -38,6 +38,7 @@ const resourceSnapshots = new Map();
 const resourceRequests = new Map();
 let liveSnapshot;
 let resourceVersion = 0;
+const haquProjector = /\bVIPVideoHaQuK2Pro\b/.test(navigator.userAgent);
 const automaticTv = /VIPVideoWebTV|Android TV|GoogleTV|SMART-TV|SmartTV|HbbTV|NetCast/i.test(navigator.userAgent) || document.documentElement.dataset.tv === 'true';
 let tvPreference = 'auto';
 try { const saved = localStorage.getItem('vipvideo-tv-mode'); if (['auto', 'tv', 'standard'].includes(saved)) tvPreference = saved; } catch {}
@@ -45,7 +46,7 @@ let tvMode = false, tvRoutePending = false;
 const tvFocusHistory = new Map();
 window.__vipTvFocus = true; // The page owns TV navigation; older APKs must not install a second handler.
 function applyTvMode() {
-  tvMode = tvPreference === 'tv' || tvPreference === 'auto' && automaticTv;
+  tvMode = haquProjector || tvPreference === 'tv' || tvPreference === 'auto' && automaticTv;
   document.documentElement.dataset.tv = String(tvMode);
 }
 applyTvMode();
@@ -4154,7 +4155,8 @@ function renderSettings() {
   const sections = node('div', undefined, 'settings-directory'); page.append(sections);
   const interfaceLabel = node('label', '本机界面模式'); const interfaceMode = node('select'); interfaceMode.setAttribute('aria-label', '本机界面模式');
   for (const [value, caption] of [['auto', '自动识别'], ['tv', '电视遥控'], ['standard', '手机 / 电脑']]) { const option = node('option', caption); option.value = value; interfaceMode.append(option); }
-  interfaceMode.value = tvPreference;
+  interfaceMode.value = haquProjector ? 'tv' : tvPreference;
+  interfaceMode.disabled = haquProjector;
   interfaceMode.addEventListener('change', () => { tvPreference = interfaceMode.value; try { localStorage.setItem('vipvideo-tv-mode', tvPreference); } catch {} applyTvMode(); });
   interfaceLabel.append(interfaceMode); tools.append(interfaceLabel);
   page.append(node('p', '界面模式仅保存到本机，电视 App 自动启用。遥控方向键移动、确定选择；视频焦点下左右快进快退、确定暂停，下键进入按钮。输入框左右编辑，选择框上下切换、左右离开。', 'settings-note'));
@@ -4379,7 +4381,7 @@ function createTvPasswordPad() {
   return {
     show() {
       uppercase = symbols = false;
-      mode(/\bVIPVideoRemotePad\b/.test(navigator.userAgent) ? 'pad' : 'system');
+      mode(haquProjector || /\bVIPVideoRemotePad\b/.test(navigator.userAgent) ? 'pad' : 'system');
     },
     retry() { (pad.hidden ? input : erase).focus({ preventScroll: true }); },
     close

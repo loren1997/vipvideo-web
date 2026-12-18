@@ -1,5 +1,17 @@
 # Android 手机 / 电视客户端
 
+## 哈趣 K2 Pro 高亮版
+
+下载 [VIPVideo-HaQu-K2-Pro.apk](https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-HaQu-K2-Pro.apk) 或 [校验文件](https://github.com/loren1997/vipvideo-web/releases/download/android-latest/VIPVideo-HaQu-K2-Pro.apk.sha256)。投影版与通用版共用包名和证书，可覆盖安装。投影版固定横屏并开启遥控操作，首次登录会显示遥控密码键盘。系统桌面中的应用名为 VIPVideo Web。
+
+1. 投影仪与 NAS 连接到同一局域网。用 U 盘将 APK 复制到投影仪，按系统提示安装。
+2. 打开应用，选择「用遥控器输入 IP」。用方向键选数字和小数点，按确定输入。默认端口为 3000，其他端口可用冒号指定。选择「保存并连接」。需要完整 HTTPS 地址时可在原地址框中输入。
+3. 用方向键和确定键输入家庭密码，选「登录」。按返回收起键盘。密码和家庭地址均不写入安装包。
+
+维护者可在正式签名前运行 `python android/tools/haqu_apk.py app-release-unsigned.apk haqu-unsigned.apk`，对同次构建的未签名包追加投影配置。使用同一证书分别签名并验签。通用版保持原有设备识别，后续升级投影仪请继续选择投影版。
+
+## 通用版
+
 1.1.9 起，无触屏且不支持 Leanback 的电视盒子会在登录时默认显示遥控键盘。用方向键选字符，按确定输入。最后一行可切换大小写、符号，输入空格、删除或登录。按返回收起，选中密码框再按确定可重新打开。需要系统输入法时，在第一列按左键选择切换。其他电视保留系统输入法，也可在登录按钮下选择「使用遥控键盘」。
 
 这是 VIPVideo Web 的轻量原生 Java WebView 客户端。它连接你已经部署的 NAS 服务器，网页功能和家庭数据仍由服务器提供。没有广告 SDK、原生 JavaScript 桥或内置影视库。

@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
     private long connectionVersion = 0;
     private Future<?> connectionTask;
     private boolean television;
+    private boolean haquProjector;
     private boolean clearHistoryNext = false;
     private boolean editingAddress;
     private Runnable pendingBack;
@@ -84,7 +85,8 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         preferences = getSharedPreferences("server-addresses", MODE_PRIVATE);
-        television = isTelevision();
+        haquProjector = hasProjectorProfile();
+        television = haquProjector || isTelevision();
         if (television) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         root = new FrameLayout(this);
         root.setBackgroundColor(BACKGROUND);
@@ -99,6 +101,19 @@ public final class MainActivity extends Activity {
             externalBase = EndpointPolicy.normalize(preferences.getString("external", ""), false);
             connect(true);
         } catch (IllegalArgumentException error) { showSetup(""); }
+    }
+
+    // The projector SKU is selected by a signed APK asset. Firmware can
+    // advertise a virtual touch screen even when only a remote is available.
+    private boolean hasProjectorProfile() {
+        try (InputStream profile = getAssets().open("vipvideo-projector.txt")) {
+            for (byte b : "haqu-k2-pro\n".getBytes(StandardCharsets.US_ASCII)) {
+                if (profile.read() != b) return false;
+            }
+            return profile.read() == -1;
+        } catch (java.io.IOException absent) {
+            return false; // Standard phone and TV package.
+        }
     }
 
     private boolean isTelevision() {
@@ -201,7 +216,8 @@ public final class MainActivity extends Activity {
         editingAddress = browserShown() && !clearHistoryNext && startup == null;
         invalidateConnection(); pauseWeb();
         LinearLayout column = panel();
-        column.addView(text((television ? "连接映家 · " : "VIPVideo Web · ") + BuildConfig.VERSION_NAME, television ? 28 : 24));
+        String title = haquProjector ? "映家 · 哈趣 K2 Pro" : television ? "连接映家" : "VIPVideo Web";
+        column.addView(text(title + " · " + BuildConfig.VERSION_NAME, television ? 28 : 24));
         if (!television) column.addView(text("先在 NAS 部署服务器。这里只保存地址，访问密码仍在网页中输入。", 16));
         EditText lan = addressInput(preferences.getString("lan", ""), television ? "192.168.1.20" : "http://192.168.1.20:3000");
         TextView homeLabel = text(television ? "NAS 局域网 IP 或完整地址，默认端口 3000" : "家庭局域网地址（必填）", 17);
@@ -226,6 +242,11 @@ public final class MainActivity extends Activity {
                 error.setText(problem.getMessage()); error.setVisibility(View.VISIBLE); field.requestFocus();
             }
         });
+        Button keypad = null;
+        if (haquProjector) {
+            keypad = button("用遥控器输入 IP", () -> RemoteAddressPad.show(this, lan, save));
+            column.addView(keypad);
+        }
         column.addView(save);
         if (television && external.length() == 0) {
             externalLabel.setVisibility(View.GONE); external.setVisibility(View.GONE);
@@ -241,7 +262,8 @@ public final class MainActivity extends Activity {
             TextView.OnEditorActionListener done = (field, action, event) ->
                     action == EditorInfo.IME_ACTION_DONE && save.requestFocus();
             lan.setOnEditorActionListener(done); external.setOnEditorActionListener(done);
-            lan.requestFocus();
+            if (keypad != null) keypad.requestFocus();
+            else lan.requestFocus();
         } else column.addView(text("每次连接先检查局域网；不可用时再检查外网。手机和电视使用同一个家庭密码。", 15));
     }
 
@@ -351,10 +373,10 @@ public final class MainActivity extends Activity {
         if (television) {
             // Remote-only IPTV boxes often expose a touch-only IME. Standard
             // TV devices keep their system keyboard and can switch manually.
-            boolean remotePad = !getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-                    && !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
+            boolean remotePad = haquProjector || (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                    && !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN));
             settings.setUserAgentString(settings.getUserAgentString() + " VIPVideoWebTV/" + BuildConfig.VERSION_NAME
-                    + (remotePad ? " VIPVideoRemotePad" : ""));
+                    + (remotePad ? " VIPVideoRemotePad" : "") + (haquProjector ? " VIPVideoHaQuK2Pro" : ""));
         }
         CookieManager.getInstance().setAcceptCookie(true); CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
         view.setBackgroundColor(BACKGROUND); view.setFocusable(true); view.setFocusableInTouchMode(true);
@@ -460,7 +482,7 @@ public final class MainActivity extends Activity {
         }
         webHolder = new FrameLayout(this); browserPanel.addView(webHolder, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         webView = new WebView(this); configureWebView(webView);
-        final boolean legacy = needsLegacyAssets(webView.getSettings().getUserAgentString());
+        final boolean legacy = haquProjector || needsLegacyAssets(webView.getSettings().getUserAgentString());
         webHolder.addView(webView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         webView.setWebViewClient(new WebViewClient() {
             @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
@@ -488,7 +510,8 @@ public final class MainActivity extends Activity {
                 String base = currentBase;
                 if (legacy && !request.isForMainFrame() && "GET".equals(request.getMethod()) && !base.isEmpty()) {
                     String url = request.getUrl().toString();
-                    boolean script = url.equals(base + "/app.js") || url.equals(base + "/app-legacy.js");
+                    boolean script = url.equals(base + "/app.js") || url.equals(base + "/app-legacy.js")
+                            || (haquProjector && url.equals(base + "/app-legacy.js?v=3"));
                     if (script || url.equals(base + "/tv.css") || url.equals(base + "/tv.css?v=2")) {
                         try {
                             return new WebResourceResponse(script ? "application/javascript" : "text/css", "UTF-8",

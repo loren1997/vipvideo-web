@@ -24,7 +24,7 @@ test('boot loads one compatible entry point and offers recovery if a script fail
     });
     runInContext('class Element { replaceChildren() {} }' + (old ? 'delete Object.hasOwn' : ''), page);
     runInContext(boot, page);
-    assert.equal(script.src, old ? '/app-legacy.js?v=3' : '/app.js');
+    assert.equal(script.src, old ? '/app-legacy.js?v=4' : '/app.js?v=4');
     assert.equal(script.type, old ? undefined : 'module');
     if (old) script.onerror(); else deadline();
     assert.equal(status.dataset.failed, 'true');

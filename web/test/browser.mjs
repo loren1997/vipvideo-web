@@ -3811,11 +3811,14 @@ try {
     });
   }
 
-  async function verifyTvPasswordPad() {
-    const box = await browser.newContext({ viewport: { width: 960, height: 540 }, userAgent: 'Mozilla/5.0 (Linux; Android 9) Chrome/66.0.0.0 VIPVideoWebTV/1.1.9 VIPVideoRemotePad' });
+  async function verifyTvPasswordPad({ width = 960, height = 540, projector = false, legacy = true } = {}) {
+    const userAgent = 'Mozilla/5.0 (Linux; Android) Chrome/' + (legacy ? '66' : '120') +
+      '.0.0.0 VIPVideoWebTV/1.1.10 VIPVideoRemotePad' + (projector ? ' VIPVideoHaQuK2Pro' : '');
+    const box = await browser.newContext({ viewport: { width, height }, userAgent });
     try {
-      // Exercise the same legacy bundle as the box, with no external requests.
-      await box.addInitScript(() => { delete Object.hasOwn; });
+      if (legacy) await box.addInitScript(() => { delete Object.hasOwn; });
+      // Installing the projector package over the phone build preserves local storage.
+      if (projector) await box.addInitScript(() => localStorage.setItem('vipvideo-tv-mode', 'standard'));
       const attempts = [];
       await box.route('**/*', route => {
         const url = new URL(route.request().url());
@@ -3831,11 +3834,13 @@ try {
       const press = async (...keys) => { for (const key of keys) await p.keyboard.press(key); };
       const focused = () => pad.locator('button:focus').innerText({ timeout: 2000 });
       await p.goto(base); await pad.waitFor();
+      assert.equal(await p.locator('html').getAttribute('data-tv'), 'true');
+      if (projector) assert.equal(await p.evaluate(() => localStorage.getItem('vipvideo-tv-mode')), 'standard');
       assert.equal(await focused(), '1');
       assert.ok(await pad.locator('button').evaluateAll(keys => keys.every(key => {
         const r = key.getBoundingClientRect();
         return key.type === 'button' && r.width > 0 && r.height > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
-      })), '960×540 下遥控键盘完整可见');
+      })), `${width}×${height} 下遥控键盘完整可见`);
       await press('Escape');
       assert.ok(await pad.isHidden() && await field.evaluate(el => el.readOnly && document.activeElement === el));
       await press('Enter', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'Enter');
@@ -3884,6 +3889,9 @@ try {
         await loginPage.keyboard.press('ArrowUp'); assert.equal(await loginPage.locator('#password').evaluate(el => el === document.activeElement), true);
       } finally { await loginContext.close(); }
       await verifyTvPasswordPad();
+      await verifyTvPasswordPad({ width: 1280, height: 720, projector: true });
+      await verifyTvPasswordPad({ width: 1920, height: 1080, projector: true, legacy: false });
+      console.log('PASS 哈趣投影版 720p/1080p 遥控键盘、旧手机偏好兼容、返回和删除');
       isolated = await context({ width: 1920, height: 1080 }, true, false, '#home', 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 VIPVideoWebTV/1.0'); const p = isolated.page;
       await p.locator('.poster-link').first().waitFor(); assert.equal(await p.locator('html').getAttribute('data-tv'), 'true');
       assert.equal(await p.evaluate(() => window.__vipTvFocus), true, '既有APK不重复安装方向键处理');
