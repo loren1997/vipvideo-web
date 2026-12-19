@@ -30,6 +30,8 @@ function progressWrite(body) {
 let importWarnings = [];
 const openSettingsSections = new Set();
 const defaultPreferences = { introSeconds: 0, outroSeconds: 0, autoNext: true, speed: 1, danmakuEnabled: true, danmakuRows: 1, skipAds: false, adRanges: [] };
+const householdKey = '@vipvideo/household';
+const playbackRates = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const sourceSuccess = new Map();
 const playabilityCache = new Map();
 let verificationActive = 0;
@@ -42,7 +44,7 @@ const haquProjector = /\bVIPVideoHaQuK2Pro\b/.test(navigator.userAgent);
 const automaticTv = /VIPVideoWebTV|Android TV|GoogleTV|SMART-TV|SmartTV|HbbTV|NetCast/i.test(navigator.userAgent) || document.documentElement.dataset.tv === 'true';
 let tvPreference = 'auto';
 try { const saved = localStorage.getItem('vipvideo-tv-mode'); if (['auto', 'tv', 'standard'].includes(saved)) tvPreference = saved; } catch {}
-let tvMode = false, tvRoutePending = false, tvQuarkPicker;
+let tvMode = false, tvRoutePending = false, tvQuarkPicker, tvNumberEdit;
 const tvFocusHistory = new Map();
 window.__vipTvFocus = true; // The page owns TV navigation; older APKs must not install a second handler.
 function applyTvMode() {
@@ -65,7 +67,7 @@ function tvAim(element) {
   tvRoutePending = false;
 }
 function tvFocusRoute(final = false) {
-  if (!tvMode || tvQuarkPicker || $('#app-view').hidden) return;
+  if (!tvMode || tvQuarkPicker || tvNumberEdit || $('#app-view').hidden) return;
   const controls = tvControls(content), saved = tvFocusHistory.get(location.hash);
   if (!controls.length && !final) return;
   let target = saved && controls.find(element => tvFocusKey(element) === saved.key);
@@ -84,6 +86,7 @@ document.addEventListener('focusin', event => {
   if (tvFocusHistory.size > 24) tvFocusHistory.delete(tvFocusHistory.keys().next().value);
 });
 new MutationObserver(() => {
+  if (tvNumberEdit && !tvNumberEdit.input.isConnected) tvNumberEdit.close(false);
   if (tvQuarkPicker && !tvQuarkPicker.trigger.isConnected) tvQuarkPicker.close(false);
   if (tvRoutePending) tvFocusRoute();
   else if (tvMode && document.activeElement === document.body) tvFocusRoute(true);
@@ -93,7 +96,7 @@ new MutationObserver(() => {
 // Keep the select as the source of truth, and commit only on explicit confirmation.
 function mountTvQuarkChoice(select, title) {
   if (!tvMode) return;
-  const trigger = button('', () => openTvQuarkPicker(select, trigger, title), 'button tv-quark-trigger');
+  const trigger = button('', () => openTvPicker(select, trigger, title), 'button tv-quark-trigger');
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
   select.hidden = true;
@@ -110,10 +113,13 @@ function mountTvQuarkChoice(select, title) {
   sync();
 }
 
-function openTvQuarkPicker(select, trigger, title) {
+// Regular selects keep their own label, value, disabled/hidden state and focus.
+// Only Quark's async selectors have a separate trigger and a blank placeholder.
+function openTvPicker(select, trigger = select, title = '选择' + (select.getAttribute('aria-label') || '选项')) {
   if (tvQuarkPicker || !trigger.isConnected || trigger.disabled) return;
   const shade = node('div', undefined, 'tv-quark-picker');
   if (trigger.closest('.quark-episode-choice')) shade.classList.add('tv-quark-episodes');
+  if (trigger === select) shade.classList.add('tv-choice-dialog');
   shade.setAttribute('role', 'dialog');
   shade.setAttribute('aria-modal', 'true');
   shade.setAttribute('aria-label', title);
@@ -122,16 +128,25 @@ function openTvQuarkPicker(select, trigger, title) {
   heading.append(node('strong', title), position);
   panel.append(heading, list, node('p', '↑ ↓ 选择　 ← → 翻页　 确定应用　 返回取消'));
   shade.append(panel);
+  const owner = document.fullscreenElement || document.body;
+  const watcher = new MutationObserver(refresh);
   let items = [], index = 0;
+  const available = option => !option.disabled && !option.hidden && (trigger === select || option.value !== '');
   function close(restore = true) {
     if (tvQuarkPicker?.trigger !== trigger) return;
+    watcher.disconnect();
+    document.removeEventListener('fullscreenchange', closeOnFullscreen);
     tvQuarkPicker = undefined;
     shade.remove();
     trigger.setAttribute('aria-expanded', 'false');
-    if (restore && trigger.isConnected && !trigger.disabled) tvAim(trigger);
+    if (restore && trigger.isConnected) {
+      if (!trigger.disabled && trigger.getClientRects().length) tvAim(trigger);
+      else if (trigger.closest('.player-frame')) tvAim(player?.video);
+    }
   }
+  function closeOnFullscreen() { if ((document.fullscreenElement || document.body) !== owner) close(); }
   function commit(value) {
-    if (!trigger.isConnected || select.disabled || !Array.from(select.options).some(option => option.value === value && !option.disabled)) {
+    if (!trigger.isConnected || select.disabled || !Array.from(select.options).some(option => option.value === value && available(option))) {
       close(); return;
     }
     close();
@@ -147,10 +162,10 @@ function openTvQuarkPicker(select, trigger, title) {
   }
   function refresh() {
     const highlighted = items[index]?.dataset.value;
-    const options = Array.from(select.options).filter(option => option.value && !option.disabled);
+    const options = Array.from(select.options).filter(available);
     const next = options.findIndex(option => option.value === (highlighted ?? select.value));
     // Search polling can re-order or withdraw a share while the list is open.
-    if (select.disabled || !options.length || (highlighted && next < 0)) { close(); return; }
+    if (!trigger.isConnected || trigger.hidden || select.disabled || !options.length || (highlighted !== undefined && next < 0)) { close(); return; }
     items = options.map(option => {
       const item = button(option.textContent, () => commit(option.value), 'tv-quark-option');
       item.dataset.value = option.value;
@@ -175,7 +190,9 @@ function openTvQuarkPicker(select, trigger, title) {
   shade.addEventListener('click', event => { if (event.target === shade) close(); });
   tvQuarkPicker = { trigger, close, refresh, keydown };
   trigger.setAttribute('aria-expanded', 'true');
-  document.body.append(shade);
+  owner.append(shade);
+  document.addEventListener('fullscreenchange', closeOnFullscreen);
+  if (trigger === select) watcher.observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'hidden'] });
   refresh();
 }
 
@@ -234,6 +251,33 @@ function moveTvFocus(key, current) {
     return;
   }
   if (moveQuarkFocus(key, current, candidates)) return;
+  if (key === 'ArrowUp' && current.closest('#content > .settings-actions')) return tvAim($('#logout'));
+  const prefs = current.closest('.playback-settings[open]');
+  if (prefs) {
+    // The checkbox glyphs and the wide inputs are offset within the same
+    // two-column grid. Follow the form rows instead of their hit boxes.
+    const fields = tvControls($('.playback-fields', prefs));
+    const columns = innerWidth <= 640 ? 1 : 2;
+    const rows = [[$('summary', prefs)], [$('select', prefs)]];
+    for (let i = 0; i < fields.length; i += columns) rows.push(fields.slice(i, i + columns));
+    const actions = tvControls($('.playback-actions', prefs));
+    if (actions.length) rows.push(actions);
+    const index = rows.findIndex(row => row.includes(current));
+    if (index >= 0) {
+      const col = rows[index].indexOf(current), next = rows[index + step];
+      if (horizontal) return tvAim(rows[index][col + step] || (step < 0 && nav));
+      if (next) return tvAim(next[col] || next[0]);
+      if (index === 1 && step > 0) return; // still fetching saved preferences
+    }
+  }
+  if (key === 'ArrowLeft' && current.closest('.episode-panel')) {
+    const row = current.closest('.line-tabs,.episode-grid,.live-category-tabs,.channel-grid');
+    const first = row && tvControls(row)[0];
+    if (first && Math.abs(first.getBoundingClientRect().left - current.getBoundingClientRect().left) < 2 && player?.video) {
+      player.showFilmControls?.(true);
+      return tvAim(player.video);
+    }
+  }
   const catalog = current.closest('.tv-catalog');
   if (catalog) {
     const tabs = $('.browse-controls', catalog), toggle = $('.tv-filter-toggle', catalog);
@@ -279,10 +323,18 @@ function moveTvFocus(key, current) {
     const first = candidates.find(el => el.matches('.library-page .poster-link,.library-page .link-history-item button:first-of-type'));
     if (first) { first.focus(); tvRoutePending = false; return; }
   }
+  // Keep the main grid on play targets. Up explicitly enters the current
+  // poster's remove action, then a second Up continues to the preceding row.
+  const libraryCard = current.closest('.library-page .media-card');
+  if (libraryCard) {
+    if (key === 'ArrowUp' && current.matches('.poster-link')) return tvAim($('.card-delete', libraryCard));
+    if (key === 'ArrowDown' && current.matches('.card-delete')) return tvAim($('.poster-link', libraryCard));
+  }
   const rect = current.getBoundingClientRect(), x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
   let best, score = Infinity;
   for (const candidate of candidates) {
-    if (candidate === current) continue;
+    if (candidate === current || candidate.matches('.library-page .card-delete') ||
+        libraryCard && libraryCard.contains(candidate)) continue;
     const box = candidate.getBoundingClientRect(), dx = box.left + box.width / 2 - x, dy = box.top + box.height / 2 - y;
     const primary = key === 'ArrowRight' ? dx : key === 'ArrowLeft' ? -dx : key === 'ArrowDown' ? dy : -dy;
     if (primary <= 3) continue;
@@ -1585,7 +1637,7 @@ async function startCompatibility(current, position = current.seekPreview?.posit
   delete current.qualitySwitch; delete current.qualityPausing;
   if (!current.transcodePromise) current.request = ++playVersion;
   if (current.catalog && !current.preferences) {
-    current.preferences = normalizePreferences(await (current.detail.preferencesPromise ||= api(`/api/player/preferences?${new URLSearchParams({ key: current.detail.key })}`).catch(error => { console.warn('播放偏好读取失败', error.message); return defaultPreferences; })));
+    current.preferences = normalizePreferences(await playbackPreferences(current.detail));
     if (player !== current) return;
   }
   const duration = playDuration(current);
@@ -2721,7 +2773,7 @@ async function playQuark(current, assetId, valid = () => true, flow, compatibili
   }
   try {
     const body = compatibilityFailure ? { assetId, officialSdrFallback: true } : { assetId };
-    const [data, preferences] = await Promise.all([api('/api/quark/playback', { method: 'POST', body, timeoutMs: 35000, signal: controller.signal }), current.preferences ? Promise.resolve(current.preferences) : (current.detail.preferencesPromise ||= api(`/api/player/preferences?${new URLSearchParams({ key: current.detail.key })}`).catch(error => { console.warn('网盘播放偏好读取失败', error.message); return defaultPreferences; }))]);
+    const [data, preferences] = await Promise.all([api('/api/quark/playback', { method: 'POST', body, timeoutMs: 35000, signal: controller.signal }), current.preferences || playbackPreferences(current.detail)]);
     if (controller.signal.aborted || player !== current || stamp !== routeVersion || scope !== adScope(current) || !valid()) return;
     const qualities = officialQualityOptions(data.qualityOptions), defaultQuality = { url: new URL(data.url, location.origin).href, type: data.type, quality: data.quality }, manualQuality = current.manualOfficialQuality && !current.transcoded && current.quarkQualities?.find(option => option.id === current.quarkQuality);
     if (manualQuality) {
@@ -3125,7 +3177,7 @@ async function startEpisode(data, line, episode, position = 0, flow = { tried: n
     if (!verified) throw new Error(failure || '当前剧集暂无已验证可播放线路');
     const [playback, preferences] = await Promise.all([
       api(`/api/playback?${new URLSearchParams({ source: data.source, id: data.id, line, episode })}`),
-      (data.preferencesPromise ||= api(`/api/player/preferences?${new URLSearchParams({ key: data.key })}`).catch(error => { console.warn('播放偏好读取失败', error.message); return defaultPreferences; })),
+      playbackPreferences(data),
     ]);
     if (stamp !== routeVersion || request !== playVersion || player !== current) return;
     data.selectedLine = line;
@@ -3140,19 +3192,37 @@ async function startEpisode(data, line, episode, position = 0, flow = { tried: n
   }
 }
 
+async function readPlayerPreferences(key) {
+  const row = await api(`/api/player/preferences?${new URLSearchParams({ key, scope: '1' })}`);
+  // An older NAS returns the compiled defaults without an updated timestamp
+  // when the film has never been saved. Check the household record in that case.
+  if (key !== householdKey && row.key === key && !row.scope && !row.updated) {
+    const defaults = await readPlayerPreferences(householdKey);
+    if (defaults.updated) return { ...defaults, key, updated: undefined, skipAds: false, adRanges: [] };
+  }
+  return row;
+}
+
+function playbackPreferences(data) {
+  return data.preferencesPromise ||= readPlayerPreferences(data.key).catch(error => {
+    console.warn('播放偏好读取失败', error.message);
+    return defaultPreferences;
+  });
+}
+
 function normalizePreferences(value = {}) {
   const adRanges = (Array.isArray(value.adRanges) ? value.adRanges : []).filter(range => range && typeof range.scope === 'string' && range.scope.length <= 4096 && Number.isFinite(range.start) && Number.isFinite(range.end) && range.start >= 0 && range.end <= 86400 && range.end > range.start && range.end - range.start <= 600).slice(0, 20).map(range => ({ scope: range.scope, start: range.start, end: range.end }));
   return { introSeconds: Math.max(0, Math.min(600, Number(value.introSeconds) || 0)), outroSeconds: Math.max(0, Math.min(600, Number(value.outroSeconds) || 0)), autoNext: value.autoNext !== false, speed: Number.isFinite(value.speed) && value.speed >= 0.5 && value.speed <= 3 ? value.speed : 1, danmakuEnabled: value.danmakuEnabled !== false, danmakuRows: Number.isInteger(value.danmakuRows) && value.danmakuRows >= 1 && value.danmakuRows <= 10 ? value.danmakuRows : 1, skipAds: value.skipAds === true, adRanges };
 }
 
-function savePlayerPreferences(current, preferences) {
+function savePlayerPreferences(current, adChanges) {
   const before = { ...current.preferences };
-  if (preferences) Object.assign(current.preferences, normalizePreferences(preferences));
+  if (adChanges) Object.assign(current.preferences, normalizePreferences(adChanges));
   const snapshot = { ...current.preferences };
   const pending = (current.preferencesQueue || Promise.resolve()).catch(() => {}).then(() => api('/api/player/preferences', {
-    method: 'PUT', body: { key: current.detail.key, ...snapshot },
+    method: 'PUT', body: { key: current.detail.key, ...snapshot, adsOnly: Boolean(adChanges) },
   })).catch(error => {
-    if (preferences && current.preferencesQueue === pending) {
+    if (adChanges && current.preferencesQueue === pending) {
       for (const key of Object.keys(snapshot)) if (current.preferences[key] === snapshot[key]) current.preferences[key] = before[key];
     }
     throw error;
@@ -3451,11 +3521,23 @@ function tvPlayerKey(event, current, target) {
   if (target.matches('input[type="range"]')) {
     if (key === 'ArrowUp') return focus(video);
     if (key === 'ArrowDown') return focus(target.id === 'full-film-progress' ? tvControls(toolbar)[0] : toolbar.querySelector('.tv-mute'));
-    return false;
+    const before = target.value;
+    if (key === 'ArrowLeft') target.stepDown(); else target.stepUp();
+    if (target.value !== before) {
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return consume();
   }
   if (!toolbar.contains(target)) return false;
-  if (key === 'ArrowLeft' || key === 'ArrowRight') return adjacent(tvControls(toolbar), key === 'ArrowRight' ? 1 : -1);
-  if (target.matches('select')) return false; // Native up/down changes the selected value.
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const controls = tvControls(toolbar);
+    if (!fullscreen && key === 'ArrowRight' && target === controls[controls.length - 1]) {
+      const panel = $('.episode-panel');
+      if (panel && focus($('.line-tabs .selected,.live-category-tabs .selected', panel) || tvControls(panel)[0])) return true;
+    }
+    return adjacent(controls, key === 'ArrowRight' ? 1 : -1);
+  }
   if (key === 'ArrowUp') {
     const ranges = tvControls(frame.querySelector('.player-clock'));
     return focus((target.matches('.tv-mute') ? ranges[ranges.length - 1] : ranges[0]) || video);
@@ -3496,7 +3578,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   const backward = button('−10 秒', () => seekVideo(current, -10)); backward.setAttribute('aria-label', '快退 10 秒'); backward.disabled = Boolean(current.live);
   const forward = button('+10 秒', () => seekVideo(current, 10)); forward.setAttribute('aria-label', '快进 10 秒'); forward.disabled = Boolean(current.live);
   const speed = node('select'); speed.setAttribute('aria-label', '播放速度');
-  const rates = [...new Set([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, current.preferences.speed])].sort((first, second) => first - second);
+  const rates = [...new Set([...playbackRates, current.preferences.speed])].sort((first, second) => first - second);
   for (const rate of rates) { const option = node('option', `${rate}×`); option.value = rate; speed.append(option); }
   speed.value = String(current.preferences.speed); video.playbackRate = current.preferences.speed;
   speed.disabled = Boolean(current.live);
@@ -3554,7 +3636,8 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   if (current.quarkAsset) toolbar.append(button('重试夸克播放', () => void playQuark(current, current.quarkAsset)), button(current.quarkOnly ? '返回夸克资源' : '返回原线路', () => returnFromQuark(current)));
   if (current.catalog) {
     if (!current.quarkOnly) { const next = button('下一集 →', () => void nextEpisode(current)); next.disabled = !current.detail.lines[current.line]?.episodes[current.episode + 1]; toolbar.append(next); }
-    playerPreferences(current, host); playerAds(current, host); mountDanmaku(current, surface, host);
+    if (!tvMode) playerPreferences(current, host);
+    playerAds(current, host); mountDanmaku(current, surface, host);
   }
   if (current.proxyUrl) {
     const proxy = button('兼容转发', () => {
@@ -3586,7 +3669,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     status.append(playbackMode, node('span', current.live ? '确定 播放 / 暂停　↓ 控制栏' : '确定 播放 / 暂停　← → 快退 / 快进 10 秒　↓ 控制栏', 'tv-player-hint'), hint);
     filmControls.addEventListener('focusin', ({ target }) => {
       if (target === volume || target === timeline) hint.textContent = '← → 调整　↑ 回到画面　↓ 控制栏';
-      else if (target.matches('select')) hint.textContent = '↑ ↓ 选择　← → 切换功能　返回 回到画面';
+      else if (target.matches('select')) hint.textContent = '确定 展开列表　← → 切换功能　↑ 进度';
       else hint.textContent = target === mute ? '↑ 调音量　确定 切换静音　返回 回到画面' : '← → 切换功能　确定 选择　返回 回到画面';
     });
     filmControls.insertBefore(status, transport);
@@ -3605,6 +3688,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   function isFullscreen() { return document.fullscreenElement === frame; }
   const canHideControls = () => {
     if (controlsPointer !== null || keyboardControls && filmControls.contains(document.activeElement) ||
+        tvQuarkPicker && frame.contains(tvQuarkPicker.trigger) ||
         current.subtitlePanel && !current.subtitlePanel.hidden || video.ended || video.error || current.transcodeLoading || current.failed) return false;
     // Fullscreen follows mouse activity even when the cursor rests on a button.
     return isFullscreen() || !playbackPaused(current) && !controlsBuffering && !controlsHovered;
@@ -4305,8 +4389,122 @@ function quarkSettingsPanel(stamp) {
   panel.append(node('p', '保留天数设为 0 表示看完即可清理；默认 7 天。手动清理同样遵守保留期，正在播放或刚停止的文件会稍后再清理。', 'muted'), node('p', '确认原专用目录缺失后，可恢复目录继续转存；旧文件与额度记录保留，旧目录不再自动清理。', 'muted'), limit); void load(); return panel;
 }
 
+function playbackSettings() {
+  const panel = settingsSection('播放偏好', '片头片尾 · 自动下一集 · 弹幕 · 倍速', 'playback-settings');
+  const scope = node('select'); scope.setAttribute('aria-label', '适用范围');
+  function addOption(select, value, text) {
+    const option = node('option', text); option.value = String(value); select.append(option);
+  }
+  addOption(scope, householdKey, '家庭默认');
+  const seen = new Set([householdKey]);
+  for (const item of [...library.history, ...library.favorites]) {
+    if (!item.source || !item.key || seen.has(item.key) || !visibleItem(item)) continue;
+    addOption(scope, item.key, [item.title, item.year].filter(Boolean).join(' · '));
+    seen.add(item.key);
+  }
+  const target = node('div', undefined, 'playback-target');
+  const fields = node('div', undefined, 'playback-fields');
+  const hint = node('p', '', 'muted'); hint.setAttribute('aria-live', 'polite');
+  const actions = node('div', undefined, 'playback-actions');
+  target.append(node('span', '适用范围'), scope);
+  panel.append(target, hint, fields, actions);
+  let row, inputs, currentKey, generation = 0, dirty = false, saving = false;
+  function draw(data) {
+    const prefs = normalizePreferences(data);
+    inputs = {};
+    function choice(key, title, values, format) {
+      const field = node('div', undefined, 'playback-field');
+      const control = node('select'); control.setAttribute('aria-label', title);
+      for (const value of values) addOption(control, value, format(value));
+      control.value = String(prefs[key]); inputs[key] = control;
+      field.append(node('span', title), control); fields.append(field);
+    }
+    for (const [key, name] of [['introSeconds', '片头'], ['outroSeconds', '片尾']]) {
+      const field = node('div', undefined, 'playback-field playback-skip');
+      const title = '跳过' + name + '（秒）';
+      const control = node('input'); control.setAttribute('aria-label', title);
+      control.type = 'number'; control.min = '0'; control.max = '600'; control.step = '1';
+      control.required = true; control.value = String(prefs[key]);
+      inputs[key] = control;
+      field.append(node('span', title), control);
+      fields.append(field);
+    }
+    for (const [key, title] of [['autoNext', '自动下一集'], ['danmakuEnabled', '显示弹幕']]) {
+      const label = node('label', title, 'playback-field player-option');
+      const input = node('input'); input.type = 'checkbox'; input.checked = prefs[key]; input.setAttribute('aria-label', title);
+      inputs[key] = input; label.prepend(input); fields.append(label);
+    }
+    choice('danmakuRows', '弹幕行数', Array.from({ length: 10 }, (_, i) => i + 1), value => value + ' 行');
+    choice('speed', '默认倍速', playbackRates, value => value + '×');
+    actions.append(button('保存播放偏好', () => void save().catch(error => notify(error.message, true)), 'button primary'));
+    if (data.scope && currentKey !== householdKey) {
+      actions.append(button('恢复家庭默认', () => void save(true).catch(error => notify(error.message, true)), 'button'));
+    }
+    const tip = tvMode ? '按确定调秒数，左右 10 秒，上下 1 秒。' : '';
+    actions.append(node('small', tip + '0 秒不跳过。开启自动下一集且同线路有下一集时才跳片尾。夸克影院需手动选集。', 'muted'));
+    hint.textContent = currentKey === householdKey ? '适用于未单独设置的影片。可从观看记录和收藏中选择单片设置。'
+      : data.scope === 'inherited' || !data.updated && !data.scope ? '当前沿用家庭默认，保存后仅对这部影片生效。' : '本片单独设置，同一部剧的各集共用。';
+  }
+  async function load() {
+    const request = ++generation;
+    currentKey = scope.value; row = null; dirty = false;
+    fields.replaceChildren(); actions.replaceChildren(); hint.textContent = '正在读取播放偏好…';
+    try {
+      const data = await readPlayerPreferences(currentKey);
+      if (request !== generation || !panel.isConnected) return;
+      row = data; draw(data);
+    } catch (error) {
+      if (request !== generation || !panel.isConnected) return;
+      hint.textContent = '偏好读取失败：' + error.message;
+      actions.append(button('重新读取播放偏好', load));
+    }
+  }
+  async function save(followDefaults = false) {
+    if (saving || !row) throw new Error('正在同步播放偏好，请稍后再试。');
+    const body = { key: currentKey, followDefaults };
+    if (!followDefaults) {
+      for (const [key, input] of Object.entries(inputs)) {
+        if (input.value === '' || !input.checkValidity()) {
+          input.reportValidity();
+          throw new Error('片头、片尾请填写 0 到 600 的整数。');
+        }
+        body[key] = input.type === 'checkbox' ? input.checked : Number(input.value);
+      }
+    }
+    saving = true;
+    const controls = Object.values(inputs);
+    for (const control of controls) control.disabled = true;
+    try {
+      await api('/api/player/preferences', { method: 'PUT', body });
+      if (!panel.isConnected) return;
+      dirty = false;
+      if (followDefaults) {
+        if (tvMode) tvAim(scope);
+        await load();
+      } else if (currentKey !== householdKey) hint.textContent = '本片单独设置，同一部剧的各集共用。';
+      notify('播放偏好已保存，下次播放生效');
+    } finally {
+      saving = false;
+      for (const control of controls) control.disabled = false;
+    }
+  }
+  scope.addEventListener('change', () => {
+    if (saving || dirty) {
+      scope.value = currentKey;
+      notify('请先保存当前播放偏好，再切换适用范围。', true);
+      return;
+    }
+    void load();
+  });
+  fields.addEventListener('input', () => { dirty = true; });
+  fields.addEventListener('change', () => { dirty = true; });
+  panel.addEventListener('toggle', () => { if (panel.open && !currentKey) void load(); });
+  return { panel, savePending: () => dirty ? save() : Promise.resolve() };
+}
+
 function renderSettings() {
   const stamp = routeVersion;
+  const playback = playbackSettings();
   const draft = JSON.parse(JSON.stringify({ subscriptions: [], liveSources: [], ...config }));
   const page = document.createDocumentFragment();
   const tools = node('div', undefined, 'settings-actions');
@@ -4320,7 +4518,9 @@ function renderSettings() {
           if (!(kind === 'parsers' && item.url === '') && !(item.api || item.url || '').trim()) throw new Error(`${item.name} 的地址不能为空。`);
         }
       }
-      save.disabled = true; applyConfig(await api('/api/config', { method: 'PUT', body: draft })); updateSourceStatus(); renderSettings(); notify('资源设置已保存');
+      save.disabled = true;
+      await playback.savePending();
+      applyConfig(await api('/api/config', { method: 'PUT', body: draft })); updateSourceStatus(); renderSettings(); notify('资源设置已保存');
     } catch (error) { notify(error.message, true); }
     finally { save.disabled = false; }
   }, 'button primary');
@@ -4332,13 +4532,14 @@ function renderSettings() {
   }, 'button');
   tools.append(save); page.append(tools, node('p', `${draft.sources.length} 个影视源 · ${draft.subscriptions.length} 个订阅 · ${draft.liveSources.length} 个直播源。按需展开设置；新增、排序、停用后点击「保存全部设置」。`, 'settings-note'));
   const sections = node('div', undefined, 'settings-directory'); page.append(sections);
+  sections.append(playback.panel);
   const interfaceLabel = node('label', '本机界面模式'); const interfaceMode = node('select'); interfaceMode.setAttribute('aria-label', '本机界面模式');
   for (const [value, caption] of [['auto', '自动识别'], ['tv', '电视遥控'], ['standard', '手机 / 电脑']]) { const option = node('option', caption); option.value = value; interfaceMode.append(option); }
   interfaceMode.value = haquProjector ? 'tv' : tvPreference;
   interfaceMode.disabled = haquProjector;
   interfaceMode.addEventListener('change', () => { tvPreference = interfaceMode.value; try { localStorage.setItem('vipvideo-tv-mode', tvPreference); } catch {} applyTvMode(); });
   interfaceLabel.append(interfaceMode); tools.append(interfaceLabel);
-  page.append(node('p', '界面模式仅保存到本机，电视 App 自动启用。遥控方向键移动、确定选择；视频焦点下左右快进快退、确定暂停，下键进入按钮。输入框左右编辑，选择框上下切换、左右离开。', 'settings-note'));
+  page.append(node('p', '界面模式仅保存到本机。遥控器按方向键移动，确定展开选项，返回取消。在画面上按左右键快退快进，按确定暂停或播放，按下键进入控制栏。', 'settings-note'));
   const display = settingsSection('分类显示', draft.showAdult ? '三级分类已显示 · 全家庭共用' : '三级分类已隐藏 · 全家庭共用');
   const adultLabel = node('label', '显示“三级”分类', 'display-option');
   const adultCheckbox = node('input'); adultCheckbox.type = 'checkbox'; adultCheckbox.checked = draft.showAdult === true; adultCheckbox.setAttribute('aria-label', '显示“三级”分类'); adultCheckbox.addEventListener('change', () => { draft.showAdult = adultCheckbox.checked; });
@@ -4410,6 +4611,7 @@ function updateSourceStatus() {
 
 async function renderRoute() {
   if ($('#app-view').hidden) return;
+  tvNumberEdit?.close(false);
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   const hash = location.hash;
@@ -4441,7 +4643,7 @@ async function renderRoute() {
   content.setAttribute('aria-busy', 'true');
   content.replaceChildren(node('div', '正在加载…', 'loading'));
   try {
-    const needsState = ['home', 'favorites', 'history', 'detail', 'quark-detail'].includes(selectedView) || selectedView === 'link' && params.get('resume') === '1';
+    const needsState = ['home', 'favorites', 'history', 'detail', 'quark-detail', 'settings'].includes(selectedView) || selectedView === 'link' && params.get('resume') === '1';
     const statePromise = needsState ? historyQueue.catch(error => console.warn('等待记录保存时失败', error)).then(() => api('/api/state')).catch(error => { if (stamp === routeVersion) notify(`共享记录暂时未同步：${error.message}`, true); return null; }) : Promise.resolve(null);
     const latestConfig = await api('/api/config');
     if (stamp !== routeVersion) return;
@@ -4571,6 +4773,7 @@ let tvPasswordPad;
 if (tvMode) $('#password').removeAttribute('autofocus');
 
 function showLogin() {
+  tvNumberEdit?.close(false);
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   resourceSnapshots.clear();
@@ -4623,7 +4826,43 @@ if (typeof ResizeObserver === 'function') {
     quarkLibraryPage?.updateBackToTop();
   }).observe(content);
 }
+// A number field must be escapable even when the remote has no digit keys.
+// Edit a preview, with the original input unchanged until confirmation.
+function editTvNumber(input) {
+  const preview = input.cloneNode();
+  preview.value = input.value;
+  const shade = node('div', undefined, 'tv-quark-picker tv-choice-dialog tv-number-dialog');
+  const title = '调整' + (input.getAttribute('aria-label') || '数值');
+  shade.setAttribute('role', 'dialog'); shade.setAttribute('aria-modal', 'true'); shade.setAttribute('aria-label', title);
+  const panel = node('section'), value = node('output', input.value || '0');
+  const save = button('确定', () => close(true), 'button primary');
+  panel.append(node('strong', title), value, node('p', '↑ ↓ 微调　← → 快调　确定应用　返回取消'), save);
+  shade.addEventListener('click', event => { if (event.target === shade) close(false); });
+  shade.append(panel);
+  function close(apply) {
+    tvNumberEdit = undefined; shade.remove();
+    if (!input.isConnected || input.disabled) return;
+    tvAim(input);
+    if (apply && input.value !== preview.value) {
+      input.value = preview.value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+  function keydown(event) {
+    event.preventDefault(); event.stopPropagation();
+    if (['Escape', 'BrowserBack', 'GoBack', 'Backspace'].includes(event.key)) return close(false);
+    if (['Enter', 'Select', ' '].includes(event.key) && !event.repeat) return close(true);
+    if (!/^Arrow/.test(event.key)) return;
+    const steps = /Left|Right/.test(event.key) ? 10 : 1;
+    if (/Up|Right/.test(event.key)) preview.stepUp(steps); else preview.stepDown(steps);
+    value.textContent = preview.value;
+  }
+  tvNumberEdit = { input, close, keydown };
+  document.body.append(shade); save.focus({ preventScroll: true });
+}
 window.__vipTvBack = function () {
+  if (tvNumberEdit) { tvNumberEdit.close(false); return true; }
   if (tvQuarkPicker) { tvQuarkPicker.close(); return true; }
   if (!$('#login-view').hidden && tvPasswordPad?.close()) return true;
   if (!tvMode || $('#app-view').hidden) return false;
@@ -4641,13 +4880,20 @@ window.__vipTvBack = function () {
 };
 window.addEventListener('keydown', event => {
   const current = player, target = event.target;
+  if (tvNumberEdit) { tvNumberEdit.keydown(event); return; }
   if (tvQuarkPicker) { tvQuarkPicker.keydown(event); return; }
   if ((current?.fullFilmControls || document.fullscreenElement?.classList.contains('player-frame')) && target instanceof Element && (event.key === 'Tab' || /^Media/.test(event.key) || tvMode && target === document.body && /^Arrow/.test(event.key) || $('#player-host')?.contains(target))) current.showFilmControls?.(true);
   if (tvMode && !event.defaultPrevented && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing && target instanceof Element) {
+    const confirm = ['Enter', 'Select', ' '].includes(event.key);
+    if (confirm && target.matches('select')) {
+      event.preventDefault(); event.stopPropagation();
+      if (!event.repeat) openTvPicker(target);
+      return;
+    }
     if (tvPlayerKey(event, current, target)) return;
-    if (event.key === 'Enter' && target.matches('.sidebar nav a') && target.hash === location.hash) { event.preventDefault(); tvFocusRoute(true); return; }
-    if ((target.matches('.tv-quark-trigger') && ['Enter', 'Select', ' '].includes(event.key)) ||
-        (event.key === 'Select' && target.matches('#quark-resources button,#quark-resources summary'))) {
+    if (confirm && target.matches('.sidebar nav a') && target.hash === location.hash) { event.preventDefault(); tvFocusRoute(true); return; }
+    if (confirm && target.matches('.tv-quark-trigger,input[type="checkbox"],input[type="radio"]') ||
+        event.key === 'Select' && target.matches('button,a[href],summary,input[type="submit"],input[type="file"]')) {
       event.preventDefault();
       if (!event.repeat) target.click();
       return;
@@ -4658,20 +4904,31 @@ window.addEventListener('keydown', event => {
       else moveTvFocus(event.key, target);
       return;
     }
-    if (target.matches('input[type="number"]') && event.key === 'Enter') { event.preventDefault(); moveTvFocus('ArrowDown', target); return; }
+    if (target.matches('input[type="number"]') && confirm) {
+      event.preventDefault();
+      if (!event.repeat) editTvNumber(target);
+      return;
+    }
     if (target.matches('textarea')) {
       if (event.key === 'ArrowUp' && target.selectionStart === 0 || event.key === 'ArrowDown' && target.selectionEnd === target.value.length) { event.preventDefault(); moveTvFocus(event.key, target); }
       return;
     }
-    const textEntry = target.matches('input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="range"]),textarea') || target.isContentEditable;
-    if (target.isContentEditable || textEntry && ['ArrowLeft', 'ArrowRight', 'Enter', ' ', 'Escape', 'Backspace'].includes(event.key) || target.matches('input[type="number"]') && ['ArrowUp', 'ArrowDown'].includes(event.key) || target.matches('select') && ['ArrowUp', 'ArrowDown', 'Enter', ' ', 'Escape'].includes(event.key) || target.matches('input[type="range"]') && ['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    const textEntry = target.matches('input:not([type]),input[type="text"],input[type="url"],input[type="search"],input[type="password"]');
+    if (target.isContentEditable) return;
+    if (textEntry) {
+      if (['Enter', ' ', 'Escape', 'Backspace'].includes(event.key)) return;
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        const edge = event.key === 'ArrowLeft' ? 0 : target.value.length;
+        if (target.selectionStart !== edge || target.selectionEnd !== edge) return;
+      }
+    }
     if (current?.video && (target === current.video || /^Media(?:Play|Pause|PlayPause|FastForward|Rewind)$/.test(event.key))) {
-      if (['Enter', ' ', 'MediaPlay', 'MediaPause', 'MediaPlayPause'].includes(event.key)) {
+      if (confirm && event.repeat) { event.preventDefault(); return; }
+      if (confirm || ['MediaPlay', 'MediaPause', 'MediaPlayPause'].includes(event.key)) {
         event.preventDefault(); event.stopPropagation(); if (event.key === 'MediaPause' || event.key !== 'MediaPlay' && !playbackPaused(current)) pauseVideo(current); else resumeVideo(current); return;
       }
       if (['ArrowLeft', 'ArrowRight', 'MediaFastForward', 'MediaRewind'].includes(event.key)) { event.preventDefault(); event.stopPropagation(); seekVideo(current, ['ArrowRight', 'MediaFastForward'].includes(event.key) ? 10 : -10); return; }
     }
-    if (event.key === 'Enter' && target.matches('input[type="checkbox"],input[type="radio"]')) { event.preventDefault(); target.click(); return; }
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) { event.preventDefault(); moveTvFocus(event.key, target); return; }
     if (['Escape', 'BrowserBack', 'GoBack'].includes(event.key)) {
       if (document.fullscreenElement) { if (event.key !== 'Escape') { event.preventDefault(); void document.exitFullscreen().catch(error => notify(error.message, true)); } return; }

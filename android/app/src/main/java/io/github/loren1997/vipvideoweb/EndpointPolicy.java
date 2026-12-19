@@ -1,5 +1,7 @@
 package io.github.loren1997.vipvideoweb;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Locale;
@@ -8,6 +10,21 @@ import java.util.Locale;
 public final class EndpointPolicy {
     private EndpointPolicy() {}
     public interface Probe { boolean healthy(String base); }
+
+    // Optional signed private builds may supply one bare LAN IPv4 address.
+    // No scheme, external host, credentials or other application settings.
+    static String packagedHome(InputStream source) throws IOException {
+        StringBuilder text = new StringBuilder();
+        int next;
+        while ((next = source.read()) != -1) {
+            if (text.length() >= 17) return "";
+            text.append((char) next);
+        }
+        String ip = text.toString();
+        if (!ip.matches("[0-9.]{7,15}(?:\\r?\\n)?")) return "";
+        try { return tvHome(ip); }
+        catch (IllegalArgumentException invalid) { return ""; }
+    }
 
     // On a remote the scheme and port are expensive to type. Only infer them
     // for canonical private IPv4 addresses in the TV's home address field.
@@ -77,8 +94,11 @@ public final class EndpointPolicy {
             case "/app-legacy.js?v=3":
             case "/app-legacy.js?v=4":
             case "/app.js?v=4":
+            case "/app-legacy.js?v=5":
+            case "/app.js?v=5":
                 return television ? "app-legacy.js" : null;
             case "/tv.css?v=3":
+            case "/tv.css?v=4":
                 return television ? "tv.css" : null;
             default:
                 return null;

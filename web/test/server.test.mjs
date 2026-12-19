@@ -86,6 +86,30 @@ test('ad inspection resolves configured episodes and preserves ranges for older 
   assert.equal((await call('/api/player/preferences', { key: 'film', skipAds: null }, cookie, 'PUT')).status, 400);
 });
 
+test('playback defaults inherit without leaking film ad markers or replacing explicit choices', async t => {
+  const { app, call, login } = await running(t), cookie = await login();
+  const key = '@vipvideo/household';
+  const read = async film => (await call('/api/player/preferences?scope=1&key=' + encodeURIComponent(film), undefined, cookie)).json();
+  const save = async body => assert.equal((await call('/api/player/preferences', body, cookie, 'PUT')).status, 200);
+  const range = { scope: 'one-episode', start: 5, end: 15 };
+  app.store.save('player-preferences', { key, introSeconds: 30 });
+  assert.equal((await read('new-film')).introSeconds, 30, 'an older NAS saved the default as a regular key');
+  await save({ key: 'film', skipAds: true, adRanges: [range], adsOnly: true });
+  await save({ key, introSeconds: 90, outroSeconds: 15, autoNext: false, speed: 1.5, danmakuRows: 3, skipAds: true, adRanges: [range] });
+  const inherited = await read('film');
+  assert.equal(inherited.scope, 'inherited'); assert.equal(inherited.key, 'film');
+  assert.equal(inherited.introSeconds, 90); assert.equal(inherited.outroSeconds, 15);
+  assert.equal(inherited.speed, 1.5); assert.equal(inherited.danmakuRows, 3); assert.equal(inherited.autoNext, false);
+  assert.equal(inherited.skipAds, true); assert.deepEqual(inherited.adRanges, [range]);
+  assert.deepEqual((await read('other')).adRanges, []); assert.equal((await read('other')).skipAds, false);
+  await save({ key: 'film', introSeconds: 41 });
+  await save({ key, introSeconds: 5 });
+  await save({ key: 'film', adsOnly: true, skipAds: false });
+  assert.equal((await read('film')).introSeconds, 41); assert.equal((await read('film')).scope, 'film');
+  await save({ key: 'film', followDefaults: true });
+  assert.equal((await read('film')).introSeconds, 5); assert.deepEqual((await read('film')).adRanges, [range]);
+});
+
 test('danmaku rows roundtrip per film, default for old records and survive older preference updates', async t => {
   const { app, call, login } = await running(t), cookie = await login();
   const read = async key => (await call('/api/player/preferences?key=' + key, undefined, cookie)).json();

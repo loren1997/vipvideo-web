@@ -469,6 +469,8 @@ try {
       if (parsed.origin === base && parsed.pathname === '/api/player/preferences') {
         const body = route.request().method() === 'PUT' ? route.request().postDataJSON() : null;
         if (body) {
+          if (body.skipAds === undefined) body.skipAds = preferences.get(body.key)?.skipAds ?? false;
+          if (body.adRanges === undefined) body.adRanges = preferences.get(body.key)?.adRanges ?? [];
           assert.equal(typeof body.skipAds, 'boolean'); assert.ok(Array.isArray(body.adRanges) && body.adRanges.length <= 20);
           assert.ok(body.adRanges.every(range => typeof range.scope === 'string' && range.scope.length <= 4096 && Number.isFinite(range.start) && Number.isFinite(range.end) && range.start >= 0 && range.end <= 86400 && range.end > range.start && range.end - range.start <= 600));
           if (holdPreferences) await new Promise(ok => { releasePreferences = ok; });
@@ -984,7 +986,11 @@ try {
       assert.ok(await t.locator('.poster-link:focus').count(), '遥控从筛选框可进入海报');
       const remove = t.getByRole('button', { name: '移除 我，许可' });
       assert.ok((await remove.boundingBox()).height >= 48);
-      await remove.focus(); await t.keyboard.press('Enter');
+      await t.keyboard.press('ArrowRight'); assert.ok(await t.locator('.poster-link:focus').count(), '横向浏览不误入移除键');
+      if (await t.locator('.poster-link:focus').getAttribute('aria-label') !== '播放 我，许可') await t.keyboard.press('ArrowLeft');
+      await t.keyboard.press('ArrowUp');
+      assert.ok(await remove.evaluate(el => el === document.activeElement));
+      await t.keyboard.press('Enter');
       await remove.waitFor({ state: 'detached' });
       assert.equal(await tvFilter.inputValue(), '第一源');
       assert.equal(await t.locator('.poster-link:focus').getAttribute('aria-label'), '播放 回到夏天');
@@ -2713,13 +2719,71 @@ try {
     });
   }
 
+  async function verifyPlaybackSettings() {
+    const film = fixture('适用范围验证', 'series', 'playback-prefs', '国产剧').items[0];
+    const defaults = '@vipvideo/household';
+    app.store.save('favorites', film);
+    let isolated;
+    try {
+      isolated = await context({ width: 390, height: 844 }, true, true, '#settings');
+      const p = isolated.page;
+      const panel = await openSettingsSection(p, '播放偏好');
+      const intro = panel.getByLabel('跳过片头（秒）', { exact: true });
+      const scope = panel.getByLabel('适用范围', { exact: true });
+      await intro.fill('45');
+      await panel.getByLabel('自动下一集', { exact: true }).uncheck();
+      await panel.getByLabel('默认倍速', { exact: true }).selectOption('1.5');
+      assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), '手机偏好不溢出');
+      const previous = await panel.elementHandle();
+      await p.getByRole('button', { name: '保存全部设置', exact: true }).click();
+      await until(() => previous.evaluate(element => !element.isConnected), '偏好随设置目录一起重绘');
+      assert.equal(app.store.get('player-defaults', defaults)?.introSeconds, 45, '保存全部设置包含偏好');
+      await until(() => intro.inputValue().then(v => v === '45'), '保存后仍能读取家庭默认');
+      await p.setViewportSize({ width: 1440, height: 900 });
+      await scope.selectOption(film.key);
+      await panel.getByText(/当前沿用家庭默认/).waitFor();
+      assert.equal(await panel.getByLabel('自动下一集').isChecked(), false);
+      assert.equal(await panel.getByLabel('默认倍速').inputValue(), '1.5');
+      await intro.fill('36');
+      await panel.getByRole('button', { name: '保存播放偏好' }).click();
+      await panel.getByText(/本片单独设置/).waitFor();
+      assert.equal(app.store.get('player-preferences', film.key).introSeconds, 36);
+      await panel.getByRole('button', { name: '恢复家庭默认' }).click();
+      await panel.getByText(/当前沿用家庭默认/).waitFor();
+      assert.equal(await intro.inputValue(), '45');
+      // Old NAS builds return a placeholder without "updated" and ignore the scope parameter.
+      const legacy = new Map([[defaults, { ...app.store.get('player-defaults', defaults), introSeconds: 60 }]]);
+      await p.route(base + '/api/player/preferences*', async route => {
+        const key = new URL(route.request().url()).searchParams.get('key');
+        return route.fulfill({ json: legacy.get(key) || { key, introSeconds: 0 } });
+      });
+      await scope.selectOption(defaults);
+      await until(() => intro.inputValue().then(v => v === '60'), '旧版 NAS 的家庭偏好');
+      await scope.selectOption(film.key);
+      await panel.getByText(/当前沿用家庭默认/).waitFor();
+      assert.equal(await intro.inputValue(), '60');
+      assert.equal(await panel.getByRole('button', { name: '恢复家庭默认' }).count(), 0);
+      legacy.set(film.key, { key: film.key, updated: 1, introSeconds: 0 });
+      await scope.selectOption(defaults);
+      await scope.selectOption(film.key);
+      await panel.getByText(/本片单独设置/).waitFor();
+      assert.equal(await intro.inputValue(), '0', '单片主动关闭跳过时，旧版 NAS 不应用家庭默认');
+      console.log('PASS 手机与桌面播放偏好，家庭默认、单片覆盖、恢复继承');
+    } finally {
+      await isolated?.value.close();
+      app.store.remove('favorites', film.key);
+      app.store.remove('player-preferences', film.key);
+      app.store.remove('player-defaults', defaults);
+    }
+  }
+
   async function verifyCompactSettings() {
     const before = app.store.config(); let isolated;
     try {
       isolated = await context({ width: 1440, height: 1000 }, true, false, '#settings'); const p = isolated.page;
       const panels = p.locator('details.settings-section'); await panels.first().waitFor();
       assert.deepEqual(await panels.locator(':scope > summary > h2').allTextContents(), [
-        '分类显示', '导入资源配置', '夸克片库收录进度', '影视源维护', '夸克网盘',
+        '播放偏好', '分类显示', '导入资源配置', '夸克片库收录进度', '影视源维护', '夸克网盘',
         '影视源', '影视源订阅', '电视直播源', '平台入口', '解析线路',
       ], '设置目录包含片库收录进度和全部配置入口');
       assert.equal(await p.locator('details.settings-section[open]').count(), 0, '长列表默认收起');
@@ -2964,7 +3028,12 @@ try {
         const play = '.player-film-controls > .player-toolbar > button:first-child', subtitle = '[aria-controls="player-subtitle-menu"]';
         const quality = p.getByLabel('播放画质', { exact: true }), before = await quality.inputValue();
         await video.focus(); await press('ArrowDown', play);
-        await press('ArrowRight', '[aria-label="播放画质"]'); await press('ArrowRight', subtitle);
+        await press('ArrowRight', '[aria-label="播放画质"]');
+        await press('Enter', '.tv-quark-picker button[aria-pressed=true]');
+        assert.ok(await p.locator('.tv-quark-picker').evaluate(el => !document.fullscreenElement || document.fullscreenElement.contains(el)), '选项在全屏元素内');
+        await press('ArrowUp', '.tv-quark-option'); await back();
+        assert.ok(await quality.evaluate(el => el === document.activeElement), '取消选择恢复画质焦点');
+        await press('ArrowRight', subtitle);
         assert.equal(await quality.inputValue(), before, '横向经过画质选择不会触发重新转码');
         const name = `${fullscreen ? 'full' : 'inline'}-${p.viewportSize().width}`;
         assert.ok(await controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1), '电视播放控制条无需内层滚动');
@@ -2977,6 +3046,11 @@ try {
         assert.ok(await p.evaluate(selector => document.activeElement.matches(selector), subtitle), '关闭字幕面板回到字幕键');
         await press('ArrowRight', 'button');
         assert.equal(await p.evaluate(() => document.activeElement.textContent), fullscreen ? '退出全屏' : '全屏');
+        await press('ArrowRight', 'select[aria-label="播放速度"]');
+        await press('Enter', '.tv-quark-option'); await press('ArrowDown', '.tv-quark-option');
+        await back(); await press('ArrowRight', '.tv-mute');
+        await press('ArrowUp', 'input[aria-label="音量"]'); await press('ArrowDown', '.tv-mute');
+        await press('ArrowLeft', 'select[aria-label="播放速度"]'); await press('ArrowLeft', 'button');
         await press('ArrowUp', '#full-film-progress'); await press('ArrowDown', play);
         await back();
         assert.ok(await video.evaluate(v => document.activeElement === v), '收起控制条应恢复视频焦点');
@@ -3353,8 +3427,19 @@ try {
       await p.locator('.player-frame').evaluate(frame => { delete frame.requestFullscreen; });
       await p.getByRole('button', { name: '全屏', exact: true }).click(); await until(() => p.evaluate(() => document.fullscreenElement?.classList.contains('player-frame')), '官方画质控件可在全屏访问');
       await p.clock.runFor(100); await quality.focus(); await until(() => quality.evaluate(el => document.activeElement === el), '全屏画质控件实际获得焦点');
-      assert.deepEqual(await quality.evaluate(select => ['ArrowDown', 'Enter'].map(key => { const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }); select.dispatchEvent(event); return event.defaultPrevented; })), [false, false], '方向及确认键交给画质select');
-      if (tv) { await p.keyboard.press('ArrowUp'); await p.keyboard.press('Enter'); } else await quality.selectOption('q0');
+      if (tv) {
+        await p.keyboard.press('Enter');
+        const dialog = p.locator('.player-frame:fullscreen .tv-choice-dialog');
+        assert.equal(await dialog.locator(':focus').innerText(), '1080p');
+        await p.keyboard.press('ArrowUp');
+        assert.equal(await dialog.locator(':focus').innerText(), '4K');
+        assert.equal(await quality.inputValue(), 'q1', '确认之前不切换夸克视频');
+        await p.keyboard.press('Enter');
+        assert.ok(await quality.evaluate(el => el === document.activeElement));
+      } else {
+        assert.deepEqual(await quality.evaluate(select => ['ArrowDown', 'Enter'].map(key => { const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }); select.dispatchEvent(event); return event.defaultPrevented; })), [false, false], '电脑键盘交给画质select');
+        await quality.selectOption('q0');
+      }
       try { await until(() => video.evaluate(v => v.currentSrc.includes('token=q0') && v.readyState >= 2 && !v.seeking && !v.paused && v.currentTime >= 4).catch(() => false), '官方MP4切档保留实际位置并继续播放'); }
       catch (error) { console.error('官方切档诊断', { tv, errors: errors.slice(-5), media: await p.evaluate(() => ({ focus: document.activeElement.tagName, events: window.qualityEvents.map(e => e.type + '@' + e.time), note: document.querySelector('.player-note')?.textContent, selected: document.querySelector('[aria-label="播放画质"]').value, time: window.qualityVideo.currentTime, duration: window.qualityVideo.duration, paused: window.qualityVideo.paused, ready: window.qualityVideo.readyState })) }); throw error; }
       const fullscreenSurface = p.locator('.player-frame .player-surface');
@@ -4041,7 +4126,10 @@ try {
       await p.setViewportSize({ width: 1280, height: 720 }); assert.ok(await p.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, '1280电视无横向溢出');
       await p.locator('nav a[href="#home"]').focus(); await p.keyboard.press('ArrowDown'); assert.equal(await p.evaluate(() => document.activeElement.getAttribute('href')), '#search', '1280电视侧栏仍可遥控');
       await video.focus(); await p.keyboard.press('ArrowDown'); assert.equal(await p.evaluate(() => document.activeElement.closest('#full-film-controls') !== null), true, '1280电视画面内控件可达');
-      const line = p.locator('.line-tabs button').first(); await line.focus(); await p.keyboard.press('ArrowDown');
+      const line = p.locator('.line-tabs button').first();
+      for (let i = 0; i < 10 && !await line.evaluate(el => el === document.activeElement); i++) await p.keyboard.press('ArrowRight');
+      assert.ok(await line.evaluate(el => el === document.activeElement), '控制条最右侧可以直接进入线路和选集');
+      await p.keyboard.press('ArrowDown');
       assert.equal(await p.evaluate(() => document.activeElement.closest('.episode-grid') !== null), true, '线路到剧集方向键可达');
       await p.keyboard.press('Enter'); await until(() => video.evaluate(video => video.readyState >= 2).catch(() => false), '遥控选集后恢复播放'); assert.equal(await p.evaluate(() => document.activeElement === document.body), false, '选集重绘后保留可操作焦点');
       assert.equal(await p.locator('#quark-resources').count(), 0, '普通影片详情不再加载夸克面板');
@@ -4051,7 +4139,29 @@ try {
       await p.locator('.category-tabs button').first().focus(); await p.keyboard.press('ArrowRight'); assert.equal(await p.evaluate(() => document.activeElement.textContent), '电视剧'); await p.keyboard.press('Enter');
       await p.locator('#browse-results').getByRole('button', { name: '播放 星海旅途', exact: true }).waitFor(); await p.screenshot({ path: join(tvOutput, 'tv-home.png') });
       await p.locator('nav a[href="#home"]').focus(); for (let index = 0; index < 5; index++) await p.keyboard.press('ArrowDown'); await p.keyboard.press('Enter');
-      await p.getByLabel('本机界面模式', { exact: true }).waitFor(); const summary = p.locator('details.settings-section > summary').first(); await summary.focus(); await p.keyboard.press('Enter');
+      await p.getByLabel('本机界面模式', { exact: true }).waitFor();
+      const prefs = p.locator('.playback-settings');
+      await prefs.locator('summary').focus(); await p.keyboard.press('Enter');
+      const reachPref = async (direction, label) => {
+        await p.keyboard.press(direction);
+        assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label') || document.activeElement.textContent), label);
+      };
+      await reachPref('ArrowDown', '适用范围');
+      await prefs.getByLabel('跳过片头（秒）').waitFor();
+      await reachPref('ArrowDown', '跳过片头（秒）');
+      await p.keyboard.press('Enter'); await p.keyboard.press('ArrowRight'); await p.keyboard.press('ArrowUp');
+      assert.equal(await p.locator('.tv-number-dialog output').innerText(), '11');
+      assert.ok(await p.evaluate(() => window.__vipTvBack()));
+      assert.equal(await prefs.getByLabel('跳过片头（秒）').inputValue(), '0', '返回不改秒数');
+      await reachPref('ArrowRight', '跳过片尾（秒）');
+      await p.keyboard.press('Enter'); await p.keyboard.press('ArrowRight'); await p.keyboard.press('Enter');
+      assert.equal(await prefs.getByLabel('跳过片尾（秒）').inputValue(), '10');
+      await reachPref('ArrowDown', '显示弹幕'); await reachPref('ArrowLeft', '自动下一集');
+      await reachPref('ArrowDown', '弹幕行数'); await reachPref('ArrowRight', '默认倍速');
+      await reachPref('ArrowDown', '保存播放偏好');
+      await p.keyboard.press('Escape');
+      assert.ok(await prefs.locator('summary').evaluate(el => el === document.activeElement && !el.parentElement.open));
+      const summary = p.locator('details.settings-section > summary').filter({ hasText: '分类显示' }); await summary.focus(); await p.keyboard.press('Enter');
       assert.equal(await summary.evaluate(element => element.parentElement.open), true); await p.keyboard.press('ArrowDown'); assert.equal(await p.evaluate(() => document.activeElement.tagName), 'INPUT');
       const sourcesPanel = p.locator('details.settings-section').filter({ has: p.getByRole('heading', { name: '影视源', exact: true }) });
       if (!await sourcesPanel.evaluate(el => el.open)) { await sourcesPanel.locator(':scope > summary').focus(); await p.keyboard.press('Enter'); }
@@ -4078,8 +4188,12 @@ try {
       assert.deepEqual(await quality.locator('option').allTextContents(), ['自动画质', '720p', '1080p', '4K']);
       assert.equal(await p.evaluate(() => window.__tvHls.at(-1).startLevel), 1); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).autoLevelEnabled), true, '1080起播保持ABR自动');
       assert.equal(await p.evaluate(() => window.__tvHls.at(-1).options.maxBufferSize), 32 * 1024 * 1024); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).options.backBufferLength), 20);
-      await quality.focus(); for (let index = 0; index < 3; index++) await p.keyboard.press('ArrowDown'); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).currentLevel), 2);
-      await p.keyboard.press('Home'); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).autoLevelEnabled), true);
+      await quality.focus(); await p.keyboard.press('Enter');
+      for (let index = 0; index < 3; index++) await p.keyboard.press('ArrowDown');
+      assert.equal(await p.evaluate(() => window.__tvHls.at(-1).autoLevelEnabled), true, '移动光标不能切画质');
+      await p.keyboard.press('Enter'); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).currentLevel), 2);
+      await quality.dispatchEvent('keydown', { key: 'Select', bubbles: true, cancelable: true });
+      await p.keyboard.press('Home'); await p.keyboard.press('Enter'); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).autoLevelEnabled), true);
       await p.locator('nav a[href="#home"]').focus(); await p.keyboard.press('Enter'); await p.locator('.poster-link').first().waitFor();
       assert.equal(await p.getByLabel('播放画质', { exact: true }).count(), 0); assert.equal(await p.evaluate(() => window.__tvHls.at(-1).destroyed), true);
       await p.evaluate(() => { delete window.Hls; location.hash = '#live'; }); const channel = p.locator('.channel-card[data-channel="tv-remote-fixture"]'); await channel.waitFor(); await channel.focus(); await p.keyboard.press('Enter');
@@ -4120,7 +4234,8 @@ try {
         await p.keyboard.press('ArrowDown');
         assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), '影片平台');
         await p.keyboard.press('ArrowUp');
-        const previousGenre = await genre.elementHandle(); await genre.selectOption({ index: 1 });
+        const previousGenre = await genre.elementHandle();
+        await p.keyboard.press('Enter'); await p.keyboard.press('ArrowDown'); await p.keyboard.press('Enter');
         await until(() => previousGenre.evaluate(el => !el.isConnected), 'TV筛选路由完成重绘'); await previousGenre.dispose();
         await until(() => genre.inputValue().then(value => value !== ''), 'TV遥控类型筛选');
         try { await until(() => genre.evaluate(el => el === document.activeElement), '筛选刷新保留原控件焦点'); }
@@ -4150,6 +4265,8 @@ try {
         await captureLayout(`tv-${viewport.width}-settings-scroll`);
         await p.locator('nav a[href="#quark"]').focus(); await p.keyboard.press('Enter');
         await p.locator('.quark-library-section .tv-filter-toggle').waitFor();
+        await p.locator('.category-tabs .selected').focus(); await p.keyboard.press('ArrowUp'); await p.keyboard.press('ArrowRight');
+        assert.ok(await p.locator('.quark-search-form button[type=submit]').evaluate(el => el === document.activeElement), '输入框末尾可右移到搜索按钮');
         assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
         await toggle.focus(); await p.keyboard.press('Enter');
         const cinemaSort = quarkFilter(p, '影片排序');
@@ -4394,6 +4511,7 @@ try {
   else if (process.argv.includes('--quark-tail-only')) { for (const verify of [verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyNativeFullscreenControls, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
   else if (process.argv.includes('--quark-subtitles-only')) { await verifyQuarkSubtitles(); await verifyAutomaticQuarkSubtitles(); }
   else if (process.argv.includes('--playback-fixes-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyQuarkSubtitles, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
+  else if (process.argv.includes('--playback-settings-only')) { await verifyPlaybackSettings(); await verifyCompactSettings(); }
   else if (process.argv.includes('--tv-quark-only')) await verifyTvQuarkSelection();
   else if (process.argv.includes('--tv-only')) { await verifyTvRemote(); await verifyFullFilmTimeline(); await verifyCompatibilityPauseRelease(); }
   else {
@@ -5377,6 +5495,7 @@ try {
   await verifyQuarkPendingSearch();
   await verifyQuarkTelegramSearch();
   await verifyQuarkChoices();
+  await verifyPlaybackSettings();
   await verifyCompactSettings();
   await verifyLowLoadLive();
 

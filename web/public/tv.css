@@ -101,6 +101,28 @@ html[data-tv="true"] .tv-quark-option:focus { color:#071617; background:var(--ac
 @media(max-height:650px) { .tv-quark-episodes .tv-quark-list { max-height:296px; } }
 @media(max-height:460px) { .tv-quark-episodes .tv-quark-list { max-height:178px; } }
 .tv-quark-picker p { text-align:center; font-size:16px; font-size:clamp(16px,1.15vw,24px); color:#c2cede; margin:2vh 0 0; }
+.tv-choice-dialog section { max-width:620px; }
+.playback-fields,.playback-target,.playback-field,.playback-actions { display:grid; grid-gap:12px; align-items:center; }
+.playback-fields { grid-template-columns:repeat(2,minmax(0,1fr)); grid-column-gap:24px; }
+.playback-target,.playback-field { grid-template-columns:auto minmax(0,1fr); font-size:14px; color:var(--text); }
+.playback-fields input,.playback-fields select,.playback-target select { padding:8px 12px; }
+.playback-fields input[type=checkbox] { width:21px; height:21px; accent-color:var(--accent); }
+.playback-actions { grid-template-columns:auto auto 1fr; margin-top:16px; }
+.playback-actions small { grid-column:1 / -1; }
+html[data-tv="true"] .playback-target,html[data-tv="true"] .playback-field { font-size:18px; }
+html[data-tv="true"] .playback-fields input[type=checkbox] { width:30px; height:30px; min-height:30px; }
+@media(max-width:640px) { .playback-fields { grid-template-columns:minmax(0,1fr); } .playback-actions { grid-template-columns:auto auto; } }
+.tv-number-dialog section { text-align:center; }
+.tv-number-dialog output { display:block; font-size:42px; margin:14px auto; color:var(--accent); font-variant-numeric:tabular-nums; }
+.tv-number-dialog .button { margin:24px 12px 4px; min-width:112px; }
+html[data-tv="true"] select:focus,html[data-tv="true"] .player-film-controls .player-toolbar select:focus {
+  outline:3px solid #fff; outline-offset:2px; background:var(--accent); color:#071617;
+}
+html[data-tv="true"] .library-page .card-delete:focus { background:#942e3a; color:white; outline-color:white; }
+html[data-tv="true"] .library-page .card-delete:focus::before {
+  position:absolute; right:100%; margin-right:6px; content:'移除'; padding:4px 10px; white-space:nowrap;
+  background:#942e3a; color:white; font-size:18px; border-radius:6px;
+}
 @media(max-width:850px) {
   html[data-tv="true"] .quark-choices { grid-template-columns:minmax(0,1fr); }
   .tv-quark-picker section { width:90vw; }

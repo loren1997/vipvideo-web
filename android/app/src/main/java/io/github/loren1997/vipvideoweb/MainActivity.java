@@ -85,6 +85,14 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         preferences = getSharedPreferences("server-addresses", MODE_PRIVATE);
+        if (!preferences.contains("lan")) {
+            try (InputStream profile = getAssets().open("vipvideo-home.txt")) {
+                String home = EndpointPolicy.packagedHome(profile);
+                if (!home.isEmpty()) preferences.edit().putString("lan", home).apply();
+            } catch (java.io.IOException absent) {
+                // Public builds start at the address editor.
+            }
+        }
         haquProjector = hasProjectorProfile();
         television = haquProjector || isTelevision();
         if (television) setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
@@ -242,10 +250,10 @@ public final class MainActivity extends Activity {
                 error.setText(problem.getMessage()); error.setVisibility(View.VISIBLE); field.requestFocus();
             }
         });
-        Button keypad = null;
-        if (haquProjector) {
-            keypad = button("用遥控器输入 IP", () -> RemoteAddressPad.show(this, lan, save));
+        if (television) {
+            Button keypad = button("用遥控器输入 IP", () -> RemoteAddressPad.show(this, lan, save));
             column.addView(keypad);
+            keypad.requestFocus();
         }
         column.addView(save);
         if (television && external.length() == 0) {
@@ -262,8 +270,6 @@ public final class MainActivity extends Activity {
             TextView.OnEditorActionListener done = (field, action, event) ->
                     action == EditorInfo.IME_ACTION_DONE && save.requestFocus();
             lan.setOnEditorActionListener(done); external.setOnEditorActionListener(done);
-            if (keypad != null) keypad.requestFocus();
-            else lan.requestFocus();
         } else column.addView(text("每次连接先检查局域网；不可用时再检查外网。手机和电视使用同一个家庭密码。", 15));
     }
 
@@ -615,11 +621,19 @@ public final class MainActivity extends Activity {
         // A TV WebView can also dispatch BrowserBack into JavaScript. Keep one
         // owner for each remote key so one press never consumes two levels.
         int key = event.getKeyCode();
-        if (television && browserShown() && (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_MENU)) {
+        if (!television || !browserShown()) return super.dispatchKeyEvent(event);
+        if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_BUTTON_B || key == KeyEvent.KEYCODE_MENU) {
             if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
                 if (key == KeyEvent.KEYCODE_MENU) showAddressMenu(); else onBackPressed();
             }
             return true;
+        }
+        // Some TV WebViews consume the D-pad center as a native click before
+        // the page can handle it. Keep the real press/release and user gesture.
+        if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_BUTTON_A) {
+            event = new KeyEvent(event.getDownTime(), event.getEventTime(), event.getAction(),
+                    KeyEvent.KEYCODE_ENTER, event.getRepeatCount(), event.getMetaState(), event.getDeviceId(),
+                    event.getScanCode(), event.getFlags(), event.getSource());
         }
         return super.dispatchKeyEvent(event);
     }

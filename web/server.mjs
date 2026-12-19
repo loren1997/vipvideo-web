@@ -78,6 +78,15 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   if (typeof password !== 'string' || password.length < 8 || password.length > 1024) throw new Error('APP_PASSWORD 必须设置，且长度为 8–1024 个字符');
   const initial = validateConfig(initialConfig);
   const store = createStore(dataDir, initial);
+  // Keep the shared default out of the 500-film eviction queue. Older NAS
+  // releases stored it as a regular film with this reserved key.
+  const householdKey = '@vipvideo/household';
+  function readPlayerPreferences(key) {
+    const film = key !== householdKey && store.get('player-preferences', key);
+    if (film && !film.followDefaults) return { danmakuRows: 1, ...film };
+    const defaults = store.get('player-defaults', householdKey) ?? store.get('player-preferences', householdKey);
+    return validatePlayerPreferences({ ...defaults, key, skipAds: film?.skipAds ?? false, adRanges: film?.adRanges ?? [] });
+  }
   if (!store.meta('builtin-sources-v1')) {
     const current = store.config();
     if (!current.sources.length && initial.sources.length) store.setConfig({ ...current, sources: initial.sources });
@@ -532,15 +541,26 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         }
         if (path === '/api/player/preferences' && method === 'GET') {
           const key = text(url.searchParams.get('key'), '影片标识', 8192);
-          return json(res, 200, { danmakuRows: 1, ...(store.get('player-preferences', key) ?? validatePlayerPreferences({ key })) });
+          const value = readPlayerPreferences(key);
+          if (url.searchParams.has('scope')) value.scope = key === householdKey ? 'household' : value.updated ? 'film' : 'inherited';
+          return json(res, 200, value);
         }
         if (path === '/api/player/preferences' && method === 'PUT') {
           const input = await readBody(req);
-          const old = store.get('player-preferences', text(input?.key, '影片标识', 8192));
-          return json(res, 200, store.save('player-preferences', validatePlayerPreferences({ ...input,
+          const key = text(input?.key, '影片标识', 8192);
+          const old = store.get('player-preferences', key);
+          const row = validatePlayerPreferences({ ...input,
             danmakuRows: input.danmakuRows === undefined ? old?.danmakuRows : input.danmakuRows,
             skipAds: input.skipAds === undefined ? old?.skipAds : input.skipAds,
-            adRanges: input.adRanges === undefined ? old?.adRanges : input.adRanges })));
+            adRanges: input.adRanges === undefined ? old?.adRanges : input.adRanges });
+          if (key === householdKey) return json(res, 200, store.save('player-defaults', { ...row, skipAds: false, adRanges: [] }));
+          // A per-file ad marker must never pin the current household defaults to this film.
+          if (input.adsOnly === true || input.followDefaults === true) {
+            const base = input.followDefaults === true || !old ? { key, followDefaults: true } : old;
+            store.save('player-preferences', { ...base, skipAds: row.skipAds, adRanges: row.adRanges });
+            return json(res, 200, readPlayerPreferences(key));
+          }
+          return json(res, 200, store.save('player-preferences', row));
         }
         if (path === '/api/ads' && method === 'GET') {
           const snapshot = store.config();
