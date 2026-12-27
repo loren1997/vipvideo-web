@@ -227,6 +227,7 @@ export function createCatalog({ request = networkRequest } = {}) {
   const searchCache = new Map();
   const detailCache = new Map();
   let configSignature, typeSignature;
+  let availableIds = new Set();
   const browseAttempts = new Map();
   let recentBrowseSuccess;
   let active = 0;
@@ -257,10 +258,15 @@ export function createCatalog({ request = networkRequest } = {}) {
     catch (error) { if (cache.get(key) === entry) cache.delete(key); throw error; }
   }
   function signature(config) {
-    const sources = JSON.stringify(config.sources.map(source => [source.id, source.api, source.name, source.enabled]));
+    // A health check may restore sources one at a time. Only real configuration
+    // changes and loss of access invalidate work already in progress.
+    const sources = JSON.stringify((config.configuredSources ?? config.sources).map(source => [source.id, source.api, source.name, source.enabled]));
+    const ids = new Set(config.sources.filter(source => source.enabled !== false).map(source => source.id));
+    const removed = [...availableIds].some(id => !ids.has(id));
+    availableIds = ids;
     const value = JSON.stringify([config.showAdult === true, sources]);
-    if (sources !== typeSignature) { typeCache.clear(); typeSignature = sources; }
-    if (value !== configSignature) { browseCache.clear(); searchCache.clear(); browseAttempts.clear(); recentBrowseSuccess = undefined; configSignature = value; }
+    if (removed || sources !== typeSignature) { typeCache.clear(); typeSignature = sources; }
+    if (removed || value !== configSignature) { browseCache.clear(); searchCache.clear(); browseAttempts.clear(); recentBrowseSuccess = undefined; configSignature = value; }
     return value;
   }
   async function batch(cache, key, ttl, sources, load, format, progressive, resume = false) {
@@ -271,12 +277,23 @@ export function createCatalog({ request = networkRequest } = {}) {
         if (!oldest) throw failure('正在加载的请求过多，请稍后重试', 503);
         cache.delete(oldest[0]);
       }
-      entry = { results: new Array(sources.length), done: false };
+      entry = { sources, results: new Array(sources.length), done: false };
       cache.set(key, entry);
+    } else if (entry.done && sources.length > entry.sources.length) {
+      // Workers write by index. Only remap after completion, since a restored
+      // source may precede every running worker in the configured order.
+      const positions = new Map(entry.sources.map((source, i) => [source.id, i]));
+      entry.results = sources.map(source => entry.results[positions.get(source.id)]);
+      if (entry.attempts) entry.attempts = sources.map(source => entry.attempts[positions.get(source.id)] ?? 0);
+      entry.sources = sources;
+      entry.snapshot = undefined;
+      entry.promise = undefined;
     }
+    const restored = sources.length > entry.sources.length ? sources.filter(source => !entry.sources.some(row => row.id === source.id)) : [];
+    sources = entry.sources;
     if (!entry.promise || (resume && entry.done && entry.results.some(result => result.deferred))) {
       const isBrowse = cache === browseCache;
-      const indices = sources.map((_, i) => i).filter(i => !entry.results[i] || entry.results[i].deferred);
+      const indices = sources.map((_, i) => i).filter(i => !entry.results[i] || resume && entry.results[i].deferred);
       const controller = isBrowse ? new AbortController() : null;
       const signal = controller?.signal;
       let timer;
@@ -318,8 +335,9 @@ export function createCatalog({ request = networkRequest } = {}) {
     const result = format(entry.results.filter(Boolean), entry);
     if (cache === browseCache) result.deferredSources = entry.results.filter(row => row?.deferred).map(row => ({ source: row.source.id, name: row.source.name }));
     if (progressive) {
-      result.complete = entry.done;
+      result.complete = entry.done && !restored.length;
       result.pendingSources = entry.done ? [] : sources.filter((_, index) => !entry.results[index] || entry.results[index].deferred).map(source => ({ source: source.id, name: source.name }));
+      for (const { id, name } of restored) result.pendingSources.push({ source: id, name });
     } else if (result.failedSources.length && !result.deferredSources?.length && cache.get(key) === entry) cache.delete(key);
     return structuredClone(result);
   }

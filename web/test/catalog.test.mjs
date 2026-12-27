@@ -162,6 +162,46 @@ test('oversized source taxonomy fails closed instead of scheduling unbounded chi
   assert.deepEqual(result.groups, []); assert.match(result.failedSources[0].error, /安全上限/); assert.equal(calls, 1);
 });
 
+test('progressive lists retain in-flight results as quarantined sources return, dropping removed sources immediately', async () => {
+  for (const mode of ['browse', 'search']) {
+    const [a, b] = config.sources;
+    const c = { ...a, id: 'c', api: 'https://c.example/api.php' };
+    const configuredSources = [a, b, c];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const calls = [];
+    const catalog = createCatalog({ request: async url => {
+      if (url.searchParams.get('ac') === 'list') return response([], { class: [{ type_id: 1, type_name: '电影' }] });
+      calls.push(url.hostname);
+      if (url.hostname === 'c.example') await gate;
+      return response([video(1, url.hostname, '2026', { type_name: '电影' })], { pagecount: 1 });
+    } });
+    const read = sources => {
+      const state = { sources, configuredSources };
+      return mode === 'browse' ? catalog.browse(state, { progressive: true }) : catalog.search(state, '影片', { progressive: true });
+    };
+    const initial = await read([b, c]);
+    assert.equal(initial.complete, false);
+    assert.deepEqual(initial.groups.map(row => row.title), ['b.example']);
+    const next = await read(configuredSources);
+    assert.equal(next.complete, false);
+    assert.deepEqual(next.groups.map(row => row.title), ['b.example']);
+    assert.deepEqual(next.pendingSources.map(row => row.source).sort(), ['a', 'c']);
+    release();
+    let done;
+    for (let i = 0; i < 4; i++) {
+      await new Promise(setImmediate);
+      done = await read(configuredSources);
+      if (done.complete) break;
+    }
+    assert.equal(done.complete, true);
+    assert.deepEqual(done.groups.map(row => row.title), ['a.example', 'b.example', 'c.example']);
+    assert.deepEqual(calls.sort(), ['a.example', 'b.example', 'c.example']);
+    const reduced = await read([b]);
+    assert.deepEqual(reduced.groups.map(row => row.title), ['b.example']);
+  }
+});
+
 test('progressive browse displays a ready source while a slow source continues, sharing the same work', async () => {
   let release, calls = 0;
   const slow = new Promise(resolve => { release = resolve; });

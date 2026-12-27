@@ -101,6 +101,10 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const playabilityService = playability ?? createPlayability({ request: homeRequest });
   const sourceService = maintenance ?? createSourceMaintenance({ store, catalog, request: homeRequest, initialSources: initial.sources, logger, playability: playabilityService });
   const availableConfig = snapshot => sourceService.availableConfig?.(snapshot) ?? snapshot;
+  function listingConfig(snapshot) {
+    const current = availableConfig(snapshot);
+    return current.sources.length === snapshot.sources.length ? current : { ...current, configuredSources: snapshot.sources };
+  }
   function reportOutage(result, snapshot, current, progressive) {
     if (current.sources.some(source => source.enabled !== false)) return;
     const blocked = sourceService.quarantine?.(snapshot);
@@ -596,7 +600,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         if (path === '/api/browse' && method === 'GET') {
           const category = url.searchParams.get('category') ?? 'movie';
           const snapshot = store.config();
-          const current = availableConfig(snapshot);
+          const current = listingConfig(snapshot);
           const selected = url.searchParams.get('source') ?? undefined;
           const isolatedSelection = selected && !current.sources.some(s => s.enabled !== false) &&
             snapshot.sources.some(s => s.id === selected && s.enabled !== false);
@@ -617,7 +621,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const q = url.searchParams.get('q')?.trim();
           if (!q || q.length > 100) throw badRequest('请输入 1–100 字的搜索内容');
           const snapshot = store.config();
-          const current = availableConfig(snapshot);
+          const current = listingConfig(snapshot);
           const result = await catalog.search(current, q, url.searchParams.get('progressive') === '1' ? { progressive: true } : {});
           reportOutage(result, snapshot, current, url.searchParams.get('progressive') === '1');
           if (JSON.stringify(snapshot.sources) !== JSON.stringify(store.config().sources)) throw Object.assign(new Error('影视源已修改，请重新搜索'), { status: 409 });
