@@ -855,6 +855,31 @@ async function running(t, options = {}) {
   return { app, call, login, dataDir, base };
 }
 
+test('all isolated sources report the outage in browse and search, preserving category and source access checks', async t => {
+  const source = { id: 'demo', name: '演示', api: 'https://demo.example/api', enabled: true };
+  const disabled = { ...source, enabled: false, id: 'off' };
+  const initialConfig = { ...empty, sources: [source, disabled] };
+  let recovering = true;
+  const maintenance = {
+    availableConfig: config => ({ ...config, sources: [disabled] }),
+    quarantine: () => ({ recovering, failedSources: [{ source: 'demo', name: '演示', error: 'DNS 解析失败' }] }),
+  };
+  const { call, login } = await running(t, { initialConfig, maintenance, catalog: undefined, discovery: {} });
+  const cookie = await login();
+  for (const path of ['/api/browse?category=movie', '/api/browse?category=tv&source=demo', '/api/search?q=test']) {
+    const data = await (await call(path + '&progressive=1', undefined, cookie)).json();
+    assert.equal(data.allSourcesQuarantined, true);
+    assert.equal(data.failedSources[0].error, 'DNS 解析失败');
+    assert.equal(data.complete, false);
+  }
+  recovering = false;
+  const done = await (await call('/api/browse?category=movie&progressive=1', undefined, cookie)).json();
+  assert.equal(done.complete, true);
+  assert.equal(done.allSourcesQuarantined, true);
+  assert.equal((await call('/api/browse?category=adult', undefined, cookie)).status, 403);
+  assert.equal((await call('/api/browse?source=off', undefined, cookie)).status, 400);
+});
+
 test('authentication protects all data and proxy endpoints; logout revokes cookie', async (t) => {
   const { call, login } = await running(t);
   for (const path of ['/api/config', '/api/config/presets', '/api/browse?category=movie', '/api/search?q=film', '/api/detail?source=demo&id=1', '/api/state', '/api/media?token=anything']) {

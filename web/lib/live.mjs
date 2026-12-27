@@ -12,6 +12,7 @@ const PLAYLIST_BYTES = 24 * 1024 * 1024;
 const HEALTH_LIMIT = 40_000;
 const HEALTH_AGE = 6 * 60 * 60_000;
 const PROBE_INTERVAL = 5000;
+const MANUAL_RETRY_INTERVAL = 15_000;
 const BUILTIN_URL = 'https://raw.githubusercontent.com/loren1997/vipvideo-web/main/web/live-presets.m3u';
 const adultChannel = /成人|情色|伦理|三级|限制级|\badult\b|\bxxx\b/i;
 
@@ -104,6 +105,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
   const lowBackground = backgroundMode === 'low';
   const probeInterval = lowBackground ? 60_000 : PROBE_INTERVAL;
   let cache, probeJob, timer, started = false, stopping = false;
+  let retryAfter = 0;
   let loading = 0; const loadWaiting = [];
   let health = { sources: {}, streams: {}, cursor: 0, lastProbe: 0 };
   const playlists = new Map();
@@ -325,11 +327,20 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       if (stopping) return;
       if (probeJob) return probeJob;
       probeJob = (async () => {
-        const visible = await service.list(config), signature = JSON.stringify((config.liveSources || []).filter(source => source.enabled !== false));
+        const signature = JSON.stringify((config.liveSources || []).filter(source => source.enabled !== false));
+        const previous = cache?.signature === signature ? cache.result : undefined;
+        let visible = await service.list(config);
+        // A manual refresh on an empty verified list can retry a cached outage.
+        // Don't download a failed playlist twice on the first cold request.
+        const recover = !background && now() >= retryAfter && !visible.channels.some(channel => channel.preferredLine !== undefined);
+        if (recover && previous?.failedSources.length && cache?.result === previous) {
+          retryAfter = now() + MANUAL_RETRY_INTERVAL;
+          visible = await service.list(config, { refresh: true });
+        }
         const result = cache?.signature === signature && cache.result ? cache.result : visible;
         const channels = fairChannels(result.channels), urls = [...new Set(channels.flatMap(channel => channel.streams.map(stream => stream.url)))];
         const unchanged = () => !stopping && (!store?.config || signature === JSON.stringify((store.config().liveSources || []).filter(source => source.enabled !== false)));
-        const sample = [], selected = new Set(), pools = { normal: [], rescue: [], upgrade: [] };
+        const sample = [], selected = new Set(), pools = { normal: [], rescue: [], upgrade: [], retry: [] };
         for (let walked = 0; walked < channels.length; walked++) {
           const index = (health.cursor + walked) % channels.length, channel = channels[index];
           const fresh = stream => { const record = health.streams[stream.url]; return record && record.checkedAt <= now() && now() - record.checkedAt < HEALTH_AGE; };
@@ -337,7 +348,13 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
           const unknown = channel.streams.find(stream => !health.streams[stream.url]) || channel.streams.find(stream => !fresh(stream));
           const due = channel.streams.find(stream => { const record = health.streams[stream.url]; return !record || record.checkedAt > now() || now() - record.checkedAt >= (record.status === 'ok' ? 30 * 60_000 : 10 * 60_000); });
           const candidate = unknown || due;
-          if (!candidate) continue;
+          if (!candidate) {
+            if (recover && !healthy && channel.streams.length) {
+              const oldest = channel.streams.reduce((a, b) => health.streams[a.url].checkedAt <= health.streams[b.url].checkedAt ? a : b);
+              pools.retry.push({ url: oldest.url, index });
+            }
+            continue;
+          }
           const attempted = channel.streams.some(stream => !!health.streams[stream.url]);
           const pool = !healthy && unknown && attempted ? 'rescue' : healthy && unknown ? 'upgrade' : 'normal';
           pools[pool].push({ url: candidate.url, index });
@@ -345,6 +362,8 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         let nextCursor = health.cursor;
         const lowProbe = lowBackground && background, limit = lowProbe ? 5 : 20;
         const take = (pool, quota) => { while (pools[pool].length && quota-- > 0 && sample.length < limit) { const candidate = pools[pool].shift(); if (selected.has(candidate.url)) { quota++; continue; } selected.add(candidate.url); sample.push(candidate.url); if (pool === 'normal' || !pools.normal.length) nextCursor = candidate.index + 1; } };
+        take('retry', 5);
+        if (sample.length) retryAfter = now() + MANUAL_RETRY_INTERVAL;
         take('rescue', lowProbe ? 1 : 6); take('normal', lowProbe ? 3 : 12); take('upgrade', lowProbe ? 1 : 4);
         take('normal', 20); take('rescue', 20); take('upgrade', 20);
         if (!sample.length) return service.status(config);
@@ -355,7 +374,8 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
             await takeSlot();
             try {
               if (!unchanged() || health.streams[url] !== before) continue;
-              const result = await playability.check({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' });
+              const result = await playability.check({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' },
+                { retryFailed: recover && before?.status === 'error' });
               if (!unchanged() || health.streams[url] !== before) continue;
               const playable = result.playable && result.live !== false;
               health.streams[url] = { status: playable ? 'ok' : 'error', checkedAt: result.checkedAt ?? now(), latencyMs: Math.max(0, now() - began),

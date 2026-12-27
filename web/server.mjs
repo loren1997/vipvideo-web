@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStore } from './lib/store.mjs';
 import { validateConfig, importConfig, validateRecord, validatePlayerPreferences, text, badRequest } from './lib/config.mjs';
 import { createCatalog } from './lib/catalog.mjs';
+import { requestHomeSource } from './lib/network.mjs';
 import { createMedia } from './lib/media.mjs';
 import { createSourceMaintenance } from './lib/source-maintenance.mjs';
 import { createLive } from './lib/live.mjs';
@@ -72,7 +73,7 @@ function quarkTitleId(value) {
 }
 
 export function createApp({ password = process.env.APP_PASSWORD, dataDir = process.env.DATA_DIR ?? resolve(root, 'data'),
-  catalog = createCatalog(), media = createMedia(), initialConfig = defaults, cookieSecure = process.env.COOKIE_SECURE === 'true',
+  homeRequest = requestHomeSource, catalog = createCatalog({ request: homeRequest }), media = createMedia({ request: homeRequest }), initialConfig = defaults, cookieSecure = process.env.COOKIE_SECURE === 'true',
   logger = console, maintenance, live, ratings, danmaku, playability, discovery, transcoder, adMarkers, quark, quarkMedia, quarkSearchPool, quarkCatalog, quarkPosters,
   netflixCatalog, tmdbToken = process.env.TMDB_API_READ_TOKEN, qasTelegramSearch = createQuarkQasTelegramSearch() } = {}) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 1024) throw new Error('APP_PASSWORD 必须设置，且长度为 8–1024 个字符');
@@ -97,12 +98,20 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
     store.setConfig(validateConfig({ ...current, subscriptions: current.subscriptions ?? initial.subscriptions, liveSources: current.liveSources ?? initial.liveSources }));
     store.setMeta('source-services-v1', '1');
   }
-  const playabilityService = playability ?? createPlayability();
-  const sourceService = maintenance ?? createSourceMaintenance({ store, catalog, initialSources: initial.sources, logger, playability: playabilityService });
+  const playabilityService = playability ?? createPlayability({ request: homeRequest });
+  const sourceService = maintenance ?? createSourceMaintenance({ store, catalog, request: homeRequest, initialSources: initial.sources, logger, playability: playabilityService });
   const availableConfig = snapshot => sourceService.availableConfig?.(snapshot) ?? snapshot;
+  function reportOutage(result, snapshot, current, progressive) {
+    if (current.sources.some(source => source.enabled !== false)) return;
+    const blocked = sourceService.quarantine?.(snapshot);
+    if (!blocked) return;
+    result.allSourcesQuarantined = true;
+    result.failedSources = blocked.failedSources;
+    if (progressive && blocked.recovering) result.complete = false;
+  }
   const adService = adMarkers ?? createAdMarkers();
-  const discoveryService = discovery ?? createSourceDiscovery({ store, maintenance: sourceService, playability: playabilityService, logger });
-  const liveService = live ?? createLive({ store, logger, playability: playabilityService });
+  const discoveryService = discovery ?? createSourceDiscovery({ store, request: homeRequest, maintenance: sourceService, playability: playabilityService, logger });
+  const liveService = live ?? createLive({ store, request: homeRequest, logger, playability: playabilityService });
   const ratingService = ratings ?? createRatings({ store });
   const danmakuService = danmaku ?? createDanmaku({ store });
   const transcodeService = transcoder ?? createTranscoder({ media, logger });
@@ -587,23 +596,30 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         if (path === '/api/browse' && method === 'GET') {
           const category = url.searchParams.get('category') ?? 'movie';
           const snapshot = store.config();
-          const result = await catalog.browse(availableConfig(snapshot), {
+          const current = availableConfig(snapshot);
+          const selected = url.searchParams.get('source') ?? undefined;
+          const isolatedSelection = selected && !current.sources.some(s => s.enabled !== false) &&
+            snapshot.sources.some(s => s.id === selected && s.enabled !== false);
+          const result = await catalog.browse(current, {
             category,
             page: url.searchParams.get('page') ?? '1',
-            source: url.searchParams.get('source') ?? undefined,
+            source: isolatedSelection ? undefined : selected,
             ...(url.searchParams.get('resume') === '1' ? { resume: true } : {}),
             ...Object.fromEntries(['genre', 'year', 'country', 'platform', 'sort'].filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)])),
             ...(url.searchParams.get('progressive') === '1' ? { progressive: true } : {}),
           });
           ensureVisible(category);
           if (JSON.stringify(snapshot.sources) !== JSON.stringify(store.config().sources)) throw Object.assign(new Error('影视源已修改，请刷新列表'), { status: 409 });
+          reportOutage(result, snapshot, current, url.searchParams.get('progressive') === '1');
           return json(res, 200, result);
         }
         if (path === '/api/search' && method === 'GET') {
           const q = url.searchParams.get('q')?.trim();
           if (!q || q.length > 100) throw badRequest('请输入 1–100 字的搜索内容');
           const snapshot = store.config();
-          const result = await catalog.search(availableConfig(snapshot), q, url.searchParams.get('progressive') === '1' ? { progressive: true } : {});
+          const current = availableConfig(snapshot);
+          const result = await catalog.search(current, q, url.searchParams.get('progressive') === '1' ? { progressive: true } : {});
+          reportOutage(result, snapshot, current, url.searchParams.get('progressive') === '1');
           if (JSON.stringify(snapshot.sources) !== JSON.stringify(store.config().sources)) throw Object.assign(new Error('影视源已修改，请重新搜索'), { status: 409 });
           if (store.config().showAdult !== true) {
             result.groups = result.groups.flatMap(group => {

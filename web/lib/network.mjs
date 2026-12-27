@@ -303,14 +303,13 @@ function createPublicDnsRequest(allowFallback, { lookup = dnsLookup, dohRequest 
   }
 
   return createRequest({ httpRequest, httpsRequest, async lookup(hostname, options, context) {
-    const known = allowFallback(hostname, context);
     let records;
     try { records = await lookup(hostname, options); }
     catch (error) {
-      if (!known || !EMPTY_DNS_ERRORS.has(error.code)) throw error;
+      if (!EMPTY_DNS_ERRORS.has(error.code) || !allowFallback(hostname, context, [])) throw error;
       records = [];
     }
-    if (!known || records.some(record => isPublicAddress(record.address))) return records;
+    if (records.some(record => isPublicAddress(record.address)) || !allowFallback(hostname, context, records)) return records;
     const publicRecords = await resolvePublic(hostname, context);
     if (publicRecords.length) return publicRecords;
     throw Object.assign(failure('域名未能通过系统或备用 DNS 解析到公网地址', 403), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE', stage: 'dns', transportStage: 'dns' });
@@ -322,6 +321,24 @@ export function createCatalogSourceRequest(options) {
 }
 
 export const requestCatalogSource = createCatalogSourceRequest();
+
+// Only the read-only library transport can recover proxy-generated Fake-IP
+// answers. Never forward a local name, a private answer or a redirected host.
+export function createHomeSourceRequest(options) {
+  const read = createPublicDnsRequest((host, { origin, verifiedDnsOrigins }, records) =>
+    verifiedDnsOrigins?.has(origin) &&
+    /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/i.test(host) &&
+    !/\.(?:arpa|home|local|localhost|lan|internal|localdomain|corp|test|invalid|example|onion)$/i.test(host) &&
+    records.length > 0 && records.every(({ address }) => isIP(address) === 4 && /^198\.(?:18|19)\./.test(address)),
+  options, { retryDns: true });
+  return (value, settings = {}) => {
+    const url = validateUrl(value);
+    const eligible = ['GET', 'HEAD'].includes(settings.method ?? 'GET') && settings.body === undefined;
+    return read(url.href, { ...settings, addressFallback: eligible, verifiedDnsOrigins: eligible ? new Set([url.origin]) : undefined });
+  };
+}
+
+export const requestHomeSource = createHomeSourceRequest();
 
 export function createQuarkSearchSourceRequest(options) {
   return createPublicDnsRequest((hostname, { standardHttps }) => standardHttps && QUARK_SEARCH_HOSTS.has(hostname), options, { retryDns: true });

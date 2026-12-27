@@ -193,6 +193,23 @@ test('positive and negative caches expire independently and cap at 500 entries',
   const before = calls; await service.check(good); assert.equal(calls, before + 1);
 });
 
+test('live retries bypass only failed or ended results and keep concurrent checks coalesced', async () => {
+  let calls = 0;
+  const service = createPlayability({ request: async url => {
+    if (!url.endsWith('.m3u8')) return response(ts, 200, { 'content-type': 'video/mp2t' });
+    if (++calls === 1) return response('offline', 503);
+    return response(calls === 2 ? manifest('part.ts') : '#EXTM3U\n#EXTINF:10,\npart.ts\n');
+  } });
+  const retry = () => service.check(episode('https://cdn.example/live.m3u8'), { retryFailed: true });
+  assert.equal((await retry()).playable, false);
+  assert.equal((await service.check(episode('https://cdn.example/live.m3u8'))).playable, false);
+  const ended = await Promise.all([retry(), retry()]);
+  assert.equal(calls, 2); assert.ok(ended.every(result => result.playable && result.live === false));
+  assert.equal((await retry()).live, true);
+  assert.equal((await retry()).live, true);
+  assert.equal(calls, 3);
+});
+
 test('actual decoder reports override cached and in-flight successes, then can recover', async () => {
   let release, calls = 0;
   const service = createPlayability({ request: () => { calls++; return new Promise(resolve => { release = resolve; }); } });

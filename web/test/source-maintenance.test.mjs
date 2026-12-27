@@ -28,6 +28,32 @@ function memoryStore(initial) {
   };
 }
 
+test('startup rechecks a complete DNS outage without enabling disabled, unverified or unrelated failed sources', async () => {
+  const sources = [source('dns'), source('down'), source('off', { enabled: false })];
+  const store = memoryStore(config({ sources }));
+  const saved = sources.map(item => [item.id, {
+    api: item.api, status: 'quarantined', retryAt: Date.now() + 3600000, failures: 4,
+    error: item.id === 'down' ? '请求返回 HTTP 503' : '不允许访问内网或保留地址',
+  }]);
+  store.setMeta('source-maintenance-v1', JSON.stringify({ lastProbe: Date.now(), sources: Object.fromEntries(saved) }));
+  const calls = [];
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  const service = createSourceMaintenance({ store, backgroundMode: 'low', request: async url => { calls.push(url.hostname); return pending; } });
+  service.start();
+  await flush();
+  assert.deepEqual(calls, ['dns.example']);
+  assert.equal(service.availableConfig().sources.length, 0);
+  assert.equal(service.quarantine(store.config()).recovering, true);
+  assert.deepEqual(service.quarantine(store.config()).failedSources.map(row => row.source), ['dns', 'down']);
+  resolve(response({ list: [] }));
+  await service.probe({ force: false });
+  assert.deepEqual(service.availableConfig().sources, [sources[0]]);
+  assert.equal(service.quarantine(store.config()), null);
+  assert.deepEqual(store.config().sources, sources);
+  await service.stop();
+});
+
 test('quarantines only persistent failures, preserves configuration and recovers automatically', async () => {
   let clock = 1_000_000, failed = true, requests = 0;
   const initial = config({ sources: [source('a')] }), store = memoryStore(initial);

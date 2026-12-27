@@ -11,6 +11,75 @@ import { DatabaseSync } from 'node:sqlite';
 const source = { id: 'one', name: '公开电视源', url: 'https://tv.example/channels/list.m3u', enabled: true };
 const response = (body, statusCode = 200) => Object.assign(Readable.from([body]), { statusCode, headers: {}, finalUrl: source.url });
 
+test('manual probe recovers an empty verified list through both playlist and playback failure caches', async () => {
+  const config = { liveSources: [source] };
+  let time = 1000, lists = 0, checks = 0;
+  const live = createLive({ now: () => time, request: async url => {
+    if (String(url) === source.url) {
+      if (++lists === 1) return response('offline', 503);
+      return response('#EXTM3U\n#EXTINF:-1,恢复测试\nhttps://tv.example/live.mp4');
+    }
+    if (++checks === 1) return response('offline', 503);
+    return Object.assign(response(''), { headers: { 'content-type': 'video/mp4', 'content-length': '100000' } });
+  } });
+  try {
+    await live.probe(config, { background: true });
+    assert.equal((await live.list(config)).channels.length, 0);
+    assert.equal(lists, 1);
+    time += 5000;
+    await Promise.all([live.probe(config), live.probe(config)]);
+    assert.equal((await live.list(config)).channels[0].streams[0].status, 'error');
+    assert.equal(lists, 2); assert.equal(checks, 1);
+    for (let index = 0; index < 3; index++) await live.probe(config);
+    assert.equal(checks, 1);
+    time += 15_000;
+    await live.probe(config, { background: true });
+    assert.equal(checks, 1);
+    await live.probe(config);
+    assert.equal((await live.list(config)).channels[0].streams[0].status, 'ok');
+    assert.equal(lists, 2); assert.equal(checks, 2);
+  } finally { await live.stop(); }
+});
+
+test('empty failed playlists are retried once on demand and repeated clicks cannot cause a refresh loop', async () => {
+  const config = { liveSources: [source] };
+  let time = 1000, calls = 0;
+  const live = createLive({ now: () => time, request: async () => { calls++; return response('offline', 503); } });
+  try {
+    await live.probe(config);
+    assert.equal(calls, 1);
+    await Promise.all([live.probe(config), live.probe(config)]);
+    time += 14_999;
+    await live.probe(config);
+    assert.equal(calls, 2);
+    time++;
+    await live.probe(config, { background: true }); assert.equal(calls, 2);
+    await live.probe(config); assert.equal(calls, 3);
+  } finally { await live.stop(); }
+});
+
+test('manual recovery rotates five failed channels, throttles repeated retries and stops after any channel is verified', async () => {
+  const config = { liveSources: [source] }, checked = [];
+  let time = 1000, restored = false;
+  const live = createLive({ now: () => time, backgroundMode: 'low', request: async () => response(playlist(12)),
+    playability: { async check({ url }, options) { checked.push({ url, retry: options.retryFailed }); return { playable: restored, checkedAt: time }; } },
+  });
+  try {
+    await live.probe(config);
+    assert.equal(checked.length, 12);
+    time += 5000;
+    await live.probe(config);
+    assert.equal(checked.length, 17); assert.ok(checked.slice(12).every(row => row.retry));
+    time += 14_999;
+    await live.probe(config); assert.equal(checked.length, 17);
+    time++; restored = true;
+    await live.probe(config); assert.equal(checked.length, 22);
+    assert.equal(new Set(checked.slice(12).map(row => row.url)).size, 10);
+    time += 15_000;
+    await live.probe(config); assert.equal(checked.length, 22);
+  } finally { await live.stop(); }
+});
+
 test('low background probing limits network work while manual probing keeps its normal budget', async () => {
   const config = { liveSources: [source] }, checked = [];
   let active = 0, peak = 0;

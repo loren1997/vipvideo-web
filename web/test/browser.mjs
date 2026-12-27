@@ -4394,7 +4394,77 @@ try {
     assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '跨过100部的溢出影片不会丢失或重新请求');
   }
 
+  async function verifyCategoryRecovery() {
+    await withCloudFixture(async open => {
+      const source = id => ({ id, name: id, api: 'https://api.example.com/' + id, enabled: true });
+      app.store.setConfig({ ...app.store.config(), sources: [source('first')], showAdult: true, liveSources: [] });
+      const { page: p } = await open({ hash: '#quark', clock: true });
+      await p.locator('.quark-filter-tags').waitFor();
+      const films = { movie, tv: { ...summary, items }, anime, variety, adult };
+      const reads = new Map();
+      let recovering = true;
+      await p.route('**/api/browse?*', route => {
+        const query = new URL(route.request().url()).searchParams;
+        const category = query.get('category'), count = (reads.get(category) || 0) + 1;
+        if (recovering) {
+          recovering = false;
+          return route.fulfill({ json: { category, groups: [], allSourcesQuarantined: true, complete: false } });
+        }
+        reads.set(category, count);
+        const groups = count === 1 ? [] : [count > 2 ? moviePage2 : films[category]];
+        const failedSources = count === 1 && category !== 'anime' ? [{ source: 'first', error: '影视源暂不可用' }] : [];
+        return route.fulfill({ json: { category, page: 1, groups, failedSources, complete: true, hasMore: false,
+          allSourcesQuarantined: count === 1 && category === 'movie' } });
+      });
+      const tab = name => p.locator('.category-tabs').getByRole('button', { name, exact: true });
+      const listing = p.locator('#browse-results');
+      const card = film => listing.getByRole('button', { name: '播放 ' + film.title, exact: true });
+      await p.locator('nav a[href="#home"]').click();
+      await listing.locator('.resource-progress').filter({ hasText: '正在重新检测' }).waitFor();
+      await p.clock.fastForward(1000);
+      await listing.getByText('所有影视源暂不可用', { exact: true }).waitFor();
+      assert.match(await listing.innerText(), /后台正在等待重试.*立即检测影视源/);
+      assert.doesNotMatch(await listing.innerText(), /其他来源不受影响/);
+      for (const [category, label] of Object.entries({ movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺·栏目', adult: '三级' })) {
+        if (category !== 'movie') await tab(label).click();
+        await listing.locator('.empty-state').waitFor();
+        await tab(label).click();
+        await card(films[category]).waitFor();
+        assert.equal(reads.get(category), 2, '空响应后立即重查 ' + label);
+      }
+      await tab('电影').click();
+      await card(movie).waitFor();
+      assert.equal(reads.get('movie'), 2, '非空分类仍复用成功缓存');
+      const foreground = () => p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      app.store.setConfig({ ...app.store.config(), sources: [source('second')] });
+      await foreground();
+      await card(moviePage2).waitFor();
+      assert.equal(reads.get('movie'), 3, '前台恢复时使用变更后的影视源');
+      await tab('电视直播').click();
+      await p.locator('.channel-list').getByText('没有可用频道。').waitFor();
+      const live = { id: 'list', name: '直播列表', url: 'https://fixtures.example/list.m3u', enabled: true };
+      app.store.setConfig({ ...app.store.config(), liveSources: [live] });
+      await foreground();
+      await p.getByRole('button', { name: '播放频道 测试电视一', exact: true }).click();
+      await until(() => p.locator('video').evaluate(video => video.readyState >= 2).catch(() => false), '直播源重载后可播放');
+      const activeVideo = await p.locator('video').elementHandle();
+      app.store.setConfig({ ...app.store.config(), liveSources: [] });
+      await foreground();
+      await p.locator('.channel-list').getByText('没有可用频道。').waitFor();
+      assert.ok(await activeVideo.evaluate(video => video.isConnected), '刷新直播列表不重建当前播放器');
+      await p.route('**/api/search?*', route => route.fulfill({ json: { groups: [], allSourcesQuarantined: true,
+        complete: true, failedSources: [{ source: 'second', error: '影视源暂不可用' }] } }));
+      await p.evaluate(() => { location.hash = '#search?q=sample'; });
+      await p.getByRole('heading', { name: '所有影视源暂不可用' }).waitFor();
+      await p.getByRole('button', { name: '前往资源设置', exact: true }).click();
+      await p.getByRole('button', { name: '立即检测影视源', exact: true }).waitFor();
+      assert.equal(await p.locator('.settings-section[open]').filter({ hasText: '影视源维护' }).count(), 1);
+    });
+    console.log('PASS 首页五类空响应可直接重查，成功缓存复用，前台恢复更新点播和直播源且保留直播播放器');
+  }
+
   async function verifyCatalogFilters() {
+    await verifyCategoryRecovery();
     const wasEnabled = facetScenario; facetScenario = true;
     try {
       await withCloudFixture(async open => {
@@ -4483,6 +4553,7 @@ try {
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
   if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
+  else if (process.argv.includes('--category-recovery-only')) await verifyCategoryRecovery();
   else if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
   else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkCatalogStatus(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
   else if (process.argv.includes('--quark-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkPublicSearch, verifyQuarkMotionComics, verifyQuarkSearchRetry, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkChoices, verifyQuarkAutoplay, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyQuarkPictureReadiness, verifyQuarkPlaybackRecovery, verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyAutomaticQuarkSubtitles]) await verify(); }

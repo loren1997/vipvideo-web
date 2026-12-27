@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
 import http from 'node:http';
-import { catalogTransportIssue, createCatalogSourceRequest, createPublicSubtitleRequest, createQuarkDriveRequest, createQuarkMediaRequest, createQuarkSubtitleRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
+import { catalogTransportIssue, createCatalogSourceRequest, createHomeSourceRequest, createPublicSubtitleRequest, createQuarkDriveRequest, createQuarkMediaRequest, createQuarkSubtitleRequest, createRequest, isPublicAddress, readBuffer, readText, validateUrl } from '../lib/network.mjs';
 
 function response(body = '', statusCode = 200, headers = {}) {
   return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers });
@@ -26,6 +26,48 @@ function transport(routes, calls) {
     return outgoing;
   };
 }
+
+test('home sources, playlists and media recover only proxy Fake-IP answers and pin public addresses', async () => {
+  const calls = [], queries = [];
+  const api = 'https://feed.movies.net/api?token=fixture', live = 'http://feed.movies.net:8080/a.m3u8';
+  const connect = transport({ [api]: () => response('list'), [live]: () => response('playlist') }, calls);
+  let addresses = ['198.18.11.5', '198.19.1.1'];
+  const read = createHomeSourceRequest({
+    lookup: async () => addresses.map(address => ({ address, family: 4 })),
+    dohRequest: async (url, settings) => {
+      queries.push(url);
+      assert.deepEqual(settings.headers, { accept: 'application/dns-json' });
+      assert.equal(settings.followRedirects, false);
+      return response(JSON.stringify({ Status: 0, Answer: ['127.0.0.1', '10.0.0.1', '198.18.0.1', '8.8.4.4'].map(data => ({ type: 1, data })) }));
+    },
+    httpsRequest: connect, httpRequest: connect,
+  });
+  assert.deepEqual(await Promise.all([read(api).then(readText), read(live).then(readText)]), ['list', 'playlist']);
+  assert.deepEqual(queries, ['https://1.1.1.1/dns-query?name=feed.movies.net&type=A']);
+  for (const call of calls) assert.deepEqual(call.addresses, [{ address: '8.8.4.4', family: 4 }]);
+  addresses = ['198.18.0.1', '192.168.1.1'];
+  await assert.rejects(read(api), { code: 'MEDIA_SOURCE_DNS_NONPUBLIC' });
+  addresses = ['9.9.9.9'];
+  await read(api);
+  assert.deepEqual(calls.at(-1).addresses, [{ address: '9.9.9.9', family: 4 }]);
+});
+
+test('home fallback excludes local names, private DNS, POST and cross-origin redirects', async () => {
+  const calls = [], queries = [], start = 'https://feed.movies.net/start';
+  const read = createHomeSourceRequest({
+    lookup: async h => [{ address: h === 'feed.movies.net' ? '8.8.8.8' : h === 'home.movies.net' ? '10.10.1.2' : '198.18.0.1', family: 4 }],
+    dohRequest: async url => { queries.push(url); return response('{"Status":0,"Answer":[{"type":1,"data":"127.0.0.1"}]}'); },
+    httpsRequest: transport({ [start]: () => response('', 302, { location: 'https://redirect.movies.net/' }) }, calls),
+  });
+  for (const address of ['https://tv.lan/', 'https://server/', 'https://tv.home.arpa/', 'https://nas.local/', 'https://home.movies.net/', start]) {
+    await assert.rejects(read(address), { code: 'MEDIA_SOURCE_DNS_NONPUBLIC' });
+  }
+  await assert.rejects(read('https://post.movies.net/', { method: 'POST' }), { code: 'MEDIA_SOURCE_DNS_NONPUBLIC' });
+  assert.equal(queries.length, 0);
+  await assert.rejects(read('https://noanswer.movies.net/'), { code: 'CATALOG_DNS_PUBLIC_UNAVAILABLE' });
+  assert.equal(queries.length, 1);
+  assert.equal(calls.length, 1);
+});
 
 test('catalog DNS recovers from fake IPs with one bounded, credential-free request to the public resolver', async () => {
   const url = 'https://api.themoviedb.org/3/movie/1';

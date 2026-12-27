@@ -38,7 +38,7 @@ let verificationActive = 0;
 const verificationQueue = [];
 const resourceSnapshots = new Map();
 const resourceRequests = new Map();
-let liveSnapshot;
+let liveSnapshot, reloadLiveList;
 let resourceVersion = 0;
 const haquProjector = /\bVIPVideoHaQuK2Pro\b/.test(navigator.userAgent);
 const automaticTv = /VIPVideoWebTV|Android TV|GoogleTV|SMART-TV|SmartTV|HbbTV|NetCast/i.test(navigator.userAgent) || document.documentElement.dataset.tv === 'true';
@@ -359,8 +359,12 @@ function resourceRequest(path, force = false, resume = false) {
   if (!force && saved && saved.complete !== false) return Promise.resolve(saved);
   if (resourceRequests.has(key)) return resourceRequests.get(key);
   const request = api(resume ? `${path}&resume=1` : path).then(data => {
-    resourceSnapshots.set(key, { at: Date.now(), data });
-    if (resourceSnapshots.size > 24) resourceSnapshots.delete(resourceSnapshots.keys().next().value);
+    // Older servers can report all sources quarantined as a completed, empty
+    // page with no failures. Revisiting an empty list must check the server.
+    if (data.groups?.length || data.cachedMatches?.length) {
+      resourceSnapshots.set(key, { at: Date.now(), data });
+      if (resourceSnapshots.size > 24) resourceSnapshots.delete(resourceSnapshots.keys().next().value);
+    } else resourceSnapshots.delete(key);
     return data;
   }).finally(() => resourceRequests.delete(key));
   resourceRequests.set(key, request); return request;
@@ -764,12 +768,19 @@ function mergeGroups(previous, incoming) {
   return [...groups.values()];
 }
 
-function failuresList(sources, label = '影视源') {
+function failuresList(sources, label = '影视源', hasResults = true) {
   if (!sources?.length) return null;
   const failures = node('details', undefined, 'failure-list');
-  failures.append(node('summary', `${sources.length} 个${label}未返回内容，其他来源不受影响`));
+  failures.append(node('summary', `${sources.length} 个${label}未返回内容，${hasResults ? '其他来源不受影响' : '展开查看原因'}`));
   for (const source of sources) failures.append(node('p', `${source.name || source.source}：${source.error}`));
   return failures;
+}
+
+function unavailableSources(result, retry) {
+  if (result.complete === false) return node('p', '影视源此前均未通过检测，正在重新检测…', 'resource-progress muted');
+  const panel = empty('所有影视源暂不可用', '后台正在等待重试。可在「资源设置 → 影视源维护」选择「立即检测影视源」，或稍后重新加载。', retry);
+  panel.append(' ', button('前往资源设置', () => { openSettingsSections.add('影视源维护'); goto('settings'); }, 'button subtle'));
+  return panel;
 }
 
 function emptyCatalogPage(filters, hasMore, hasErrors, retry) {
@@ -941,6 +952,7 @@ function categoryTabs(category, selectedSource = '', filters = {}) {
 }
 
 async function renderHome(category = 'movie', selectedSource = '', stamp = routeVersion, statePromise = null, filters = {}) {
+  if (selectedSource && !config.sources.some(source => source.id === selectedSource && source.enabled !== false)) selectedSource = '';
   filters = { genre: filters.genre || '', year: filters.year || '', country: filters.country || '', platform: filters.platform === 'netflix' ? 'netflix' : '', sort: ['release', 'year'].includes(filters.sort) ? filters.sort : 'updated' };
   const page = document.createDocumentFragment();
   const catalog = section('发现好故事', '选一部，直接开始看');
@@ -1010,7 +1022,12 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
       const rows = [...(result.groups || []), ...(result.cachedMatches || [])];
       const incoming = rows.filter(group => category === 'adult' ? group.category === 'adult' : group.category !== 'adult').map(group => ({ ...group, items: group.items.filter(item => category === 'adult' ? item.category === 'adult' : item.category !== 'adult') }));
       groups = sortBrowseGroups(mergeGroups(groups, incoming.filter(group => group.items.length)), filters.sort); browseGroups = mergeGroups(browseGroups, groups);
-      listing.replaceChildren(); const failures = failuresList(result.failedSources); if (failures) listing.append(failures);
+      listing.replaceChildren(); const failures = failuresList(result.failedSources, '影视源', groups.length); if (failures) listing.append(failures);
+      if (result.allSourcesQuarantined && !groups.length) {
+        more.hidden = true;
+        listing.append(unavailableSources(result, button('重新加载', () => void loadPage(true, pageNumber))));
+        return;
+      }
       if (result.complete === false) listing.append(node('p', pendingSources(result), 'resource-progress muted'));
       if (groups.length) listing.append(grid(groupCards(groups), { priorityCount: 6, releaseDates: filters.sort === 'release' }));
       else if (result.complete !== false && !result.deferredSources?.length) listing.append(emptyCatalogPage(filters, result.hasMore, result.failedSources?.length, button('重新加载', () => void loadPage(true, pageNumber))));
@@ -1464,7 +1481,11 @@ async function renderSearch(query, stamp) {
     groups = mergeGroups(groups, (data.groups || []).filter(visibleItem)); lastSearch = { q: query, groups };
     results.replaceChildren();
     if (data.failedSources?.length) {
-      results.append(failuresList(data.failedSources));
+      results.append(failuresList(data.failedSources, '影视源', groups.length));
+    }
+    if (data.allSourcesQuarantined && !groups.length) {
+      results.append(unavailableSources(data, button('重新加载', () => goto('search', { q: query }))));
+      return;
     }
     const heading = section('搜索结果', `${lastSearch.groups.length} 部影片`);
     const items = groupCards(lastSearch.groups);
@@ -2062,8 +2083,6 @@ async function renderLive(params, stamp) {
   const list = node('div', undefined, 'channel-list'); list.setAttribute('aria-label', '可播放直播频道'); panel.append(categories, group, list); layout.append(watch, panel); page.append(layout); content.replaceChildren(page);
   let channels = [], loadingVersion = 0;
   let renderedCards = '', restoredChannel = false;
-  const sourcesAtEntry = JSON.stringify(config.liveSources);
-  const valid = request => stamp === routeVersion && location.hash.startsWith('#live') && request === loadingVersion && sourcesAtEntry === JSON.stringify(config.liveSources);
   function drawChannels() {
     const visible = channels.filter(item => item.streams.some(stream => stream.status === 'ok') && (!group.value || item.group === group.value) && (!liveCategory || item.category === liveCategory || liveCategory === '央视' && /^CCTV\s*\d/i.test(item.name)));
     const signature = JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveQualityLabel(item.streams[preferredLiveLine(item)])]));
@@ -2101,7 +2120,9 @@ async function renderLive(params, stamp) {
   }
   group.addEventListener('change', drawChannels);
   async function loadChannels(force = false) {
-    const request = ++loadingVersion; refresh.disabled = force; feedback.replaceChildren(node('p', force ? '正在探测下一批可播放频道…' : '正在读取已验证频道…', 'muted'));
+    const request = ++loadingVersion, sourcesAtEntry = JSON.stringify(config.liveSources);
+    const valid = () => stamp === routeVersion && location.hash.startsWith('#live') && request === loadingVersion && sourcesAtEntry === JSON.stringify(config.liveSources);
+    refresh.disabled = force; feedback.replaceChildren(node('p', force ? '正在探测下一批可播放频道…' : '正在读取已验证频道…', 'muted'));
     try {
       const draw = result => {
       channels = (result.channels || []).filter(channel => channel.streams?.some(stream => stream.status === 'ok')); feedback.replaceChildren();
@@ -2119,7 +2140,7 @@ async function renderLive(params, stamp) {
         });
         active.channel.preferredLine = updated.preferredLine;
       }
-      const failures = failuresList(result.failedSources, '直播源');
+      const failures = failuresList(result.failedSources, '直播源', channels.length);
       if (failures) { failures.open = result.failedSources.some(source => source.stale); feedback.append(failures); }
       const pending = Number.isFinite(result.checkedStreams) && Number.isFinite(result.totalStreams) && result.checkedStreams < result.totalStreams;
       if (result.probing || pending) feedback.append(node('p', `${channels.length ? `已显示 ${channels.length} 个可播放频道 · ` : ''}${result.probing ? '后台正在探测' : '等待下一批探测'}${Number.isFinite(result.totalStreams) ? ` · 已检查 ${result.checkedStreams || 0}/${result.totalStreams} 条线路` : ''}…`, 'resource-progress muted'));
@@ -2140,20 +2161,21 @@ async function renderLive(params, stamp) {
       if (!force && liveSnapshot?.sources === sourcesAtEntry && Date.now() - liveSnapshot.at < 30000) draw(liveSnapshot.data);
       let result = await api(force ? '/api/live/probe' : '/api/live?verified=1', force ? { method: 'POST', body: {}, timeoutMs: 150000 } : {});
       let updates = 0;
-      while (valid(request)) {
+      while (valid()) {
         liveSnapshot = { sources: sourcesAtEntry, at: Date.now(), data: result }; draw(result); refresh.disabled = false;
         const pending = Number.isFinite(result.checkedStreams) && Number.isFinite(result.totalStreams) && result.checkedStreams < result.totalStreams;
         let delay = 30000;
         if (result.backgroundMode !== 'low' && (result.probing || pending)) delay = ++updates <= 3 ? 1000 : 3000;
         else updates = 0;
         await new Promise(resolve => setTimeout(resolve, delay));
-        if (!valid(request)) return;
+        if (!valid()) return;
         result = await api('/api/live?verified=1');
       }
     } catch (error) { if (stamp === routeVersion && request === loadingVersion) feedback.replaceChildren(empty('频道暂时不可用', error.message, button('重试', () => void loadChannels()))); }
     finally { if (stamp === routeVersion && request === loadingVersion) refresh.disabled = false; }
   }
-  void loadChannels();
+  reloadLiveList = () => void loadChannels();
+  reloadLiveList();
 }
 
 function liveQuality(stream) {
@@ -4611,6 +4633,7 @@ function updateSourceStatus() {
 
 async function renderRoute() {
   if ($('#app-view').hidden) return;
+  reloadLiveList = undefined;
   tvNumberEdit?.close(false);
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
@@ -4773,6 +4796,7 @@ let tvPasswordPad;
 if (tvMode) $('#password').removeAttribute('autofocus');
 
 function showLogin() {
+  reloadLiveList = undefined;
   tvNumberEdit?.close(false);
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
@@ -4950,10 +4974,20 @@ $('.skip-link').addEventListener('click', event => { event.preventDefault(); con
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && player) void saveHistory(player);
   else if (!document.hidden && !$('#app-view').hidden) {
+    const stamp = routeVersion;
     void api('/api/config').then(next => {
+      if (stamp !== routeVersion) return;
+      const previousVersion = resourceVersion;
+      const liveChanged = JSON.stringify(config.liveSources) !== JSON.stringify(next.liveSources);
       const changed = Boolean(config.showAdult) !== Boolean(next.showAdult);
-      const left = applyConfig(next);
-      if (changed && !left && !player && !location.hash.startsWith('#detail')) void renderRoute();
+      if (applyConfig(next)) return;
+      updateSourceStatus();
+      const view = location.hash.split('?')[0] || '#home';
+      // Changing sources invalidates the current progressive request. Restart
+      // only the affected list and keep any playing live stream mounted.
+      if (!player && (changed && view !== '#detail' ||
+          previousVersion !== resourceVersion && (view === '#home' || view === '#search'))) void renderRoute();
+      else if (liveChanged) reloadLiveList?.();
     }).catch(error => notify(`显示设置未同步：${error.message}`, true));
   }
 });

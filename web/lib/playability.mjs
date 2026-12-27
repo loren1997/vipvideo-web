@@ -294,11 +294,11 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
   }
 
   return {
-    check(episode) {
+    check(episode, { retryFailed = false } = {}) {
       let value;
       try { value = identity(episode); } catch (error) { return Promise.resolve(result(false, error.message)); }
       const key = keyOf(value), cached = get(key);
-      if (cached) return Promise.resolve(cached);
+      if (cached && (!retryFailed || (cached.playable && cached.live !== false))) return Promise.resolve(cached);
       if (flights.has(key)) return flights.get(key).promise;
       if (flights.size >= MAX_CACHE) return Promise.resolve(result(false, '播放探测队列已满，请稍后重试'));
       const flight = {};

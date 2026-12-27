@@ -34,6 +34,7 @@ export function createSourceMaintenance({ store, catalog, initialSources = [], r
     subscriptions: Object.assign(Object.create(null), saved.subscriptions && typeof saved.subscriptions === 'object' ? saved.subscriptions : {}),
   };
   let probeJob = null;
+  let probeStartedAt = 0;
   let updateJob = null;
   let probeTimer = null;
   let updateTimer = null;
@@ -119,14 +120,32 @@ export function createSourceMaintenance({ store, catalog, initialSources = [], r
     return { ...config, sources: config.sources.filter(source => !(state.sources[source.id]?.api === source.api && state.sources[source.id].status === 'quarantined')) };
   }
 
-  async function runProbe(force) {
+  function quarantine(config) {
+    const enabled = config.sources.filter(source => source.enabled !== false);
+    if (!enabled.length || availableConfig(config).sources.some(source => source.enabled !== false)) return null;
+    return {
+      allSourcesQuarantined: true,
+      failedSources: enabled.map(({ id, name }) => ({ source: id, name, error: state.sources[id].error || '等待重新检测' })),
+      // Avoid polling indefinitely when many upstreams are offline.
+      recovering: Boolean(probeJob) && now() - probeStartedAt < 20000,
+    };
+  }
+
+  function dnsOutage() {
+    const blocked = quarantine(store.config());
+    // Older versions persisted only the error text. Recheck these endpoints
+    // on startup without releasing them until an actual list request succeeds.
+    return new Set(blocked?.failedSources.filter(row => ['不允许访问内网或保留地址', '域名未能通过系统或备用 DNS 解析到公网地址'].includes(row.error)).map(row => row.source));
+  }
+
+  async function runProbe(force, recover) {
     const sources = store.config().sources.filter(source => source.enabled !== false);
     let cursor = 0;
     await Promise.all(Array.from({ length: Math.min(low && !force ? 1 : 2, sources.length) }, async () => {
       while (cursor < sources.length && !stopping) {
         const source = sources[cursor++];
         const previous = state.sources[source.id]?.api === source.api ? state.sources[source.id] : null;
-        if (!force && previous?.retryAt > now()) continue;
+        if (!force && previous?.retryAt > now() && !recover?.has(source.id)) continue;
         const result = await checkApi(source);
         if (!store.config().sources.some(item => item.id === source.id && item.api === source.api && item.enabled !== false)) continue;
         const failures = result.status === 'ok' ? 0 : Math.min(1000, (Number.isSafeInteger(previous?.failures) && previous.failures >= 0 ? previous.failures : 0) + 1);
@@ -229,10 +248,11 @@ export function createSourceMaintenance({ store, catalog, initialSources = [], r
     persist();
   }
 
-  function probe({ force = true } = {}) {
+  function probe({ force = true, recover } = {}) {
     if (stopping) return Promise.resolve(status());
     if (!probeJob) {
-      const operation = () => stopping ? undefined : runProbe(force);
+      probeStartedAt = now();
+      const operation = () => stopping ? undefined : runProbe(force, recover);
       probeJob = (low && !force ? backgroundJob.then(operation) : operation()).finally(() => { probeJob = null; }).then(status);
       if (low && !force) backgroundJob = probeJob.catch(() => {});
     }
@@ -268,7 +288,11 @@ export function createSourceMaintenance({ store, catalog, initialSources = [], r
   function start() {
     if (started) return;
     started = true; stopping = false;
-    schedule('probe'); schedule('update');
+    const recover = dnsOutage();
+    if (recover.size) {
+      void probe({ force: false, recover }).catch(error => logger.error?.('影视源恢复检测失败', errorText(error))).finally(() => schedule('probe'));
+    } else schedule('probe');
+    schedule('update');
   }
 
   async function stop() {
@@ -277,7 +301,7 @@ export function createSourceMaintenance({ store, catalog, initialSources = [], r
     await Promise.allSettled([probeJob, updateJob, backgroundJob].filter(Boolean));
   }
 
-  return { status, probe, update, verify: checkApi, availableConfig, start, stop,
+  return { status, probe, update, verify: checkApi, availableConfig, quarantine, start, stop,
     observeSubscriptions(listener) { if (typeof listener !== 'function') throw new TypeError('订阅监听必须是函数'); subscriptionObservers.add(listener); return () => subscriptionObservers.delete(listener); },
   };
 }
