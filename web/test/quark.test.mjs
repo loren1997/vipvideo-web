@@ -2037,6 +2037,17 @@ test('polling at and after retry preserves verified resources while merging new 
   assert.equal(state.saved, 0);
 });
 
+test('channel progress is bounded and cached without transporting raw channel data', async t => {
+  const { service, state } = await fixture(t);
+  const film = { ...detail, quarkShares: [] };
+  const progress = { attempted: 8, total: 40, failed: 1 };
+  state.searchBody = JSON.stringify({ results: [], channelProgress: { ...progress, raw: 'private' } });
+  assert.deepEqual((await service.resources(film)).channelProgress, progress);
+  assert.deepEqual((await service.resources(film)).channelProgress, progress);
+  state.searchBody = JSON.stringify({ results: [], channelProgress: { ...progress, failed: 9 } });
+  assert.equal((await service.resources(film, { webSearch: true })).channelProgress, undefined);
+});
+
 test('a long search does not rescan failed links on each poll, but explicit retry and new candidates still work', async t => {
   const { service, state } = await fixture(t);
   const film = { ...detail, title: '我，许可', quarkShares: [] };
@@ -2170,6 +2181,7 @@ test('the thirty fresh candidate budget spans pending polls and an explicit more
   state.clock += 1500; state.searchBody = pending('batchc');
   const before = state.calls.length, capped = await service.resources(film, { webSearch: true, poll: true });
   assert.equal(capped.resources.length, 31); assert.equal(capped.resources[0].id, original.id);
+  assert.equal(capped.moreAvailable, true, 'excess matches must be available to the next round');
   assert.equal(state.searchCalls.at(-1).options.knownShares.length, 31);
   assert.equal(state.searchCalls.at(-1).options.knownShares.some(url => url.includes('/batchc')), false, 'budget-rejected candidates are not marked known');
   assert.equal(state.calls.slice(before).filter(call => call.path.endsWith('/token')).length, 0);

@@ -15,7 +15,8 @@ const MAX_BODY = 512 * 1024;
 const channelNames = values => [...new Map((Array.isArray(values) ? values : []).slice(0, 128).filter(value => typeof value === 'string' && /^[a-z][a-z0-9_]{4,31}$/i.test(value)).map(value => [value.toLowerCase(), value])).values()];
 const attribute = (value, name) => new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(value)?.slice(1).find(value => value !== undefined) || '';
 const hasClass = (value, name) => attribute(value, 'class').split(/\s+/).includes(name);
-const titlePrefix = /^(?:[\p{Extended_Pictographic}\uFE0F\u200D]\s*)*(?:[【\[]\s*(?:片名|标题|(?:资源|影片|电影)?名称)\s*[】\]]\s*[:：]?|(?:片名|标题|(?:资源|影片|电影)?名称)\s*[:：])\s*/u;
+const titleField = /(?:片名|标题|剧名|名称|(?:资源|影片|电影|剧集)名(?:称)?)/.source;
+export const telegramTitlePrefix = new RegExp(String.raw`^(?:[\p{Extended_Pictographic}\uFE0F\u200D]\s*)*(?:[【\[]\s*${titleField}\s*[】\]]\s*[:：]?|${titleField}\s*[:：])\s*`, 'u');
 const yearLine = /^(?:(?:[【\[]\s*(?:年份|年代)\s*[】\]]\s*[:：]?|(?:年份|年代)\s*[:：])\s*((?:19|20)\d{2})年?|[（(]\s*((?:19|20)\d{2})\s*[)）])$/;
 
 // Some upstream gateways return their error or verification page with HTTP 200.
@@ -29,23 +30,49 @@ function unavailablePage(html) {
   return quarkSearchPageState(html) === 'blocked' || errorHeading.test(opening);
 }
 
+const lineText = line => line.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim();
+// A channel roundup can separate films with a single line break. Preserve
+// emoji markers for the article parser. A standalone quoted title also ends
+// the previous film even when it lacks the year required for a match.
+function roundupHeading(line) {
+  const item = /^(?:\d{1,2}[.、)]\s*|(?=[🔥🎬🗄🎞📽《]))(.{1,300})$/u.exec(line)?.[1];
+  if (!item) return;
+  if (/^(?:[🔥🎬🗄🎞📽]\uFE0F?\s*)?《[^《》]{1,180}》$/u.test(item)
+    || /^.{1,180}[（(](?:19|20)\d{2}[)）](?:\s*(?:[48]K|(?:720|1080|2160)P|HDR).*)?$/iu.test(item)) return item;
+}
+
+const downloadAction = /^点(?:击)?(?:这里|此)(?:下载|转存|保存|获取|查看)?$/;
+const downloadPrefix = /^(?:🔗\uFE0F?\s*)?(?:夸克(?:网盘|云盘)?(?:链接|地址)?|下载(?:链接|地址)?|链接)\s*[:：]\s*/u;
+
+// Treat neutral download buttons as resource labels, but never borrow a
+// different film's button or turn a third-party redirect into a direct link.
+function downloadButtons(raw, line) {
+  if (!line.includes('点')) return raw;
+  const action = line.replace(downloadPrefix, '').replace(/\s*(?:提取码|访问码|密码)\s*[:：]?\s*[a-z0-9]{1,16}$/i, '');
+  return raw.replace(/(<a\b[^>]*>)([\s\S]*?)<\/a\s*>/gi, (anchor, tag, body) => {
+    if (!downloadAction.test(lineText(body))) return anchor;
+    if (!downloadAction.test(action) || !/^https:\/\/pan\.quark\.cn\/s\//i.test(attribute(tag, 'href'))) return '';
+    return tag + '夸克链接</a>';
+  });
+}
+
 function postSections(body) {
-  // Only the opening line and explicit title fields can start a film. Keep each
-  // film's year, links and extraction codes inside that section.
   const lines = body.replace(/<!--[\s\S]*?-->|<(script|style|template|noscript|svg)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
     .replace(/<\/?strong\b[^>]*>/gi, '')
     .split(/<br\b[^>]*>|\r?\n/i);
-  const labels = lines.map(line => line.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').trim());
+  const labels = lines.map(lineText);
   const sections = [];
   for (const [index, line] of labels.entries()) {
     if (!line && !sections.length) continue;
-    if (!sections.length || titlePrefix.test(line)) {
+    const explicit = telegramTitlePrefix.test(line);
+    const item = !explicit && roundupHeading(line);
+    if (!sections.length || explicit || item) {
       if (sections.length >= 40) break;
       const year = yearLine.exec(labels[index + 1] || '');
-      const heading = line.replace(titlePrefix, '') + (year ? ' (' + (year[1] || year[2]) + ')' : '');
+      const heading = (item || line.replace(telegramTitlePrefix, '')) + (year ? ' (' + (year[1] || year[2]) + ')' : '');
       sections.push({ heading: year && yearLine.test(labels[index + 2] || '') ? '' : heading, lines: [] });
     }
-    sections.at(-1).lines.push(lines[index]);
+    sections.at(-1).lines.push(downloadButtons(lines[index], line));
   }
   return sections;
 }
@@ -116,7 +143,9 @@ export function extractQuarkTelegramResults(html, { url, title, aliases = [], ye
     const postRows = [];
     for (const { heading, lines } of postSections(body)) {
       if (!heading) continue;
-      const links = lines.join('<br/>').replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>|<[^>]*>|https?:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}(?:[?#][^\s<>"'，。]*)?/gi, value => value.startsWith('<') ? value : `<a href="${value}">夸克链接</a>`);
+      // Hand the complete URL to the shared validator. A truncated path or
+      // overlong ID must not accidentally turn into a different valid share.
+      const links = lines.join('<br/>').replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>|<[^>]*>|https?:\/\/pan\.quark\.cn\/s\/[^\s<>"'，。；、）】)]+/gi, value => value.startsWith('<') ? value : `<a href="${value}">夸克链接</a>`);
       const result = extractQuarkArticle(`<article><h1>${heading}</h1>${links}${date}</article>`, { url: postUrl, title, aliases, year, requireYear: /^(?:19|20)\d{2}$/.test(String(year)), now });
       postRows.push(...result.rows);
       if (postRows.length >= 40) break;
@@ -139,7 +168,8 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       .map(value => value.trim());
     // Keep the first two lookups stable. Further batches can reach official
     // names even when punctuation has already used both slots.
-    const names = [...new Set([...variants.slice(0, 2), ...alternate.slice(0, 2), ...variants.slice(2)])].slice(0, variants.length > 2 ? 6 : 2);
+    const official = [...new Set(alternate)].filter(name => !variants.includes(name)).slice(0, 2);
+    const names = [...variants.slice(0, 2), ...official, ...variants.slice(2)].slice(0, 6);
     const key = JSON.stringify([title, names, year]);
     for (const [key, value] of cache) if (!value.users && value.expires <= now()) cache.delete(key);
     let entry = cache.get(key);
@@ -184,10 +214,7 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       const available = () => queries.filter(query => active.has(query.channel) && !query.exhausted && !failed.has(query.channel));
       // Six batches cover 40 primary searches and eight alternate lookups.
       // A long discovered list must not crowd out the compact title or alias.
-      const sample = new Set(channels.slice(0, names.length > 2 ? 4 : 8));
-      const preferred = [new Set(channels.slice(0, DEFAULT_QUARK_TELEGRAM_CHANNELS.length)), sample, sample];
-      const rank = query => !query.depth && preferred[query.index]?.has(query.channel)
-        ? query.index - preferred.length : query.depth * names.length + query.index;
+      const primary = new Set(channels.slice(0, DEFAULT_QUARK_TELEGRAM_CHANNELS.length));
       const snapshot = () => [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
       let readFailure = '', queueBlocked = false;
       const fetchQuery = async query => {
@@ -247,6 +274,19 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       for (let requests = 0; requests < maximum && !queueBlocked && now() < end;) {
         signal?.throwIfAborted();
         const remaining = available();
+        // A slow shared queue may leave no time for the final alias batch.
+        // Reserve up to two waves on responsive channels, then resume breadth.
+        const tried = queries.filter(query => !query.index && query.attempted && active.has(query.channel));
+        const healthy = tried.filter(query => !failed.has(query.channel)).map(query => query.channel);
+        const sample = new Set(healthy.slice(0, names.length > 2 ? 4 : 8));
+        const early = new Set(tried.length >= 8 && end - now() <= 15000 ? healthy.slice(0, 2) : []);
+        const rank = query => {
+          if (query.depth) return query.depth * names.length + query.index;
+          if (!query.index) return primary.has(query.channel) ? -3 : 0;
+          if (query.index <= 2 && early.has(query.channel)) return query.index - 6;
+          if (query.index <= 2 && sample.has(query.channel)) return query.index - 3;
+          return query.index;
+        };
         const first = Math.min(...remaining.map(rank)), wave = remaining.filter(query => rank(query) === first).slice(0, Math.min(2, maximum - requests));
         if (!wave.length) break;
         requests += wave.length;

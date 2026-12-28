@@ -81,6 +81,19 @@ test('one eight-second deadline covers stalled private headers and destroys a la
   const late=response('{}');calls[0].callback(late);await new Promise(resolve=>setImmediate(resolve));assert.equal(late.destroyed,true);
 });
 
+test('only the exact local plugin search can keep reading past eight seconds', async t => {
+  t.mock.timers.enable({ apis: ['Date','setTimeout'], now: 1000 });
+  const calls = [], budgets = [];
+  const search = createQuarkSearchRequest({ httpTransport: nativeTransport(undefined, calls),
+    request: async (_, options) => { budgets.push(options.timeout); return response(); } });
+  await search('https://public.example/search?src=plugin', { timeout: 60000 });
+  assert.deepEqual(budgets, [8000]);
+  const pending = assert.rejects(search(fixed + '?kw=film&src=plugin', { timeout: 60000 }), error => error.code === 'ETIMEDOUT');
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(10000); assert.equal(calls[0].request.destroyed, false);
+  t.mock.timers.tick(2000); await pending; assert.equal(calls[0].request.destroyed, true);
+});
+
 test('the same deadline covers stalled response bodies for public and private searches',async t=>{
   t.mock.timers.enable({apis:['Date','setTimeout'],now:1000});
   for(const internal of[true,false]){

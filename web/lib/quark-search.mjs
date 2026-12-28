@@ -4,6 +4,7 @@ import { readText, validateUrl } from './network.mjs';
 import { createQuarkPublicRequest } from './quark-search-network.mjs';
 
 const MAX_BODY = 64 * 1024, MAX_RESPONSE = 2 * 1024 * 1024;
+export const PLUGIN_TIMEOUT = 12000;
 const fields = new Set(['kw', 'cloud_types', 'res', 'src', 'conc', 'channels', 'plugins', 'refresh']);
 const failure = (message, status = 502, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { status });
 const sensitive = key => /cookie|authorization|password|secret|api.?key|(?:^|_)token(?:$|_)/i.test(key);
@@ -31,7 +32,11 @@ export function createQuarkSearchRequest({ request = createQuarkPublicRequest(),
     const method = options.method || 'GET';
     if (!['GET', 'POST'].includes(method)) throw failure('搜索只支持 GET / POST', 400);
     if (options.timeout !== undefined && (!Number.isFinite(options.timeout) || options.timeout <= 0)) throw failure('搜索超时设置无效', 400);
-    const timeout = Math.min(8000, options.timeout || 8000), body = searchBody(options.body, method);
+    // The local plugin fan-out can finish at ten seconds even when public
+    // channels have already replied. Keep the public HTTP deadline unchanged.
+    const limit = internal && method === 'GET' && url.searchParams.get('src') === 'plugin' ? PLUGIN_TIMEOUT : 8000;
+    const timeout = Math.min(limit, options.timeout || 8000), body = searchBody(options.body, method);
+    const timedOut = () => Object.assign(failure('网盘搜索超时（' + limit / 1000 + ' 秒）'), { code: 'ETIMEDOUT' });
     if (internal) url.searchParams.set('conc', '2');
     const headers = { Accept: 'application/json, application/rss+xml, text/plain', 'User-Agent': 'VipVideo-Web-quark-search' };
     if (body !== undefined) { headers['Content-Type'] = 'application/json'; headers['Content-Length'] = Buffer.byteLength(body); }
@@ -41,7 +46,7 @@ export function createQuarkSearchRequest({ request = createQuarkPublicRequest(),
         upstream = await new Promise((resolve, reject) => {
           try {
             pending = httpTransport(url, { method, headers, agent: false, signal: options.signal }, response => {
-              if (expired) { response.destroy(); reject(failure('网盘搜索超时（8 秒）')); } else resolve(response);
+              if (expired) { response.destroy(); reject(timedOut()); } else resolve(response);
             });
             pending.once('error', cause => reject(cause?.status ? cause : failure('搜索助手连接失败', 502, cause)));
             pending.end(body);
@@ -50,7 +55,7 @@ export function createQuarkSearchRequest({ request = createQuarkPublicRequest(),
       } else {
         upstream = await request(url, { method, headers, timeout, signal: options.signal, ...(body === undefined ? {} : { body }), ...(options.followRedirects === false ? { followRedirects: false } : {}) });
       }
-      if (expired) { upstream.destroy(); throw failure('网盘搜索超时（8 秒）'); }
+      if (expired) { upstream.destroy(); throw timedOut(); }
       if (upstream.statusCode >= 300 && upstream.statusCode < 400) { upstream.destroy(); throw failure('搜索助手重定向已拒绝', 403); }
       const text = await readText(upstream, MAX_RESPONSE), bytes = Buffer.from(text);
       if (bytes.length > MAX_RESPONSE) throw failure('搜索结果超过 2 MiB');
@@ -60,7 +65,7 @@ export function createQuarkSearchRequest({ request = createQuarkPublicRequest(),
     })();
     try {
       return await Promise.race([work, new Promise((_, reject) => {
-        timer = setTimeout(() => { expired = true; pending?.destroy(); upstream?.destroy(failure('网盘搜索超时（8 秒）')); reject(failure('网盘搜索超时（8 秒）')); }, timeout);
+        timer = setTimeout(() => { expired = true; pending?.destroy(); upstream?.destroy(timedOut()); reject(timedOut()); }, timeout);
       })]);
     } finally { clearTimeout(timer); pending?.destroy(); upstream?.destroy(); }
   };

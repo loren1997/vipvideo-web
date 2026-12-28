@@ -2624,17 +2624,20 @@ try {
 
       quarkSettings.qasTelegramConfigured = true;
       quarkResourceReply = (url, method) => method === 'POST' ? { resources: [], pending: true, retryAfterMs: 1500 }
-        : url.searchParams.get('qas') ? { resourceSnapshot: true, resources: [telegramShare], reason: 'Telegram 归档搜索完成，返回 0 条，匹配 0 条候选' } : { resources: [normal] };
+        : url.searchParams.get('qas') ? { resourceSnapshot: true, resources: [telegramShare], reason: 'Telegram 归档搜索完成，返回 0 条，匹配 0 条候选' }
+          : { resources: [normal], channelProgress: { attempted: 12, total: 40, failed: 2 } };
       const { page: p } = await open({ clock: true });
       const panel = p.locator('#quark-resources'), telegram = action(p), shares = p.getByLabel('夸克分享资源', { exact: true }), files = p.getByLabel('夸克视频文件', { exact: true });
       await chooseCloudFile(p);
       assert.ok(await panel.getByText(/可能向 Telegram 资源机器人发送 \/start/).isVisible());
       await panel.getByRole('button', { name: '查找更多公开资源', exact: true }).click();
       await until(() => telegram.isEnabled(), '普通公开搜索结束');
+      assert.ok(await panel.getByText('Telegram 公开频道已查询 12/40 个，其中 2 个暂时无法读取').isVisible());
       assert.equal(telegramRequests().length, 0, '自动与手动普通公开搜索均不发起 Telegram 请求');
       const prepares = quarkCount('/api/quark/prepare');
       await telegram.click();
       await panel.getByText('正在等待 Telegram 资源结果…', { exact: true }).waitFor();
+      assert.ok(await panel.getByText(/Telegram 公开频道已查询/).isHidden());
       const [first] = telegramRequests();
       assert.equal(first.method, 'POST'); assert.equal(first.body.qas, true);
       assert.deepEqual([first.body.source, first.body.id, first.body.line, first.body.episode], ['quark-library', cloudFilm.id, 0, 0]);

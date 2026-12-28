@@ -90,6 +90,38 @@ test('isolates a dated film with an internal colon in a multi-film Telegram post
   }
 });
 
+test('single-spaced roundups isolate numbered or marked films, years, and codes', () => {
+  const other = link.replace('abc', 'def');
+  for (const [first, second] of [['1. ', '2、'], ['🗄 ', '🎬'], ['🔥', '🔥'], ['', '']]) {
+    const body = [first + '《生化危机：爆发夜》（2026）4K', '夸克：' + link,
+      second + '《其他影片》（2026）', '提取码：ZZ12', '夸克：' + other].join('<br>');
+    const html = post(10, '资源汇总', body);
+    assert.deepEqual(extract(html, { title: '生化危机:爆发夜' }).rows.map(row => row.url), [link], first);
+    assert.deepEqual(extract(html, { title: '生化危机:爆发夜', year: 2025 }).rows, [], first);
+    assert.deepEqual(extract(html, { title: '其他影片' }).rows.map(row => row.url), [other], second);
+  }
+  for (const next of ['2、其他影片 (2026) 4K HDR', '🔥《其他影片》', '《其他影片》', '<br>🔥其他影片']) {
+    const body = ['🔥希望 (2026)', '夸克：' + link, next, '夸克：' + other].join('<br>');
+    assert.deepEqual(extract(post(10, '资源汇总', body)).rows.map(row => row.url), [link], next);
+  }
+});
+
+test('recognizes explicit title fields and neutral Quark actions without admitting unrelated link labels', () => {
+  const other = link.replace('abc', 'def');
+  for (const field of ['电影名：', '剧名：', '【资源名】', '🎬影片名：', '[剧集名称]']) {
+    const body = [field + '《我，许可》（2026）', '下载链接：<a href="' + link + '"><b>点这里</b></a>', '提取码：a1B2',
+      '其他电影：<a href="' + other + '">点击这里</a>', '<a href="' + other + '">点击获取其他影片</a>',
+      field + '另一个电影 (2026)', '夸克：<a href="' + other + '">点此下载</a>'].join('<br>');
+    assert.deepEqual(extract(post(10, '资源汇总', body), { title: '我,许可' }).rows.map(row => row.url), [link + '?pwd=a1B2'], field);
+  }
+});
+
+test('never truncates malformed plain URLs to the first share identifier', () => {
+  for (const suffix of ['/other', '_extra', 'z'.repeat(21)]) {
+    assert.deepEqual(extract(post(10, '希望 (2026)', link + suffix)).rows, [], suffix);
+  }
+});
+
 test('requires the film year when provided and rejects wrong titles, sequels and generic names', () => {
   for (const heading of ['希望 (2013)', '希望', 'Hope Returns (2026)', '希望之城 (2026)', '夸克网盘资源 (2026)']) assert.deepEqual(extract(post(10, heading, link)).rows, [], heading);
 });
@@ -187,6 +219,21 @@ test('more can reach an official name beyond the first two punctuation variants 
   assert.equal(calls[2], 'Resident Evil');
   await search(title, options);
   assert.deepEqual(calls.slice(-2), [title, '生化危机爆发夜']);
+});
+
+test('duplicate local names and terminal punctuation leave room for an official name on continuation', async () => {
+  const calls = [], search = createQuarkTelegramSearch();
+  const options = { aliases: ['八仙!', '八仙', 'Eight Immortals'], year: 2026, now: () => now, read: async value => {
+    const params = new URL(value).searchParams, q = params.get('q');
+    calls.push([q, params.get('before')]);
+    return q === 'Eight Immortals' && !params.has('before') ? post(12, 'Eight Immortals (2026)', link) : '';
+  } };
+  const first = await search('八仙!', options);
+  assert.deepEqual(calls, [['八仙!', null], ['八仙', null]]);
+  assert.equal(first.pending, true);
+  const second = await search('八仙!', { ...options, page: 1 });
+  assert.deepEqual(second.map(row => row.url), [link]);
+  assert.deepEqual(calls.slice(2), [['Eight Immortals', null], ['Eight Immortals', '12']]);
 });
 
 test('find more follows same-query before cursors instead of rereading only the first page', async () => {
@@ -431,6 +478,27 @@ test('a large discovered list leaves room for compact and official aliases befor
   await search(title, { ...options, page: 1 });
   assert.deepEqual(calls.slice(48).map(row => row.channel), extras.slice(0, 8));
   assert.ok(calls.slice(48).every(row => row.q === title));
+});
+
+test('slow shared deadlines reserve early compact and official queries for responsive channels only', async () => {
+  const search = createTelegramSearch(), calls = [], title = '生化危机：爆发夜';
+  let time = now;
+  const options = { aliases: ['Resident Evil'], year: 2026, deadline: now + 35000, now: () => time, read: async value => {
+    const url = new URL(value), channel = url.pathname.split('/').at(-1), q = url.searchParams.get('q');
+    calls.push({ channel, q });
+    if (DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(0, 4).includes(channel)) throw new Error('timeout');
+    if (q === 'Resident Evil') return channelPost(channel, 22, 'Resident Evil (2026)', link);
+    return '';
+  } };
+  await search(title, options);
+  assert.deepEqual(calls.map(call => call.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(0, 8));
+  time += 25000; // Slow providers consumed most of the shared 35 second search.
+  const rows = await search(title, { ...options, page: 1 });
+  assert.equal(calls.length, 16);
+  assert.deepEqual(rows.map(row => row.url), [link]);
+  assert.deepEqual(calls.slice(8, 12).map(call => call.q), ['生化危机爆发夜', '生化危机爆发夜', 'Resident Evil', 'Resident Evil']);
+  assert.deepEqual(calls.slice(12).map(call => call.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(8, 12));
+  assert.equal(rows.progress.failedChannels, 4);
 });
 
 test('publishes partial results while another channel is still being read and deduplicates cross-channel dates and codes', async () => {

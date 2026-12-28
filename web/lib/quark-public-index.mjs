@@ -1,12 +1,37 @@
 import { classifyQuarkCandidate, extractQuarkArticle, quarkSearchTitleVariants } from './quark-google-search.mjs';
 
 const TV = 'https://www.quarktv.com';
+const HTP = 'https://houtupan.com';
+const ROUNDS = 3;
 const normalize = value => value.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
 const matches = (name, query) => typeof name === 'string' && name.length <= 300 &&
   classifyQuarkCandidate(name, { ...query, requireYear: !!query.year }) === 'matched';
 const label = value => value.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ').trim();
 const direct = (name, url, extra = {}) => typeof url === 'string' && url.length <= 2048 &&
   /^https:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}\/?(?:[?#][^\s]*)?$/i.test(url) ? [{ name, url, ...extra }] : [];
+
+// Pagination links are evidence only. Keep the next page number in the
+// search pool and reconstruct every URL from the fixed origin and query.
+async function listing(origin, word, { read, number, nextPage }) {
+  const url = page => {
+    const path = origin === TV && page > 1 ? '/page/' + page : '/';
+    const params = new URLSearchParams({ s: word });
+    if (origin === HTP && page > 1) params.set('paged', page);
+    return origin + path + '?' + params;
+  };
+  const html = await read(url(number));
+  if (!/<html\b/i.test(html) || /<title[^>]*>[^<]*(?:验证码|安全验证|Just a moment)/i.test(html)) throw new Error('index');
+  if (number < ROUNDS) {
+    const expected = url(number + 1);
+    for (const match of html.matchAll(/<a\b[^<>]*?\shref=["']([^"'<>\s]{1,4096})["']/gi)) {
+      if (match[1].replace(/&(?:amp|#0*38);/gi, '&').replace(/%20/g, '+') === expected) {
+        nextPage();
+        break;
+      }
+    }
+  }
+  return html;
+}
 
 // Bind every result to its own title. The pool canonicalizes URLs, merges codes
 // and folders, and passes the candidates to the usual Quark directory check.
@@ -24,12 +49,15 @@ async function resourceIndex(word, { read, query }) {
   });
 }
 
-async function discussionIndex(word, { read, query, now }) {
+async function discussionIndex(word, { read, query, now, number, nextPage }) {
+  const offset = (number - 1) * 20;
   const url = 'https://quark4k.com/api/discussions?' + new URLSearchParams({
-    'filter[q]': word, include: 'firstPost', 'page[offset]': '0', 'page[limit]': '20',
+    'filter[q]': word, include: 'firstPost', 'page[offset]': offset, 'page[limit]': '20',
   });
   const body = JSON.parse(await read(url));
   if (!Array.isArray(body?.data)) throw new Error('index');
+  const page = body.meta?.page;
+  if (page?.offset === offset && page.limit === 20 && Number.isSafeInteger(page.total) && page.total > offset + 20) nextPage();
   const posts = new Map();
   if (Array.isArray(body.included)) for (const item of body.included.slice(0, 100)) {
     if (item?.type === 'posts' && typeof item.id === 'string') posts.set(item.id, item);
@@ -54,9 +82,9 @@ async function discussionIndex(word, { read, query, now }) {
 
 // Each Houtupan result carries its own share in the opening of the excerpt.
 // Never follow links in the card or associate a sidebar link with its title.
-async function houtupanIndex(word, { read, query }) {
-  const html = await read('https://houtupan.com/?' + new URLSearchParams({ s: word }));
-  if (!/<html\b/i.test(html) || /<title[^>]*>[^<]*(?:验证码|安全验证|Just a moment)/i.test(html)) throw new Error('index');
+async function houtupanIndex(word, options) {
+  const { query } = options;
+  const html = await listing(HTP, word, options);
   const rows = [];
   for (const section of html.split(/<article\b/i).slice(1, 21)) {
     const card = section.split(/<\/article\s*>/i, 1)[0].slice(0, 12000);
@@ -67,27 +95,31 @@ async function houtupanIndex(word, { read, query }) {
     if (!matches(name, query)) continue;
     const note = /<p\b[^>]*\sclass=["']note["'][^>]*>([\s\S]{1,3000}?)<\/p>/i.exec(card)?.[1];
     if (!note || (note.match(/pan\.quark\.cn\/s\//gi) || []).length !== 1) continue;
-    const share = /^\[夸克网盘\]\s*(https:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}\/?(?:\?pwd=[a-z0-9]{1,16})?(?:#\/list\/share\/[a-f0-9]{32})?)(?=\s|$)/i.exec(label(note));
+    // Some excerpts repeat the closing bracket before the direct URL.
+    const share = /^\[夸克网盘\]{1,2}\s*(https:\/\/pan\.quark\.cn\/s\/[a-z0-9]{6,32}\/?(?:\?pwd=[a-z0-9]{1,16})?(?:#\/list\/share\/[a-f0-9]{32})?)(?=\s|$)/i.exec(label(note));
     if (share) rows.push(...direct(name, share[1]));
   }
   return rows;
 }
 
-async function tvIndex(word, { read, query, publish }) {
-  const html = await read(TV + '/?' + new URLSearchParams({ s: word }));
-  if (!/<html\b/i.test(html) || /<title[^>]*>[^<]*(?:验证码|安全验证|Just a moment)/i.test(html)) throw new Error('index');
+async function tvIndex(word, options) {
+  const { read, query, publish, seen, nextPosts } = options;
+  const html = await listing(TV, word, options);
   // A search card is only a reference. Build the public lookup URL locally,
   // never request an href found in the supplied HTML.
-  const tried = new Set();
+  let details = 0;
   for (const card of html.split(/<article\b/i).slice(1, 21)) {
-    if (tried.size === 2) break;
     const header = card.split(/<\/article\s*>/i, 1)[0].slice(0, 12000);
     if (!/^[^>]*\bclass=["']excerpt\b/i.test(header)) continue;
     const anchor = /<h2\b[^>]*>\s*<a\b[^>]*\shref=["']https:\/\/www\.quarktv\.com\/([1-9]\d{0,11})\.html["'][^>]*>([\s\S]{1,1000}?)<\/a>/i.exec(header);
     if (!anchor) continue;
     const name = label(anchor[2]).replace(/^经典影视[.·\s]+/u, '');
-    if (!matches(name, query) || tried.has(anchor[1])) continue;
-    tried.add(anchor[1]);
+    const id = Number(anchor[1]);
+    if (seen.has(id) || !matches(name, query)) continue;
+    if (options.signal?.aborted || options.now() >= options.deadline) break;
+    if (details === 2) { nextPosts(); break; }
+    seen.add(id);
+    details++;
     let post;
     try { post = JSON.parse(await read(TV + '/wp-json/postkit/v1/pan_view?post_id=' + anchor[1])); }
     catch (error) {
@@ -102,32 +134,54 @@ async function tvIndex(word, { read, query, publish }) {
 
 export function createQuarkPublicIndexSearch() {
   const providers = [houtupanIndex, tvIndex, resourceIndex, discussionIndex].map(search => ({ search, retryAt: 0 }));
-  return async (query, { read, page = 0, onResults, deadline, signal, now = Date.now }) => {
+  return async (query, { read, page = 0, continuation, onResults, deadline, signal, now = Date.now }) => {
     const variants = quarkSearchTitleVariants(query.title);
     // Library titles are normalized to ASCII punctuation. Some indexes only
     // match the Chinese punctuation, others only the compact spelling.
     const full = query.title.replace(/(?<=\p{Script=Han})\s*([:,：，])\s*(?=\p{Script=Han})/gu, (_, c) => /[:：]/.test(c) ? '：' : '，');
     const compact = variants[1] || query.title;
-    const alternative = query.aliases?.find(name => !variants.includes(name));
+    const alternatives = (query.aliases || []).filter(name => !variants.includes(name));
     const publish = rows => {
       if (!signal?.aborted && now() < deadline && rows.length) onResults(rows.slice(0, 40));
     };
-    let succeeded = 0, more = false;
-    await Promise.all(providers.map(async provider => {
+    // Each index gets one search per round. Preserve numeric cursors in the
+    // existing query cache, never a URL, cookie or raw result from a provider.
+    const next = [];
+    let succeeded = 0, attempted = 0;
+    await Promise.all(providers.map(async (provider, id) => {
+      const first = provider.search === tvIndex ? [compact, full] : [full, compact];
+      const words = [...new Set([...first, ...alternatives, ...variants].filter(Boolean))].slice(0, ROUNDS);
+      const previous = page && continuation ? continuation[id] : undefined;
+      if (page && continuation && !previous) return;
+      const tasks = previous?.tasks ?? words.map((_, index) => ({ index, number: 1 })).slice(page);
+      if (!tasks?.length) return;
+      const [{ index, number }, ...remaining] = tasks;
+      if (!Number.isInteger(index) || !words[index] || !Number.isInteger(number) || number < 1 || number > ROUNDS) return;
+      const seen = new Set(previous?.seen);
+      attempted++;
       if (provider.retryAt > now() || signal?.aborted || now() >= deadline) return;
-      const words = [...new Set([...(provider.search === tvIndex ? [compact, full] : [full, compact]), alternative].filter(Boolean))];
       try {
-        const rows = await provider.search(words[page % words.length], { query, read, now, publish });
+        const rows = await provider.search(words[index], {
+          query, read, now, publish, number, seen, signal, deadline,
+          nextPage: () => {
+            if (number >= ROUNDS || remaining.some(task => task.index === index && task.number === number + 1)) return;
+            // Keep the first alternate spelling. A confirmed next page
+            // takes the last slot before a third speculative spelling.
+            remaining.splice(1, 0, { index, number: number + 1 });
+          },
+          nextPosts: () => remaining.unshift({ index, number }),
+        });
         if (signal?.aborted || now() >= deadline) return;
         publish(rows);
         succeeded++;
-        if (page + 1 < words.length) more = true;
+        if (page + 1 < ROUNDS && remaining.length) next[id] = { tasks: remaining.slice(0, ROUNDS - page - 1), seen: [...seen] };
       } catch (error) {
         if (signal?.aborted || error?.quarkPoolLocal || now() >= deadline) return;
         provider.retryAt = now() + ([403, 429].includes(error?.httpStatus) ? 300000 : 30000);
       }
     }));
     signal?.throwIfAborted();
-    return { more, ...(!succeeded ? { reason: '公开影视索引暂时无法读取，请稍后重试' } : {}) };
+    return { more: !!next.length, continuation: next,
+      ...(attempted && !succeeded ? { reason: '公开影视索引暂时无法读取，请稍后重试' } : {}) };
   };
 }

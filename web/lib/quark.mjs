@@ -526,12 +526,15 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       if (!historical && !roundPaths.has(path) && roundPaths.size >= 30) continue;
       const row = addShare(info, link, label); if (row) { rows.set(row.id, row); if (!historical) roundPaths.add(path); }
     }
-    let reason, pending = false, retryAfterMs, moreAvailable = false;
+    let reason, pending = false, retryAfterMs, moreAvailable = false, channelProgress;
     // A slow search can outlive the negative validation cache. Keep its own
     // failed checks for polling only, never for a retry or a changed passcode.
     const checks = new Map();
     const previousChecks = options.poll === true && cached?.pending && cached.expires > now() ? cached.checks : undefined;
-    if (cached && cached.expires > now()) reason = cached.reason;
+    if (cached && cached.expires > now()) {
+      reason = cached.reason;
+      if (!force) { channelProgress = cached.channelProgress; moreAvailable = !!cached.moreAvailable; }
+    }
     if (cached && cached.expires > now() && cached.pending === true) { pending = true; retryAfterMs = cached.retryAfterMs; }
     if (cached && cached.expires > now()) for (const row of cached.rows) { const existing = shares.get(row.id); if (existing) { const fresh = addShare(info, existing, existing.name); rows.set(fresh.id, fresh); } }
     if (cached && cached.expires > now()) for (const row of cached.unverified || []) { const target = new URL(row.url); unverified.set(target.pathname + target.hash, row); }
@@ -574,6 +577,7 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           let match = classifyQuarkCandidate(link.name, { title: info.searchTitle, aliases: info.aliases, year: info.year });
           if (forceUnverified && match === 'matched') match = 'unknown';
           if (match === 'matched' && (existing || roundPaths.has(path) || roundPaths.size < 30)) { const row = addShare(info, link, link.name); if (row) { rows.set(row.id, row); unverified.delete(path); if (!existing) roundPaths.add(path); } }
+          else if (match === 'matched' && !qasTelegram) moreAvailable = true;
           else if (match === 'unknown' && !existing && (unverified.has(path) || unverified.size < 10)) unverified.set(path, { name: link.name || '未标注片名的分享', url: parsed.url });
         };
         const visit = (value, label = '', depth = 0, forceUnverified = false) => {
@@ -590,14 +594,19 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
           const result = JSON.parse(body);
           visit(result);
           if (typeof result?.reason === 'string') reason = name(result.reason);
-          moreAvailable = result?.moreAvailable === true && !qasTelegram;
+          moreAvailable ||= result?.moreAvailable === true && !qasTelegram;
+          if (result?.channelProgress) {
+            const { attempted, total, failed } = result.channelProgress;
+            if ([attempted, total, failed].every(Number.isSafeInteger) && failed >= 0 && failed <= attempted &&
+                attempted <= total && total > 0 && total <= 128) channelProgress = { attempted, total, failed };
+          }
           if (result?.pending === true) {
             pending = true;
             retryAfterMs = Number.isFinite(result.retryAfterMs) ? Math.min(5000, Math.max(500, result.retryAfterMs)) : 1500;
           }
         } catch { visit(body); }
         for (const key of rows.keys()) if (!shares.has(key)) rows.delete(key);
-        if (pending || rows.size || unverified.size || !reason) searches.set(cacheKey, { rows: [...rows.values()], unverified: [...unverified.values()], roundPaths: [...roundPaths], checks, ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs } : {}), expires: now() + 60000 });
+        if (pending || rows.size || unverified.size || !reason) searches.set(cacheKey, { rows: [...rows.values()], unverified: [...unverified.values()], roundPaths: [...roundPaths], checks, channelProgress, moreAvailable, ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs } : {}), expires: now() + 60000 });
         else searches.delete(cacheKey);
         while (searches.size > 64) searches.delete(searches.keys().next().value);
       } catch (cause) { reason = publicReason(cause); }
@@ -640,7 +649,8 @@ export function createQuark({ store, dataDir, request, searchRequest = networkRe
       reason = (qasTelegram ? [reason, message] : [message, reason]).filter(Boolean).join('；');
     }
     if (validationPending) reason = [reason, '正在检查分享是否可访问并包含视频'].filter(Boolean).join('；');
-    return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true, ...(moreAvailable ? { moreAvailable: true } : {}), ...(hidden.length ? { hiddenCount: hidden.length } : {}), ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };
+    return { resources: valid.sort((a, b) => (b.publishedAt ?? -1) - (a.publishedAt ?? -1)), resourceSnapshot: true,
+      ...(channelProgress ? { channelProgress } : {}), ...(moreAvailable ? { moreAvailable: true } : {}), ...(hidden.length ? { hiddenCount: hidden.length } : {}), ...(validUnknown.length ? { unverified: validUnknown } : {}), ...(reason ? { reason } : {}), ...(validationPending ? { validationPending: true } : {}), ...(pending || validationPending ? { pending: true, retryAfterMs: retryAfterMs || 1500 } : {}) };
   }
   async function resources(detail, options = {}) {
     const key = detailInfo(detail, options).key + ':' + providedScope(detail) + ':' + (config.searchApi || defaultSearchApi) + ':' + (options.qasTelegram === true ? 'qas' : options.webSearch === true ? 'web' : 'normal') + (options.poll === true ? ':poll' : '');

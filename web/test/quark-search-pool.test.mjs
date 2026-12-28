@@ -76,6 +76,24 @@ test('only explicit archived Telegram searches start QAS and its candidates stay
   } finally { releasesQas(); await f.pool.stop(); }
 });
 
+test('a late explicit archive result receives a validation slot even after a full page of newer public posts', async () => {
+  const url = 'https://manual.example/api/search?kw=希望';
+  const publicRows = Array.from({ length: 42 }, (_, i) => ({ title: '希望', url: quarkUrl + i, datetime: '2021-01-01' }));
+  let release;
+  const f = fixture({ request: () => response(JSON.stringify({ results: publicRows })),
+    qasTelegramSearch: () => new Promise(resolve => { release = () => resolve([{ name: '希望', url: quarkUrl }]); }) });
+  const read = async poll => JSON.parse(await readText(await f.pool.request(url, { qasTelegram: true, poll })));
+  try {
+    const pending = await read(false);
+    assert.ok(pending.pending);
+    assert.equal(pending.results.length, 0);
+    release(); await flush();
+    const done = await read(true);
+    assert.equal(done.results.length, 30);
+    assert.equal(done.results[0].url, quarkUrl);
+  } finally { release?.(); await f.pool.stop(); }
+});
+
 test('archived Telegram empty, partial and failed searches report their own result before public sources', async () => {
   for (const [extra, expected] of [
     [{}, /^Telegram 归档搜索完成，返回 0 条，匹配 0 条候选/],
@@ -1872,15 +1890,15 @@ test('more refreshes the configured helper and retains its matches while continu
   } finally { await f.pool.stop(); }
 });
 
-test('more starts with a new spelling after a helper timeout, while polls do not advance and retry resets', async t => {
+test('more starts with new spellings after both helper reads time out, while polls do not advance and retry resets', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100000 });
   const helper = 'http://pansou:8888/api/search', title = '我,许可', address = helper + '?kw=' + encodeURIComponent(title);
   const words = [], stale = Array.from({ length: 8 }, (_, i) => ({ name: '我，许可 (2026)', url: quarkUrl + i }));
   const f = fixture({ googleSearch: async () => [], telegramSearch: async () => stale, request: url => {
     if (!url.startsWith(helper)) return response(emptyRss);
-    const word = new URL(url).searchParams.get('kw');
-    words.push(word);
-    if (word === title && words.length < 3) throw Object.assign(new Error(), { code: 'ETIMEDOUT' });
+    const params = new URL(url).searchParams;
+    words.push([params.get('src'), params.get('kw')]);
+    if (words.length <= 2) throw Object.assign(new Error(), { code: 'ETIMEDOUT' });
     return response(json(quarkUrl, '我许可 (2026)'));
   } });
   const read = async options => JSON.parse(await readText(await f.pool.request(address, { webSearch: true, forceRefresh: true, year: '2026', ...options })));
@@ -1891,10 +1909,78 @@ test('more starts with a new spelling after a helper timeout, while polls do not
     assert.match(initial.reason, /搜索请求超时/);
     assert.ok(f.pool.status().candidates.find(row => row.apiUrl === helper).retryAt > Date.now());
     const more = await read({ knownShares: initial.results.map(row => row.url) }); await flush();
-    assert.deepEqual(words, [title, '我许可']);
+    const first = [['tg', '我许可'], ['plugin', title]], second = [['tg', title], ['plugin', '我许可']];
+    assert.deepEqual(words, [...first, ...second]);
     assert.deepEqual(more.results.map(row => row.url), [quarkUrl + '?pwd=1234']);
     await read({ poll: true }); await read({ restart: true });
-    assert.deepEqual(words, [title, '我许可', title]);
+    assert.deepEqual(words, [...first, ...second, ...first]);
+  } finally { await f.pool.stop(); }
+});
+
+test('a late plugin survives the fast channel burst and a matching post past row 500 is retained', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 11, 12) });
+  const helper = 'http://pansou:8888/api/search', address = helper + '?kw=' + encodeURIComponent('生化危机:爆发夜');
+  const title = '生化危机：爆发夜 (2026)', url = 'https://pan.quark.cn/s/';
+  const other = { title: '生化危机：爆发夜 (2002)', links: [{ type: 'quark', url: url + 'wrongyear' }] };
+  const posts = Array.from({ length: 700 }, (_, i) => i < 655 ? other : {
+    title: '片名：' + title, links: [{ type: 'quark', url: url + 'post' + i }], datetime: '2026-01-03',
+  });
+  let release, calls = 0;
+  const f = fixture({ telegramSearch: async () => Object.assign([], { progress: { attemptedChannels: 8, totalChannels: 40, failedChannels: 1 } }),
+    request: (value, options) => {
+      if (!value.startsWith(helper)) return response(emptyRss);
+      calls++;
+      const params = new URL(value).searchParams;
+      if (params.get('src') === 'tg') return response(JSON.stringify({ data: { results: posts } }));
+      assert.equal(params.get('src'), 'plugin');
+      assert.equal(options.timeout, 12000);
+      return new Promise(resolve => { release = () => resolve(response(json(url + 'lateplugin', title))); });
+    },
+  });
+  const read = async opts => JSON.parse(await readText(await f.pool.request(address, { year: '2026', ...opts })));
+  try {
+    const initial = read(); await flush(); t.mock.timers.tick(150); await flush();
+    const early = await initial;
+    assert.equal(early.pending, true);
+    assert.equal(early.results.length, 16);
+    assert.ok(early.results.every(row => row.url.startsWith(url + 'post')));
+    const poll = { poll: true, knownShares: early.results.map(row => row.url) };
+    t.mock.timers.tick(9850); await flush();
+    assert.deepEqual((await read(poll)).results, []);
+    release(); await flush();
+    const late = await read(poll);
+    assert.equal(late.pending, undefined);
+    assert.equal(late.results[0].url, url + 'lateplugin?pwd=1234');
+    assert.equal(late.results.length, 30);
+    assert.deepEqual(late.channelProgress, { attempted: 8, total: 40, failed: 1 });
+    assert.equal(calls, 2);
+  } finally { release?.(); await f.pool.stop(); }
+});
+
+test('a timed-out plugin cannot suspend successful helper channels or send private archive queries', async () => {
+  const helper = 'http://pansou:8888/api/search';
+  let archives = 0;
+  const f = fixture({ telegramSearch: async () => [], qasTelegramSearch: async () => { archives++; return []; },
+    request: value => {
+      if (new URL(value).searchParams.get('src') === 'plugin') throw Object.assign(new Error(), { code: 'ETIMEDOUT' });
+      return response(json(quarkUrl, '我许可'));
+    } });
+  try {
+    const result = JSON.parse(await readText(await f.pool.request(helper + '?kw=我,许可')));
+    assert.equal(result.results.length, 1);
+    assert.match(result.reason, /助手公开插件：搜索请求超时/);
+    assert.equal(f.pool.status().candidates.find(row => row.apiUrl === helper).status, 'healthy');
+    assert.equal(archives, 0);
+  } finally { await f.pool.stop(); }
+});
+
+test('only an explicit archive search receives the selected year and bounded aliases', async () => {
+  const calls = [];
+  const f = fixture({ qasTelegramSearch: async (title, { aliases, year }) => { calls.push({ title, aliases, year }); return []; } });
+  const options = { year: '2026', aliases: ['代号', 'Project', 'extra'], qasTelegram: true, forceRefresh: true };
+  try {
+    for (const poll of [false, true, true]) await f.pool.request('https://manual.example/api/search?kw=希望', { ...options, poll });
+    assert.deepEqual(calls, [{ title: '希望', aliases: ['代号', 'Project'], year: '2026' }]);
   } finally { await f.pool.stop(); }
 });
 

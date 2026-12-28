@@ -2861,7 +2861,8 @@ function mountQuark(current) {
   const retry = button('重试搜索', () => void load({ webSearch: true, restart: true, automatic: false }), 'button small'); retry.hidden = true;
   const more = button('查找更多公开资源', () => void load({ webSearch: true }), 'button small'); more.disabled = true;
   const telegram = button('查找 Telegram 资源', () => void load({ qas: true, automatic: false }), 'button small'); telegram.hidden = telegram.disabled = true;
-  const telegramNote = node('p', '点击查找 Telegram 资源后，可能向 Telegram 资源机器人发送 /start 消息。', 'muted');
+  const channelStatus = node('p', '', 'muted'); channelStatus.hidden = true;
+  const telegramNote = node('p', '点击查找 Telegram 资源后，可能向 Telegram 资源机器人发送 /start 消息。查询完成后再次点击，可尝试不同的片名写法。', 'muted');
   telegramNote.id = 'qas-telegram-note'; telegramNote.hidden = true; telegram.setAttribute('aria-describedby', telegramNote.id);
   const fileStatus = node('p', '', 'muted'); fileStatus.setAttribute('aria-live', 'polite');
   current.cancelQuarkSearch = () => { clearTimeout(current.quarkSearchTimer); delete current.quarkSearchTimer; searchVersion++; loading = false; discovery.removeAttribute('aria-busy'); fileStatus.textContent = ''; more.disabled = retry.disabled = telegram.disabled = false; };
@@ -2872,7 +2873,7 @@ function mountQuark(current) {
   panel.insertBefore(result, savedPanel);
   choices.setAttribute('aria-label', '查找并转存其他版本');
   const discovery = node('details', undefined, 'quark-discovery'), discoverySummary = node('summary', '搜索资源'); discovery.open = true;
-  discovery.append(discoverySummary, feedback, choices, fileStatus, searchActions, telegramNote, accountNote, unverified); panel.append(discovery);
+  discovery.append(discoverySummary, feedback, channelStatus, choices, fileStatus, searchActions, telegramNote, accountNote, unverified); panel.append(discovery);
   let searchOnOpen = false;
   discovery.addEventListener('toggle', () => {
     if (discovery.open && searchOnOpen && !loading && valid()) void load({ webSearch: true, automatic: false });
@@ -3047,6 +3048,7 @@ function mountQuark(current) {
     current.cancelQuarkSearch(); loading = true; discovery.setAttribute('aria-busy', 'true');
     const search = searchVersion; let configured = false, pendingSearch = false, searchLimitMs = 60000; more.disabled = retry.disabled = telegram.disabled = true;
     const startedAt = Date.now(), initialResourceIds = new Set(state.resources.map(resource => resource.id));
+    channelStatus.hidden = true;
     feedback.textContent = qas ? '正在查找 Telegram 资源…' : webSearch ? '正在查询 Google 和公开网页，按可确认的页面发布时间排序…' : '正在按作品名称查找夸克分享…';
     const currentSearch = () => valid() && search === searchVersion;
     function releaseSearchButtons() {
@@ -3095,6 +3097,11 @@ function mountQuark(current) {
             : await api(`/api/quark/resources?${query}`, { timeoutMs });
           if (!currentSearch()) return;
           if (data.validationPending === true) searchLimitMs = 100000;
+          if (data.channelProgress) {
+            const { attempted, total, failed } = data.channelProgress;
+            channelStatus.textContent = `Telegram 公开频道已查询 ${attempted}/${total} 个` + (failed ? `，其中 ${failed} 个暂时无法读取` : '');
+            channelStatus.hidden = false;
+          }
           const selected = shareSelect.value || state.selection?.resource?.id || '', before = JSON.stringify(state.resources);
           const replace = data.resourceSnapshot === true && !qas;
           state.resources = [...new Map([...(replace ? [] : state.resources), ...(Array.isArray(data.resources) ? data.resources : [])].map(resource => [resource.id, resource])).values()].sort((a, b) => resourceDate(b) - resourceDate(a));

@@ -1,7 +1,8 @@
 import { Readable } from 'node:stream';
 import { readText, validateUrl } from './network.mjs';
 import { createQuarkPublicRequest } from './quark-search-network.mjs';
-import { createQuarkSearchRequest } from './quark-search.mjs';
+import { createQuarkSearchRequest, PLUGIN_TIMEOUT } from './quark-search.mjs';
+import { telegramTitlePrefix } from './quark-telegram-search.mjs';
 import { searchGoogleQuark, searchBingQuark, quarkPasswordDate, classifyQuarkCandidate, quarkSearchTitleVariants, createGoogleSearchCooldown } from './quark-google-search.mjs';
 
 const KEY = 'quark-search-pool-v1', DAY = 86_400_000, HEALTH_INTERVAL = 6 * 60 * 60_000;
@@ -117,11 +118,19 @@ function shares(data, at) {
   const found = new Map(); let visited = 0;
   function visit(value, title = '', depth = 0, publishedAt) {
     if (++visited > 10_000 || depth > 6) return;
-    if (Array.isArray(value)) { for (const item of value.slice(0, 500)) visit(item, title, depth + 1, publishedAt); return; }
+    if (Array.isArray(value)) {
+      // PanSou can return hundreds of channel posts before a single plugin
+      // hit. Preserve the global node, depth and decompressed byte limits.
+      for (const item of value.slice(0, depth <= 2 ? 2000 : 500)) {
+        if (visited >= 10_000) break;
+        visit(item, title, depth + 1, publishedAt);
+      }
+      return;
+    }
     if (!value || typeof value !== 'object') return;
-    title = String(value.work_title || value.title || value.name || value.file_name || title || value.note || '').replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 300);
+    title = String(value.work_title || value.title || value.name || value.file_name || title || value.note || '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 300).replace(telegramTitlePrefix, '');
     publishedAt = timestamp(value.publishedAt ?? value.published_at ?? value.datetime ?? value.date, at) ?? publishedAt;
-    const link = (!value.type || value.type === 'quark') && (!value.pan || value.pan === 'quark') && share(value.url || value.link || value.share_url, value.password || value.access_code || '');
+    const link = (!value.type || value.type === 'quark') && (!value.pan || value.pan === 'quark') && share(value.url || value.link || value.share_url, value.password || value.access_code || value.pwd || '');
     if (link) mergeShare(found, { name: title, ...(publishedAt ? { publishedAt } : {}) }, link);
     for (const key of ['results', 'links', 'data', 'merged_by_type', 'quark', 'list', 'items']) if (value[key] !== undefined) visit(value[key], title, depth + 1, publishedAt);
   }
@@ -145,18 +154,34 @@ function queryTerms(keyword, values, yearHint) {
   const year = hinted ? String(yearHint) : dated?.[2];
   return { title, aliases, words: [...new Set([...quarkSearchTitleVariants(title), ...aliases, ...(year ? [title + ' ' + year] : [])])], year };
 }
-function relevance(row, query) {
-  return classifyQuarkCandidate(row.name, query) === 'matched' ? 1 : 0;
+// A response can contain thousands of duplicate labels. Classify each label
+// once per query instead of recompiling title patterns inside each comparison.
+const classes = new WeakMap();
+function classify(label, query) {
+  let cache = classes.get(query);
+  if (!cache) { cache = new Map(); classes.set(query, cache); }
+  if (cache.has(label)) return cache.get(label);
+  const value = classifyQuarkCandidate(label, query);
+  if (cache.size < 2048) cache.set(label, value);
+  return value;
 }
-const ranked = (rows, query) => [...rows].sort((a, b) => relevance(b, query) - relevance(a, query) || (b.publishedAt || 0) - (a.publishedAt || 0));
-const result = (rows, query, reason, pending = false, known = knownSharePaths(), channelPages = false) => {
-  const available = ranked(rows, query).filter(row => !known.has(row));
-  const found = available.slice(0, 30).sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-  const results = found.filter(row => classifyQuarkCandidate(row.name, query) === 'matched')
+function relevance(row, query) {
+  return classify(row.name, query) === 'matched' ? 1 : 0;
+}
+// A single fast channel can fill all thirty validation slots before the
+// public indexes or an explicitly requested archive return. Keep surplus
+// posts for the final snapshot and for subsequent pages.
+const priority = Symbol('priority');
+const byPriority = (a, b) => (a[priority] || 0) - (b[priority] || 0) || (b.publishedAt || 0) - (a.publishedAt || 0);
+const ranked = (rows, query) => [...rows].sort((a, b) => relevance(b, query) - relevance(a, query) || byPriority(a, b));
+const result = (rows, query, reason, pending = false, known = knownSharePaths(), channelPages = false, channelProgress) => {
+  const available = ranked(rows, query).filter(row => !known.has(row) && !(pending && row[priority] > 0));
+  const found = available.slice(0, 30).sort(byPriority);
+  const results = found.filter(row => classify(row.name, query) === 'matched')
     .map(row => known.includeCodeDates && row.password ? { ...row, passwordAt: row[passwordDate] } : row);
-  const unverified = found.filter(row => classifyQuarkCandidate(row.name, query) === 'unknown').slice(0, 10).map(row => ({ ...row, name: row.name || '未提供资源标题' }));
+  const unverified = found.filter(row => classify(row.name, query) === 'unknown').slice(0, 10).map(row => ({ ...row, name: row.name || '未提供资源标题' }));
   const moreAvailable = !pending && (channelPages || available.length > found.length);
-  const body = JSON.stringify({ results, ...(moreAvailable ? { moreAvailable: true } : {}), ...(unverified.length ? { unverified } : {}), ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs: 1500 } : {}) });
+  const body = JSON.stringify({ results, channelProgress, ...(moreAvailable ? { moreAvailable: true } : {}), ...(unverified.length ? { unverified } : {}), ...(reason ? { reason } : {}), ...(pending ? { pending: true, retryAfterMs: 1500 } : {}) });
   return Object.assign(Readable.from([body]), { statusCode: 200, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
 };
 
@@ -432,7 +457,10 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         const qasTelegram = _options.qasTelegram === true;
         const query = queryTerms(keyword, _options.aliases, _options.year), known = knownSharePaths(_options.knownShares, _options.knownShareCodeDates), cacheKey = JSON.stringify([base, keyword, query.words, query.year, web, qasTelegram]);
         const activeKey = JSON.stringify([webUrl ? SIDECAR : base, keyword, query.words, query.year, qasTelegram]), running = activeQueries.get(activeKey), cached = recent.get(cacheKey);
-        const snapshot = (entry, pending = entry.pending) => result([...entry.rows.values()], query, entry.reason, pending, known, entry.channelPages || entry.indexPages);
+        // A manual archive search keeps the visible public choices in the UI.
+        // Don't spend its fresh validation budget on public posts while waiting.
+        const snapshot = (entry, pending = entry.pending) => result(entry.qasTelegramPending ? [] : entry.rows.values(), query,
+          entry.reason, pending, known, entry.channelPages || entry.indexPages || entry.helperPages, entry.channelProgress);
         if (_options.poll === true) {
           const existing = running || cached;
           return existing && existing.expires > now() ? snapshot(existing, existing.pending || !!existing.fast) : result([], query, '公开搜索检查已结束，请重试搜索');
@@ -470,7 +498,13 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         const continuing = history && web && !restart && !qasTelegram;
         const indexPage = continuing ? (history.indexPage + 1) % 3 : 0;
         const nextWords = new Map(continuing ? history.nextWords : []);
-        const entry = { rows: new Map(history ? history.rows : []), page, indexPage, nextWords, activeKey, controller: new AbortController(), deadline: now() + 45000, apiPending: true, pending: true, webRequested: web, expires: now() + 2 * 60_000 };
+        const rows = new Map();
+        if (history) for (const [path, row] of history.rows) {
+          const copy = { ...row };
+          delete copy[priority];
+          rows.set(path, copy);
+        }
+        const entry = { rows, page, indexPage, nextWords, activeKey, controller: new AbortController(), deadline: now() + 45000, apiPending: true, pending: true, webRequested: web, expires: now() + 2 * 60_000 };
         activeQueries.set(activeKey, entry);
         entry.timeout = setTimeout(() => entry.controller.abort(failure('公开搜索超时', 504)), 45000);
         let finish, foregroundTimer;
@@ -490,14 +524,20 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
         if (probeHelper) nextHelperProbe = now() + 10_000;
         if (paused && !probeHelper) report('已配置搜索接口正在暂缓重试，约 ' + (primary.url === SIDECAR ? Math.ceil((primary.retryAt - now()) / 1000) + ' 秒' : Math.ceil((primary.retryAt - now()) / 60_000) + ' 分钟') + '后重试');
         recent.set(cacheKey, entry); while (recent.size > 32) recent.delete(recent.keys().next().value);
-        const merge = rows => {
+        const merge = (rows, source) => {
           if (stopping || entry.controller.signal.aborted || entry.expires <= now()) return;
-          for (const row of rows) {
+          const bulkChannel = source === 'bulk';
+          let admitted = 0;
+          for (const row of bulkChannel ? ranked(rows, query) : rows) {
             const link = share(row.url, row.password || '');
-            if (!link || classifyQuarkCandidate(row.name, query) === 'unrelated') continue;
+            if (!link || classify(row.name, query) === 'unrelated') continue;
             const { publishedAt: rawDate, ...item } = row, publishedAt = timestamp(rawDate, now());
             const key = sharePath(link.url), previous = entry.rows.get(key);
+            if (bulkChannel && !previous && relevance(row, query) && ++admitted > 16) item[priority] = 1;
             mergeShare(entry.rows, { ...item, ...(publishedAt ? { publishedAt } : {}), ...(row[quarkPasswordDate] === undefined ? {} : { [passwordDate]: row[quarkPasswordDate] }) }, link);
+            const merged = entry.rows.get(key);
+            if (source === 'archive' || previous?.[priority] === -1) merged[priority] = -1;
+            else if (!bulkChannel) delete merged[priority];
             if (relevance(row, query) && !relevance(previous || {}, query)) entry.rows.get(key).name = row.name;
           }
           entry.rows = new Map(ranked(entry.rows.values(), query).slice(0, 128).map(row => [sharePath(row.url), row]));
@@ -511,8 +551,8 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           entry.qasTelegramPending = true;
           track(async () => {
             try {
-              const rows = await qasTelegramSearch(query.title, { signal: entry.controller.signal, deadline: entry.deadline });
-              merge(rows);
+              const rows = await qasTelegramSearch(query.title, { aliases: query.aliases, year: query.year, signal: entry.controller.signal, deadline: entry.deadline });
+              merge(rows, 'archive');
               if (rows.reason && !rows.partial) {
                 report('Telegram 归档搜索失败，' + rows.reason, true);
               } else {
@@ -531,10 +571,12 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
             try {
               const limit = Math.min(entry.deadline, now() + 22000);
               const status = await publicIndexSearch(query, {
-                page: indexPage, now, deadline: limit, signal: entry.controller.signal, onResults: merge,
+                page: indexPage, continuation: continuing ? history.indexContinuation : undefined,
+                now, deadline: limit, signal: entry.controller.signal, onResults: merge,
                 read: url => text(url, 5500, webRequest, 1024 * 1024, limit, false, entry.controller.signal),
               });
               entry.indexPages = status.more;
+              entry.indexContinuation = status.continuation;
               if (status.reason) report(status.reason);
             } catch (cause) { if (!stopping && !entry.controller.signal.aborted) report('公开索引搜索：' + safeFailure(cause).quarkPoolReason); }
             finally { entry.indexPending = false; settle(entry); }
@@ -553,6 +595,10 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
                     readSignal ? AbortSignal.any([entry.controller.signal, readSignal]) : entry.controller.signal, deferTimer?.()) });
                 merge(rows);
                 entry.channelPages = rows.pending === true;
+                if (rows.progress) {
+                  const { attemptedChannels: attempted, totalChannels: total, failedChannels: failed } = rows.progress;
+                  entry.channelProgress = { attempted, total, failed };
+                }
                 if (rows.reason) report('公开频道搜索：' + rows.reason);
                 if (!rows.pending) break;
               }
@@ -565,7 +611,43 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           if (history?.backups) backups.sort((a, b) => Number(history.backups.includes(a.url)) - Number(history.backups.includes(b.url)));
           const selected = [...(!paused || probeHelper ? [primary] : []), ...backups].slice(0, 2);
           entry.backups = selected.filter(row => row !== primary).map(row => row.url);
-          const attempts = selected.map(row => track(async () => {
+          const attempts = [];
+          // PanSou waits for the slowest plugin in aggregate mode. On the fixed
+          // local helper, race two independent reads through the same two slots.
+          // A plugin timeout must not quarantine a working channel transport.
+          const split = selected.includes(primary) && primary.url === SIDECAR && typeof telegramSearch === 'function' && !qasTelegram;
+          if (split) {
+            const offset = nextWords.get(SIDECAR) ?? 0;
+            const variants = quarkSearchTitleVariants(query.title);
+            const tgWords = [...new Set([variants[1] || query.title, query.title, ...query.aliases, ...query.words])];
+            let answered = false, remaining = 2, upstreamFailure;
+            for (const src of ['tg', 'plugin']) attempts.push(track(async () => {
+              const timeout = src === 'plugin' ? PLUGIN_TIMEOUT : API_TIMEOUT;
+              const word = (src === 'tg' ? tgWords : query.words)[offset];
+              const url = new URL(apiUrl(SIDECAR, word, forceRefresh));
+              url.searchParams.set('src', src);
+              try {
+                const started = () => {
+                  entry.helperPages = offset + 1 < query.words.length;
+                  nextWords.set(SIDECAR, (offset + 1) % query.words.length);
+                };
+                const body = await text(url.href, timeout, request, 2 * 1024 * 1024, Math.min(entry.deadline, now() + timeout), false, entry.controller.signal, started);
+                const links = compatible(body, now());
+                if (!links) throw failure('搜索接口响应格式不兼容');
+                answered = true; checked(primary, links);
+                merge(links, src === 'tg' ? 'bulk' : 'plugin');
+                return links.filter(link => !known.has(link) && relevance(link, query));
+              } catch (cause) {
+                if (!cause?.quarkPoolLocal && (cause?.searchBudgetMs ?? timeout) >= 5000) upstreamFailure = cause;
+                const reason = safeFailure(cause).quarkPoolReason;
+                report((src === 'tg' ? '助手公开频道：' : '助手公开插件：') + (reason === '搜索服务域名解析失败' ? '找不到搜索助手，请确认 pansou 服务已启动' : reason));
+                return [];
+              } finally {
+                if (!--remaining && !answered && upstreamFailure) failed(primary, upstreamFailure);
+              }
+            }));
+          }
+          for (const row of selected.filter(row => !split || row !== primary)) attempts.push(track(async () => {
             let answered = false, apiDeadline = deadline;
             // A slow first word can exhaust the API budget on every round.
             // Rotate only when this endpoint actually gets a network slot.

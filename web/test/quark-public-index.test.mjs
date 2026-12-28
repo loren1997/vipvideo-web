@@ -17,9 +17,9 @@ const page = cards => '<html><body>' + cards.join('') + '</body></html>';
 const options = { now: () => 0, deadline: 16000 };
 const empty = host => host === tv || host === htp ? page([]) : '{"code":200,"data":[]}';
 const response = (body, statusCode = 200) => Object.assign(Readable.from([body]), { headers: {}, statusCode });
-async function search(reader, overrides = {}, provider = createQuarkPublicIndexSearch()) {
+async function search(reader, { movie = query, ...overrides } = {}, provider = createQuarkPublicIndexSearch()) {
   const reads = [], rows = [];
-  const result = await provider(query, { ...options, ...overrides, onResults: batch => rows.push(...batch),
+  const result = await provider(movie, { ...options, ...overrides, onResults: batch => rows.push(...batch),
     read: async url => { const value = new URL(url); reads.push(value); return reader(value) ?? empty(value.host); } });
   return { ...result, rows, reads };
 }
@@ -35,6 +35,116 @@ test('indexes try full-width and compact names then alternate words within one U
   assert.deepEqual(await run(0), [true, { [tv]: '生化危机爆发夜', [api]: '生化危机：爆发夜', [forum]: '生化危机：爆发夜', [htp]: '生化危机：爆发夜' }]);
   assert.deepEqual(await run(1), [true, { [tv]: '生化危机：爆发夜', [api]: '生化危机爆发夜', [forum]: '生化危机爆发夜', [htp]: '生化危机爆发夜' }]);
   assert.deepEqual(await run(2), [false, { [tv]: 'Resident Evil', [api]: 'Resident Evil', [forum]: 'Resident Evil', [htp]: 'Resident Evil' }]);
+});
+
+test('more advances validated listings instead of repeating exhausted indexes, and stops after three rounds', async () => {
+  const movie = { title: '流浪地球', year: '2019' }, title = '流浪地球 (2019)';
+  const encoded = encodeURIComponent(movie.title);
+  const reader = u => {
+    if (u.host === htp) {
+      const current = Number(u.searchParams.get('paged') || 1);
+      return page(['<a href="https://houtupan.com/?s=' + encoded + '&#038;paged=' + (current + 1) + '">下页</a>',
+        '<article class="excerpt"><h2><a href="https://houtupan.com/?p=12">' + (current === 2 ? title : '流浪地球2 (2023)') +
+        '</a></h2><p class="note">[夸克网盘]]' + share + ' 导演</p></article>']);
+    }
+    if (u.host === tv) {
+      if (u.pathname === '/') return page(['<a href="https://www.quarktv.com/page/2?s=' + encoded + '">下一页</a>']);
+      if (u.pathname === '/page/2') return page([card(title)]);
+      return JSON.stringify({ post_id: 123, resources: [{ url: share + '2' }] });
+    }
+    if (u.host === forum) {
+      const offset = Number(u.searchParams.get('page[offset]'));
+      return JSON.stringify({ meta: { page: { offset, total: 70, limit: 20 } }, data: [topic(offset === 40 ? title : '流浪地球 (2014)', 'id')],
+        included: [post('id', share + '3')], links: { next: 'https://other.invalid/private' } });
+    }
+  };
+  const run = (page, continuation) => search(reader, { movie, page, continuation });
+  const first = await run(0);
+  assert.equal(first.more, true);
+  assert.deepEqual(first.rows, []);
+  const second = await run(1, first.continuation);
+  assert.deepEqual(second.rows.map(row => row.url).sort(), [share, share + '2']);
+  assert.equal(second.more, true);
+  assert.deepEqual(second.reads.map(url => url.host).sort(), [htp, forum, tv, tv]);
+  assert.equal(second.reads.find(url => url.host === htp).searchParams.get('paged'), '2');
+  assert.equal(second.reads.find(url => url.host === forum).searchParams.get('page[offset]'), '20');
+  const third = await run(2, second.continuation);
+  assert.deepEqual(third.reads.map(url => url.host).sort(), [htp, forum]);
+  assert.deepEqual(third.rows.map(row => row.url), [share + '3']);
+  assert.equal(third.more, false);
+});
+
+test('unrelated words, off-site URLs, out-of-order offsets and extra parameters never advertise a next page', async () => {
+  const result = await search(u => {
+    if (u.host === htp) return page(['<a href="https://houtupan.com/?s=other&amp;paged=2">2</a>']);
+    if (u.host === tv) return page(['<a href="https://www.quarktv.com.example/page/2?s=Test">2</a>',
+      '<a href="https://www.quarktv.com/page/2?s=Test&redirect=other">2</a>']);
+    if (u.host === forum) return JSON.stringify({ data: [], meta: { page: { offset: 1, total: 22, limit: 20 } } });
+  }, { movie: { title: 'Test' } });
+  assert.equal(result.more, false);
+  assert.equal(result.reads.length, 4);
+});
+
+test('a later round reads additional exact TV matches with at most two detail requests per round', async () => {
+  const reader = u => {
+    if (u.host !== tv) return;
+    if (u.pathname === '/') return page([card(), card(), card().replace('123', '234'), card().replace('123', '345')]);
+    const id = u.searchParams.get('post_id');
+    return JSON.stringify({ post_id: id, resources: [{ url: share + id }] });
+  };
+  const first = await search(reader);
+  assert.deepEqual(first.rows.map(row => row.url), [share + '123', share + '234']);
+  const second = await search(reader, { page: 1, continuation: first.continuation });
+  assert.deepEqual(second.rows.map(row => row.url), [share + '345']);
+  assert.equal(second.reads.filter(url => url.host === tv).length, 2);
+});
+
+test('the pool deduplicates TV post IDs across query spellings and clears them for a fresh retry', async () => {
+  const posts = [];
+  const pool = createQuarkSearchPool({
+    store: { meta: () => undefined, setMeta() {} },
+    request: async () => response('{"results":[]}'), googleSearch: async () => [],
+    publicIndexSearch: createQuarkPublicIndexSearch(),
+    webRequest: async url => {
+      const u = new URL(url);
+      if (u.host !== tv) return response(empty(u.host));
+      if (u.pathname === '/') return response(page([card()]));
+      posts.push(u.searchParams.get('post_id'));
+      return response(JSON.stringify({ post_id: 123, resources: [{ url: share }] }));
+    },
+  });
+  const round = async opts => {
+    const url = 'https://manual.example/api/search?kw=' + encodeURIComponent(query.title);
+    await readText(await pool.request(url, { year: query.year, ...opts }));
+    for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    await round({});
+    assert.deepEqual(posts, ['123']);
+    await round({ webSearch: true, forceRefresh: true });
+    assert.deepEqual(posts, ['123']);
+    await round({ webSearch: true, forceRefresh: true, restart: true });
+    assert.deepEqual(posts, ['123', '123']);
+  } finally { await pool.stop(); }
+});
+
+test('third round can use a second alias instead of repeating the first spelling', async () => {
+  const movie = { title: '片名', aliases: ['第一别名', 'Second Alias'], year: '2026' };
+  const result = await search(u => u.host === api ? JSON.stringify({ code: 200, data: [item('Second Alias (2026)')] }) : undefined,
+    { page: 2, movie });
+  assert.deepEqual(result.rows.map(row => row.url), [share]);
+  assert.ok(result.reads.every(u => [...u.searchParams.values()].includes('Second Alias')));
+});
+
+test('a punctuated film title can try both common spellings and still reach the next listing', async () => {
+  const reader = u => u.host === tv ? page(['<a href="https://www.quarktv.com/page/2?s=' + encodeURIComponent('我许可') + '">2</a>']) : undefined;
+  const first = await search(reader);
+  const second = await search(reader, { page: 1, continuation: first.continuation });
+  const third = await search(reader, { page: 2, continuation: second.continuation });
+  assert.deepEqual([first, second, third].map(result => {
+    const url = result.reads.find(u => u.host === tv);
+    return [url.pathname, url.searchParams.get('s')];
+  }), [['/', '我许可'], ['/', '我，许可'], ['/page/2', '我许可']]);
 });
 
 test('Houtupan binds a single explicit Quark excerpt to its own matching heading and never requests a result URL', async () => {
