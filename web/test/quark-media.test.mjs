@@ -10,6 +10,30 @@ const descriptor = (extra = {}) => ({
   headers: { cookie: '__puus=account-secret', 'user-agent': 'Official-web-agent', referer: 'https://pan.quark.cn/', authorization: 'do-not-forward' },
   allowCookieOrigins: ['https://video.quark.cn'], metadata: { name: '影片', category: 'movie', version: 'stable-v1' }, ...extra,
   episode: { type: 'hls', url: 'https://video.quark.cn/main.m3u8?sign=keep', colorSpace: 'sdr', ...extra.episode } });
+test('short-lived caption leases reuse only authorized segments and release their slot even for a long series', async () => {
+  let time = Date.now();
+  const cloud = createQuarkMedia({ now: () => time, quark: { playback: async () => descriptor({
+    episode: { type: 'mkv', url: 'https://video.quark.cn/original.mkv' }, metadata: { name: '第一集', size: 100, mode: 'download' },
+  }) } });
+  const lease = (id = 'a') => cloud.playback(id, { originalFile: true, owner: 'household', deferOriginalColor: true });
+  const part = { start: 85, end: 180, content: 'WEBVTT\n\n' };
+  const first = await lease();
+  first.rememberCaption(6, 90, part);
+  first.release();
+  assert.equal(first.caption(6, 90), undefined);
+  assert.equal((await lease('b')).caption(6, 90), undefined);
+  for (let n = 0; n < 70; n++) {
+    const active = await lease();
+    assert.deepEqual(active.caption(6, 100), part);
+    assert.equal(active.caption(6, 180), undefined);
+    assert.equal(active.caption(7, 100), undefined);
+    active.release();
+  }
+  time += 31 * 60 * 1000;
+  assert.equal((await lease()).caption(6, 100), undefined);
+  cloud.invalidate();
+});
+
 async function fixture(t, options = {}) {
   const calls = [], cloud = createQuarkMedia({ quark: { playback: async () => descriptor() }, request: async (url, input) => {
     calls.push({ url: String(url), headers: input.headers });

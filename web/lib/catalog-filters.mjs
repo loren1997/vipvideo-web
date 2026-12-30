@@ -96,6 +96,15 @@ export function matchesQuarkGenre(item, genre) {
 
 export const quarkTitleKey = value => String(value ?? '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 
+export function quarkTitleQuery(value) {
+  const text = value.normalize('NFKC').trim(), search = quarkTitleKey(text);
+  const dated = /^(.+?)(?:\s+|\s*[(【\[])\s*((?:18|19|20)\d{2})[)】\]]?$/u.exec(text);
+  const parts = [...new Set((dated?.[1] || text).split(/\s+/u).map(quarkTitleKey).filter(Boolean))];
+  if (!parts.length || parts.length > 6 || !dated && parts.length < 2) return { search };
+  // Keep the entire query for titles that really end in a year, e.g. Blade Runner 2049.
+  return { search, searchParts: parts, ...(dated ? { searchYear: dated[2] } : {}) };
+}
+
 export function quarkTitleNames(item) {
   return [...new Set([item.title, item.originalTitle, item.englishTitle, ...(item.aliases || [])].map(quarkTitleKey).filter(Boolean))];
 }

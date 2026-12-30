@@ -107,6 +107,22 @@ test('ASSRT lists equally compatible files and refreshes only the chosen file li
   assert.equal(f.requests.at(-1).options.headers.authorization, undefined);
 });
 
+test('ASSRT auto mode chooses one same-source subtitle and can switch via a refreshed link', async () => {
+  const matched = row(602333, '火遮眼 (2025)', '火遮眼.2025.MA.WEB-DL');
+  const f = fixture(url => {
+    if (url.pathname.endsWith('/search')) return replies([matched]);
+    if (url.pathname.endsWith('/detail')) return replies([{ ...matched, filelist: [
+      file(602333, '火遮眼.2025.简体.A.srt'), file(602333, '火遮眼.2025.简体.B.srt', 2),
+    ] }]);
+    return { body: SRT };
+  });
+  const result = await f.lookup(MOVIE, { apiKey: KEY, preferCompatible: true, includeCandidates: true });
+  assert.equal(result.status, 'found');
+  assert.equal(result.candidates.length, 1);
+  assert.equal((await result.candidates[0].load({ apiKey: KEY })).status, 'found');
+  assert.match(f.requests.at(-1).url.pathname, /\/2\/.*B\.srt$/);
+});
+
 test('ASSRT direct caption links must belong to the requested record and approved host', async () => {
   const matched = row(602333, '火遮眼 (2025)', '火遮眼 (2025) WEB-DL');
   const filename = '火遮眼.2025.chs.srt';

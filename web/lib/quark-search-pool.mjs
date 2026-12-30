@@ -185,10 +185,11 @@ const result = (rows, query, reason, pending = false, known = knownSharePaths(),
   return Object.assign(Readable.from([body]), { statusCode: 200, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } });
 };
 
-export function createQuarkSearchPool({ store, request = createQuarkSearchRequest(), discoveryRequest = createQuarkPublicRequest(), webRequest = createQuarkPublicRequest(), googleSearch = searchGoogleQuark, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, getSearchApi, now = Date.now } = {}) {
+export function createQuarkSearchPool({ store, request = createQuarkSearchRequest(), discoveryRequest = createQuarkPublicRequest(), webRequest = createQuarkPublicRequest(), googleSearch = searchGoogleQuark, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, cloudSaverSearch, getSearchApi, now = Date.now } = {}) {
   if (!store?.meta || !store?.setMeta) throw new TypeError('Search pool requires store metadata');
   let state = { candidates: [], retired: [], lastDiscovery: 0, lastHealth: 0, healthCursor: 0, discoveryCursor: 0, discoveryError: '' };
   let active = 0, timer, started = false, stopping = false, discoveryJob, currentPrimary;
+  let cloudSaver = typeof cloudSaverSearch === 'function' ? { state: 'ready' } : undefined;
   let nextHelperProbe = 0;
   const waiting = [], jobs = new Set(), recent = new Map(), rendered = new Map(), activeQueries = new Map();
   const googleCooldown = createGoogleSearchCooldown({ now });
@@ -361,6 +362,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
   function status() {
     const automatic = state.candidates.filter(row => row.automatic && row.url !== currentPrimary);
     return { enabled: !stopping, discovering: !!discoveryJob, lastDiscovery: state.lastDiscovery, lastHealth: state.lastHealth,
+      ...(cloudSaver ? { cloudSaver: { ...cloudSaver } } : {}),
       healthy: automatic.filter(row => row.status === 'healthy' && row.retryAt <= now()).length,
       pending: automatic.filter(row => row.status === 'pending').length,
       suspended: automatic.filter(row => row.status === 'paused').length,
@@ -406,7 +408,7 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
     timer.unref?.();
   }
   function settle(entry) {
-    entry.pending = entry.apiPending || entry.renderPending || entry.telegramPending || entry.indexPending || entry.qasTelegramPending;
+    entry.pending = entry.apiPending || entry.renderPending || entry.telegramPending || entry.indexPending || entry.qasTelegramPending || entry.cloudSaverPending;
     entry.expires = now() + 2 * 60_000;
     if (!entry.pending) {
       clearTimeout(entry.timeout);
@@ -547,6 +549,29 @@ export function createQuarkSearchPool({ store, request = createQuarkSearchReques
           if (entry.webRequested) entry.startRender();
           resolve();
         }, 150); })]).finally(() => clearTimeout(foregroundTimer));
+        if (cloudSaver && !qasTelegram && !(continuing && history.cloudSaverComplete)) {
+          entry.cloudSaverPending = true;
+          track(async () => {
+            try {
+              const rows = await cloudSaverSearch(query.title, { aliases: query.aliases, year: query.year,
+                signal: entry.controller.signal, deadline: entry.deadline });
+              if (stopping || entry.controller.signal.aborted) return;
+              if (rows.reason) {
+                cloudSaver = { state: 'unavailable', checkedAt: now() };
+                report(rows.reason);
+              } else {
+                merge(rows, 'cloudsaver');
+                entry.cloudSaverComplete = true;
+                cloudSaver = { state: 'ok', checkedAt: now(), count: rows.length };
+              }
+            } catch {
+              if (!stopping && !entry.controller.signal.aborted) {
+                cloudSaver = { state: 'unavailable', checkedAt: now() };
+                report('CloudSaver 搜索暂时不可用');
+              }
+            } finally { entry.cloudSaverPending = false; settle(entry); }
+          });
+        } else if (continuing && history.cloudSaverComplete) entry.cloudSaverComplete = true;
         if (qasTelegram && typeof qasTelegramSearch === 'function') {
           entry.qasTelegramPending = true;
           track(async () => {

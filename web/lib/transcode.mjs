@@ -13,6 +13,8 @@ const qualities = new Map([[720, { width: 1280, bitrate: 2500, maxrate: 3500 }],
 const inputFormats = { hls: 'hls', mp4: 'mov', mkv: 'matroska', webm: 'matroska', avi: 'avi', mpegts: 'mpegts' };
 const rawInputFormats = 'mov,matroska,webm,mpegts,avi';
 const bitmapFormats = new Map([['hdmv_pgs_subtitle', 'PGS'], ['dvd_subtitle', 'VobSub'], ['dvb_subtitle', 'DVB']]);
+const textFormats = new Map([['subrip', 'SRT'], ['srt', 'SRT'], ['ass', 'ASS'], ['ssa', 'ASS'], ['webvtt', 'VTT'], ['mov_text', 'TEXT'], ['text', 'TEXT']]);
+const captionSegment = 90;
 const validBitmapIndex = index => Number.isSafeInteger(index) && index >= 0 && index <= 1023;
 const colorSpaces = new Set(['sdr', 'pq', 'hlg', 'dolby-vision', 'hdr', 'unknown', 'browser-default']);
 const sourceTransportHints = new Map([
@@ -27,6 +29,21 @@ const encoderSignals = new Set(['SIGABRT', 'SIGBUS', 'SIGILL', 'SIGKILL', 'SIGPI
 const failure = (message, status = 502, cause) => Object.assign(new Error(message, cause ? { cause } : undefined), { status });
 const wait = milliseconds => new Promise(done => setTimeout(done, milliseconds));
 const diagnostics = value => String(value).replace(/https?:\/\/[^\s'"<>]+/gi, '[媒体链接]').replace(/[\x00-\x08\x0b-\x1f]/g, '').slice(-4096);
+function trackLanguage(tags) {
+  const label = [tags?.language, tags?.title].filter(value => typeof value === 'string').join(' ').normalize('NFKC').replace(/_/g, '-');
+  if (/简体|簡體|简中|簡中|简英|簡英|\b(?:chs|zh-cn|zh-sg|hans|simplified)\b/i.test(label)) return 'zh-Hans';
+  if (/繁体|繁體|繁中|繁英|\b(?:cht|zh-tw|zh-hk|hant|traditional)\b/i.test(label)) return 'zh-Hant';
+  return /中文|中英|国语|國語|普通话|普通話|\b(?:zho|chi|zh|cmn|mandarin|chinese)\b/i.test(label) ? 'zh' : 'other';
+}
+
+function subtitleTracksOf(streams, formats) {
+  return streams.filter(track => track?.codec_type === 'subtitle' && formats.has(track.codec_name) && validBitmapIndex(track.index)).slice(0, 32).map(track => {
+    const format = formats.get(track.codec_name);
+    const label = [track.tags?.title, track.tags?.language].find(value => typeof value === 'string' && value.trim() && value !== 'und');
+    const name = label?.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) || `轨道 ${track.index} · ${format}`;
+    return { index: track.index, name, format, ...(formats === textFormats ? { language: trackLanguage(track.tags) } : {}) };
+  });
+}
 const notSeekable = () => Object.assign(failure('原文件暂不支持定位续播，请从头播放或换官方在线线路', 409), { code: 'TRANSCODE_INPUT_NOT_SEEKABLE' });
 function segmentsForReserve(lines, seconds) {
   const segments = new Set();
@@ -57,9 +74,9 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   const allowSoftware = String(env.TRANSCODE_ALLOW_SOFTWARE ?? 'true').toLowerCase() !== 'false';
   const executable = env.FFMPEG_PATH || 'ffmpeg';
   const probeExecutable = env.FFPROBE_PATH || (env.FFMPEG_PATH ? join(dirname(executable), platform === 'win32' ? 'ffprobe.exe' : 'ffprobe') : 'ffprobe');
-  let current, inspection, available, availability, availabilityAttempt, closed = false, lastError;
+  let current, inspection, captionTask, available, availability, availabilityAttempt, closed = false, lastError;
 
-  function runProcess(args, onStderr, { command = executable, capture = false } = {}) {
+  function runProcess(args, onStderr, { command = executable, capture = false, maxBytes = 65536 } = {}) {
     const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', capture ? 'pipe' : 'ignore', 'pipe'] });
     let finish;
     const attempt = { child, done: false, error: null, code: null, signal: null, stderr: '', stdout: '', stdoutBytes: 0, promise: new Promise(done => { finish = done; }) };
@@ -68,9 +85,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     // ffprobe JSON is complete only after its output pipe closes.
     child.once(capture ? 'close' : 'exit', (code, signal) => settle(code, null, signal));
     child.stderr?.on('data', chunk => { attempt.stderr = (attempt.stderr + String(chunk)).slice(-16_384); onStderr?.(String(chunk)); });
+    if (capture) child.stdout?.setEncoding?.('utf8');
     if (capture) child.stdout?.on('data', chunk => {
       attempt.stdoutBytes += Buffer.byteLength(chunk);
-      if (attempt.stdoutBytes <= 65536) attempt.stdout += String(chunk);
+      if (attempt.stdoutBytes <= maxBytes) attempt.stdout += String(chunk);
       else if (!attempt.oversized) { attempt.oversized = true; try { child.kill('SIGTERM'); } catch (error) { logger.error('停止 HDR 色彩检查失败', diagnostics(error.message)); } }
     });
     if (platform === 'linux' && Number.isInteger(child.pid) && child.pid > 0) {
@@ -104,7 +122,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     })();
     return availability;
   }
-  const valid = task => !closed && !task.stopped && (task.inspectOnly ? inspection === task : current === task) && (() => { try { return task.valid() === true; } catch { return false; } })();
+  const valid = task => !closed && !task.stopped && (task.caption ? captionTask === task : task.inspectOnly ? inspection === task : current === task) && (() => { try { return task.valid() === true; } catch { return false; } })();
   const assertValid = task => { if (task?.inputError) throw task.inputError; if (!valid(task)) throw failure('播放会话或资源配置已变更，请重新打开影片', 409); };
   function recordRuntimeFailure(task, reason, message, fields = {}) {
     if (!task.acceleration || task.runtimeFailure || !valid(task)) return;
@@ -143,6 +161,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       await removeOutput(task);
       if (current === task) current = undefined;
       if (inspection === task) inspection = undefined;
+      if (captionTask === task) captionTask = undefined;
     })().finally(() => { delete task.cleaning; });
     return task.cleaning;
   }
@@ -186,7 +205,8 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   function guardSourceRead(task, req, res) {
     const scope = task.probeReads || task.encoderReads;
     if (!scope) return;
-    const encoder = scope.encoding === true, windowLimit = (encoder ? 8 : 2) * 1024 * 1024;
+    const encoder = scope.encoding === true, windowLimit = (encoder || scope.caption ? 8 : 2) * 1024 * 1024;
+    const byteLimit = (scope.caption ? 192 : 16) * 1024 * 1024;
     const reject = (issue, error, details = {}) => {
       if (!scope.error) {
         scope.error = error || (encoder
@@ -238,13 +258,13 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       return true;
     };
     // MP4 may seek across many top-level mdat headers before reaching its moov.
-    const requestLimit = task.type === 'mp4' ? 64 : 16;
+    const requestLimit = scope.caption ? 96 : task.type === 'mp4' ? 64 : 16;
     if (scope.closed || scope.error || !encoder && scope.requests >= requestLimit) throw reject('read-limit');
     const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || 'bytes=0-');
     if (!match) throw reject('request-range');
     const start = Number(match[1]), wantedEnd = match[2] ? Number(match[2]) : undefined;
     if (!Number.isSafeInteger(start) || start < 0 || wantedEnd !== undefined && (!Number.isSafeInteger(wantedEnd) || wantedEnd < start)) throw reject('request-range');
-    const remaining = encoder ? Infinity : 16 * 1024 * 1024 - scope.bytes - scope.reserved;
+    const remaining = encoder ? Infinity : byteLimit - scope.bytes - scope.reserved;
     const window = Math.min(windowLimit, req.method === 'HEAD' ? windowLimit : remaining);
     if (window <= 0 || !Number.isSafeInteger(start + window - 1) || scope.total !== undefined && start >= scope.total) throw reject('request-range');
     const end = Math.min(start + window - 1, wantedEnd ?? Infinity, scope.total === undefined ? Infinity : scope.total - 1);
@@ -285,7 +305,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (res.destroyed || released) return false;
       if (!headers(res.statusCode)) return false;
       const size = typeof chunk === 'string' ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined) : chunk?.byteLength || 0;
-      if (size > left || !encoder && scope.bytes + size > 16 * 1024 * 1024) { reject('excess-body'); return false; }
+      if (size > left || !encoder && scope.bytes + size > byteLimit) { reject('excess-body'); return false; }
       left -= size; reserved -= size; scope.reserved -= size; scope.bytes += size;
       if (size > 0) {
         scope.lastReadAt = now();
@@ -478,15 +498,68 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (task.probeAttempt === attempt) delete task.probeAttempt;
     }
   }
-  async function bitmapSubtitles({ episode, owner, valid: isValid, mediaOverride, proxyPath = '/api/media', signal } = {}) {
+  async function extractSegment(task, { index, position }) {
+    const end = (Math.floor(position / captionSegment) + 1) * captionSegment;
+    const start = Math.max(0, end - captionSegment - 5);
+    const duration = end - start;
+    const probe = task.probeReads;
+    await stopReadScope(task, probe);
+    assertValid(task);
+    const scope = task.probeReads = { caption: true, total: probe.total, bytes: 0, reserved: 0, requests: 0, responses: new Set() };
+    const failed = new Promise(done => { scope.failed = done; });
+    // A sparse subtitle alone can make FFmpeg read until the next cue, even
+    // with -t. Copy video packets to the null muxer as a clock without decoding.
+    // Stop once the clock passes the window, even if the next cue is hours away.
+    let tail = '', reachedEnd = false, timer, stopAtBoundary, elapsed = 0;
+    const boundary = new Promise(done => { stopAtBoundary = done; });
+    const progress = chunk => {
+      const lines = (tail + chunk).split('\n');
+      tail = lines.pop().slice(-128);
+      for (const line of lines) {
+        const value = /^out_time_us=(\d+)\r?$/.exec(line)?.[1];
+        if (value) elapsed = Number(value);
+        if (line.trim() === 'progress=continue' && elapsed >= (duration + 1) * 1_000_000) {
+          reachedEnd = true;
+          stopAtBoundary();
+        }
+      }
+    };
+    const attempt = task.attempt = runProcess(['-nostdin', '-v', 'error', '-nostats', '-stats_period', '0.1', '-progress', 'pipe:2',
+      '-threads', '1', '-protocol_whitelist', 'http,tcp', '-format_whitelist', rawInputFormats,
+      '-analyzeduration', '1000000', '-probesize', '1048576', '-reconnect', '1', '-reconnect_delay_max', '0',
+      ...(task.type === 'mp4' ? ['-ignore_chapters', '1'] : []), '-ss', String(start), '-i', task.input,
+      '-map', '0:V:0', '-c:v', 'copy', '-t', String(duration + 3), '-f', 'null', 'pipe:2',
+      '-map', '0:' + index, '-vn', '-an', '-dn', '-c:s', 'webvtt', '-t', String(duration),
+      '-output_ts_offset', String(start), '-flush_packets', '1', '-f', 'webvtt', 'pipe:1'],
+      progress, { capture: true, maxBytes: 256 * 1024 });
+    try {
+      await Promise.race([attempt.promise, boundary, failed, new Promise(done => { timer = setTimeout(done, 35000); })]);
+      if (reachedEnd && !attempt.done) await terminate(attempt);
+      assertValid(task);
+      if (scope.error) throw failure('原文件读取失败，无法提取内嵌文字字幕', scope.error.status);
+      if (!attempt.done) throw failure('提取内嵌文字字幕超时，请稍后重试', 504);
+      if (attempt.error || attempt.oversized || !reachedEnd && attempt.code !== 0) throw failure('无法提取内嵌文字字幕');
+      const content = attempt.stdout.trim() && attempt.stdout.trim() !== 'WEBVTT' ? attempt.stdout : 'WEBVTT\n\n';
+      if (!/^WEBVTT(?:\r?\n|$)/.test(content) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]|<(?:!doctype|html|head|body|script)\b/i.test(content)) {
+        throw failure('原文件的内嵌文字字幕格式无效');
+      }
+      return { start, end, content };
+    } finally { clearTimeout(timer); }
+  }
+  async function inspectSubtitles({ episode, owner, valid: isValid, mediaOverride, proxyPath = '/api/media', signal } = {}, segment) {
     const selectedMedia = mediaOverride ?? media;
     if (!enabled || closed) throw failure('兼容播放已关闭', 503);
     if (!selectedMedia?.playback || !selectedMedia?.serve || typeof owner !== 'string' || !owner || owner.length > 256 || typeof isValid !== 'function' ||
         !Object.hasOwn(inputFormats, episode?.type) || typeof episode.url !== 'string' || episode.url.length > 8192 || !/^\/api\/[a-z0-9/_-]{1,120}$/.test(proxyPath)) throw failure('字幕轨道查询参数无效', 400);
-    if (episode.type === 'hls') return [];
-    if (inspection && !inspection.stopped) throw failure('媒体检查繁忙，请稍后查询内嵌字幕', 409);
+    if (episode.type === 'hls') {
+      if (segment) throw failure('此播放线路没有可提取的原文件字幕', 409);
+      return { tracks: [], textTracks: [] };
+    }
+    if (segment ? captionTask : inspection && !inspection.stopped) throw failure('媒体检查繁忙，请稍后查询内嵌字幕', 409);
     const url = validateUrl(episode.url).href;
-    const task = inspection = { owner, valid: () => !signal?.aborted && isValid(), stopped: false, type: episode.type, inspectOnly: true, position: 0, media: selectedMedia, proxyPath };
+    const task = { owner, valid: () => !signal?.aborted && isValid(), stopped: false, type: episode.type, inspectOnly: true, caption: !!segment, position: 0, media: selectedMedia, proxyPath };
+    if (segment) captionTask = task;
+    else inspection = task;
     const scope = task.probeReads = { bytes: 0, reserved: 0, requests: 0, responses: new Set() };
     const failed = new Promise(done => { scope.failed = done; });
     const abort = () => { void cleanup(task).catch(error => logger.error('停止内嵌字幕检查失败', diagnostics(error.message))); };
@@ -501,6 +574,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         '-analyzeduration', '1000000', '-probesize', '1048576', '-reconnect', '1', '-reconnect_delay_max', '0',
         ...(task.type === 'mp4' ? ['-ignore_chapters', '1'] : []), '-i', task.input, '-select_streams', 's', '-show_entries', 'stream=index,codec_name,codec_type:stream_tags=title,language', '-of', 'json'], undefined, { command: probeExecutable, capture: true });
       await Promise.race([attempt.promise, failed, new Promise(done => { timer = setTimeout(done, 15000); })]);
+      clearTimeout(timer);
       assertValid(task);
       if (scope.error) throw failure('原文件读取失败，无法检查内嵌字幕', scope.error.status);
       if (!attempt.done) throw failure('检查内嵌字幕超时，请稍后重试', 504);
@@ -508,15 +582,23 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       let result;
       try { result = JSON.parse(attempt.stdout); } catch { throw failure('原文件的字幕轨道信息无效'); }
       if (!Array.isArray(result?.streams)) throw failure('原文件的字幕轨道信息无效');
-      return result.streams.filter(track => track?.codec_type === 'subtitle' && bitmapFormats.has(track.codec_name) && validBitmapIndex(track.index)).slice(0, 32).map(track => {
-        const format = bitmapFormats.get(track.codec_name);
-        const label = [track.tags?.title, track.tags?.language].find(value => typeof value === 'string' && value.trim() && value !== 'und');
-        const name = label?.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) || `轨道 ${track.index} · ${format}`;
-        return { index: track.index, name, format };
-      });
+      const textTracks = subtitleTracksOf(result.streams, textFormats);
+      if (!segment) return { tracks: subtitleTracksOf(result.streams, bitmapFormats), textTracks };
+      if (!textTracks.some(track => track.index === segment.index) || result.streams.filter(row => row?.index === segment.index).length !== 1) {
+        throw failure('原文件没有这条文字字幕轨道', 409);
+      }
+      return await extractSegment(task, segment);
     } finally {
       clearTimeout(timer); signal?.removeEventListener('abort', abort); await cleanup(task);
     }
+  }
+  async function bitmapSubtitles(input) {
+    return (await inspectSubtitles(input)).tracks;
+  }
+  async function embeddedSubtitle(input = {}) {
+    const { index, position } = input;
+    if (!validBitmapIndex(index) || !Number.isSafeInteger(position) || position < 0 || position >= 86400) throw failure('文字字幕轨道或时间无效', 400);
+    return inspectSubtitles(input, { index, position });
   }
   function argumentsFor(task, acceleration) {
     const { width, bitrate, maxrate } = qualities.get(task.quality);
@@ -583,6 +665,8 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   }
   return {
     bitmapSubtitles,
+    subtitleTracks: input => inspectSubtitles(input),
+    embeddedSubtitle,
     async status() { return { available: enabled && !closed ? await installed() : available === true, enabled: enabled && !closed, acceleration: preference, running: !!current && !current.stopped, ...(lastError ? { error: lastError } : {}) }; },
     async inspectColor({ episode, sourceColorSpace = 'unknown', owner, valid: isValid, mediaOverride, proxyPath = '/api/media', signal, timeout = 3000 } = {}) {
       const selectedMedia = mediaOverride ?? media;
@@ -711,6 +795,6 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       await pipeline(createReadStream(path, { start, end }), res);
     },
     async cancel(id, owner) { if (!current || current.id !== id) return false; if (current.owner !== owner) throw failure('只能停止当前设备发起的兼容播放', 403); await cleanup(current); return true; },
-    async close() { closed = true; if (inspection) await cleanup(inspection); if (current) await cleanup(current); await terminate(availabilityAttempt); },
+    async close() { closed = true; if (inspection) await cleanup(inspection); if (captionTask) await cleanup(captionTask); if (current) await cleanup(current); await terminate(availabilityAttempt); },
   };
 }

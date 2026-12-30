@@ -86,6 +86,10 @@ test('title search reads cached titles and aliases across categories while provi
   assert.deepEqual((await catalog.browseCombined({ category: 'tv', q: 'furious-world', country: '加拿大' })).items.map(item => item.id), ['2']);
   assert.deepEqual((await catalog.browseCombined({ q: '遮眼', year: '2025' })).items.map(item => item.id), ['1']);
   assert.deepEqual((await catalog.browseCombined({ q: 'Furious', year: '2024' })).items, []);
+  assert.deepEqual((await catalog.browseCombined({ q: '眼 火 2025' })).items.map(item => item.id), ['1']);
+  assert.deepEqual((await catalog.browseCombined({ q: '火 Furious（2025）' })).items.map(item => item.id), ['1']);
+  assert.deepEqual((await catalog.browseCombined({ q: '火 Furious 2024' })).items, []);
+  await assert.rejects(catalog.browseCombined({ q: 'fur ious', catalogRevision: results.catalogRevision }), { status: 409 });
   await assert.rejects(catalog.browseCombined({ q: 'another title', catalogRevision: results.catalogRevision }), { status: 409 });
   await assert.rejects(catalog.browseCombined({ q: 'a'.repeat(121) }), { status: 400 });
 });

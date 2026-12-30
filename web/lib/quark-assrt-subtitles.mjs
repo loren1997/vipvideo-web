@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { requestQuarkSubtitle as networkRequest, readBuffer, readText } from './network.mjs';
-import { decodeSubtitle, filenameEpisode, releaseOf, releaseRank, subtitleTitleKey } from './quark-online-subtitles.mjs';
+import { compatibleEdition, decodeSubtitle, episodeForSeason, filenameEpisode, releaseOf, releaseRank, subtitleQueries, subtitleTitleKey } from './quark-online-subtitles.mjs';
 
 const API = 'https://api.assrt.net/v1/sub/';
 const FILE_HOSTS = new Set(['file0.assrt.net']);
@@ -85,10 +85,11 @@ function availableFiles(row, id, lookup, score) {
     if (!type || !language || Number(file.size) > MAX_FILE) return [];
     const fileRank = releaseRank(lookup.release, [name]), year = yearToken.exec(name)?.[1];
     if (fileRank < 0 || year && lookup.years.size && !lookup.years.has(year)) return [];
-    const coordinates = filenameEpisode(name);
+    const coordinates = episodeForSeason(name, lookup.series && lookup.season);
     if (coordinates === null || coordinates && (!lookup.series || coordinates.season !== lookup.season || coordinates.episode !== lookup.episode)) return [];
     const url = directUrl(file.url, id, name);
-    return url ? [{ id, name, url: url.href, path: url.pathname, type, language, score: score + fileRank }] : [];
+    return url ? [{ id, name, url: url.href, path: url.pathname, type, language, score: score + fileRank,
+      compatible: compatibleEdition(lookup.release, [row.videoname, row.filename, name]) }] : [];
   });
 }
 
@@ -159,7 +160,7 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     } };
   }
 
-  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false } = {}) {
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9]{32}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -171,7 +172,7 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     if (!titles.size || series && (!Number.isInteger(season) || season < 1 || season > 99 || !Number.isInteger(episode) || episode < 1 || episode > 999)) return { status: 'ambiguous' };
     const seconds = Number(info.duration), duration = Number.isFinite(seconds) && seconds >= 60 && seconds <= 86400 ? seconds : 0;
     const lookup = { titles, years, series, season, episode, release, duration, localTitle: names.some(name => /\p{Script=Han}/u.test(name)) };
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), names, [...years], series, season, episode, release.key, duration, includeCandidates]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), names, [...years], series, season, episode, release.key, duration, includeCandidates, preferCompatible]);
     const stored = cache.get(cacheKey);
     if (stored && stored.until > now()) return structuredClone(stored.result);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
@@ -179,7 +180,7 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     active++;
     try {
       const matches = new Map();
-      for (const name of names.slice(0, 2)) {
+      for (const name of subtitleQueries(names)) {
         const q = series ? name + ' S' + String(season).padStart(2, '0') + 'E' + String(episode).padStart(2, '0')
           : name.length < 3 && years.size ? name + ' ' + [...years][0] : name;
         if (q.length < 3) continue;
@@ -202,12 +203,16 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
       let result = { status: matches.size ? 'ambiguous' : 'missing' };
       const sorted = [...candidates.values()].sort((a, b) => b.score - a.score || b.language - a.language);
       const [first, second] = sorted;
-      if (first && second?.score === first.score && second.language === first.language && includeCandidates) {
+      const tied = first && second?.score === first.score && second.language === first.language;
+      if (tied && !(preferCompatible && first.compatible)) {
         requestSignal.throwIfAborted();
-        return { status: 'ambiguous', candidates: sorted.filter(file => file.score === first.score && file.language === first.language).slice(0, 4).map(file => choice(file, lookup)) };
-      } else if (first && (!second || first.score !== second.score || first.language !== second.language)) {
+        if (includeCandidates) return { status: 'ambiguous', candidates: sorted.filter(file => file.score === first.score && file.language === first.language).slice(0, 4).map(file => choice(file, lookup)) };
+      } else if (first) {
         const selected = await download(first, requestSignal);
         if (selected.status === 'found') result = selected;
+        if (preferCompatible && includeCandidates && second && !requestSignal.aborted) {
+          return { ...result, candidates: sorted.slice(1, 5).map(file => choice(file, lookup)) };
+        }
       }
       requestSignal.throwIfAborted();
       cache.delete(cacheKey);

@@ -7,7 +7,7 @@ const failure = (message, status = 403) => Object.assign(new Error(message), { s
 const colors = new Set(['sdr', 'pq', 'hlg', 'dolby-vision', 'hdr', 'unknown', 'browser-default']);
 
 export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Date.now, visible = () => {}, probeColor } = {}) {
-  const leases = new Map(), colorCache = new Map(), inspector = probeColor ? undefined : createTranscoder();
+  const leases = new Map(), colorCache = new Map(), captionCache = new Map(), inspector = probeColor ? undefined : createTranscoder();
   probeColor ||= input => inspector.inspectColor(input);
   let generation = 0, queued = 0, colorTail = Promise.resolve();
   function valid(lease) { return lease.generation === generation && lease.expires > now() && leases.get(lease.id) === lease && lease.authorized(); }
@@ -251,6 +251,23 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
         ...(episode.colorSpace ? { colorSpace: episode.colorSpace } : {}),
         ...(lease.master ? { quality: '自动画质' } : Number.isSafeInteger(episode.width) && Number.isSafeInteger(episode.height) ? { quality: `${episode.width}×${episode.height}` } : metadata.quality ? { quality: Number.isSafeInteger(metadata.quality.width) && Number.isSafeInteger(metadata.quality.height)
           ? `${metadata.quality.width}×${metadata.quality.height}` : String(metadata.quality).slice(0, 100) } : {}) };
+      if (originalFile) {
+        // Every hit still needs a fresh authenticated, owned-file lease. Signed
+        // URLs may rotate between requests for the same registered video.
+        const key = (index, position) => JSON.stringify([assetId, metadata.size, metadata.name, index, Math.floor(position / 90)]);
+        lease.caption = (index, position) => {
+          const item = captionCache.get(key(index, position));
+          if (item && item.expires > now() && valid(lease)) return item.result;
+        };
+        lease.rememberCaption = (index, position, result) => {
+          if (!valid(lease) || Buffer.byteLength(result.content) > 256 * 1024) return;
+          captionCache.set(key(index, position), { result, expires: now() + 30 * 60000 });
+          while (captionCache.size > 24) captionCache.delete(captionCache.keys().next().value);
+        };
+      }
+      lease.release = () => {
+        if (leases.get(id) === lease) { leases.delete(id); close(lease); }
+      };
       return lease;
     },
     async serve(req, res, id, token) {
@@ -274,6 +291,7 @@ export function createQuarkMedia({ quark, request = requestQuarkMedia, now = Dat
     invalidate() {
       generation++;
       colorCache.clear();
+      captionCache.clear();
       for (const lease of leases.values()) close(lease);
       leases.clear();
     },

@@ -60,6 +60,33 @@ test('episode metadata and strict filename proof select the one requested file i
   assert.equal(f.requests[1].url.pathname, '/subtitle/upload1/episode4');
 });
 
+test('SubDL auto mode can pick a matching EP-only entry with verified pack season, retaining another version', async () => {
+  const show = { name: 'Example', type: 'tv', imdb_id: 'tt1000000', year: 2026 };
+  const named = (label, id) => file(label, { file_n_id: id, url: '/subtitle/upload1/' + id });
+  const f = fixture(url => url.hostname === 'api.subdl.com' ? response(url, { results: [show], subtitles: [pack([
+    named('第05集.chs.srt', 'wrong'), named('S01E04.srt', 'wrongseason'), named('EP04-05.chs.srt', 'range'),
+    named('EP04.chs.srt', 'one'), named('第04集.chs.srt', 'two'),
+  ], { season: 2, full_season: true, release_name: 'Example.S02.WEB-DL' })] }) : response(url, SRT));
+  const result = await f.lookup({ title: show.name, series: true, imdbId: show.imdb_id, releaseName: 'Example.S02E04.WEB-DL.mkv' },
+    { apiKey: KEY, includeCandidates: true, preferCompatible: true });
+  assert.equal(result.status, 'found');
+  assert.equal(f.requests.at(-1).url.pathname, '/subtitle/upload1/one');
+  assert.equal(result.candidates.length, 1);
+  assert.equal((await result.candidates[0].load()).status, 'found');
+  assert.equal(f.requests.at(-1).url.pathname, '/subtitle/upload1/two');
+});
+
+test('SubDL auto mode retries the next verified file when a specific download expired', async () => {
+  const f = fixture(url => url.hostname === 'api.subdl.com' ? response(url, { results: [TITLE], subtitles: [pack([
+    file('Dune.2021.WEB-DL.A.srt'),
+    file('Dune.2021.WEB-DL.B.srt', { file_n_id: 'file2', url: '/subtitle/upload1/file2' }),
+  ])] }) : response(url, SRT, url.pathname.endsWith('/file1') ? 404 : 200));
+  const result = await f.lookup({ title: 'Dune', year: 2021, releaseName: 'Dune.2021.WEB-DL.mkv' },
+    { apiKey: KEY, preferCompatible: true });
+  assert.equal(result.status, 'found');
+  assert.equal(f.requests.at(-1).url.pathname, '/subtitle/upload1/file2');
+});
+
 test('an empty TMDB subtitle result falls back to IMDb across release years and keeps the matching WEB edition', async () => {
   const movie = { type: 'movie', name: 'The Furious', original_name: '火遮眼', year: 2025, tmdb_id: 1280738, imdb_id: 'tt33311069' };
   const f = fixture(url => {

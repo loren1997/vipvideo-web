@@ -109,6 +109,7 @@ let quarkAssetPosition = 0;
 let quarkChoicesFixture = false, quarkFilesFixture = 'matched';
 let quarkSubtitleFixture = false, releaseQuarkSubtitle = null;
 let automaticSubtitleFixture = '', releaseAutomaticSubtitle = null;
+let savedDirectoryWait, releaseSavedDirectory;
 let releaseSubtitleChoice = null, expiredSubtitleMatches = 0;
 let quarkCleanupReply = null, automaticDanmakuFixture = false;
 let quarkQualityFixture = '', quarkSavedFixture = false;
@@ -311,7 +312,8 @@ try {
             assert.ok(Number.isInteger(body.retentionDays) && body.retentionDays >= 0 && body.retentionDays <= 365);
             assert.ok(Number.isInteger(body.maxDailyTransfers) && body.maxDailyTransfers >= 1 && body.maxDailyTransfers <= 100);
             assert.equal(typeof body.autoSave, 'boolean', '影院可保存自动转存开关');
-            Object.assign(quarkSettings, { enabled: body.enabled, autoSave: body.autoSave, cleanupEnabled: body.cleanupEnabled, retentionDays: body.retentionDays, maxDailyTransfers: body.maxDailyTransfers, searchApi: body.searchApi });
+            assert.equal(typeof body.autoDownloadSubtitles, 'boolean', '自动下载字幕可独立保存');
+            Object.assign(quarkSettings, { enabled: body.enabled, autoSave: body.autoSave, autoDownloadSubtitles: body.autoDownloadSubtitles, cleanupEnabled: body.cleanupEnabled, retentionDays: body.retentionDays, maxDailyTransfers: body.maxDailyTransfers, searchApi: body.searchApi });
             if (body.cookie) { quarkCookie = body.cookie; quarkSettings.configured = true; quarkSettings.account = { connected: true, label: '测试账号' }; }
             if (typeof body.subtitleApiKey === 'string') quarkSettings.subtitleProviderConfigured = Boolean(body.subtitleApiKey);
             if (typeof body.assrtApiKey === 'string') quarkSettings.assrtSubtitleProviderConfigured = Boolean(body.assrtApiKey);
@@ -368,20 +370,26 @@ try {
         }
         if (parsed.pathname === '/api/quark/subtitles') {
           const assetId = parsed.searchParams.get('assetId'); assert.ok(quarkAssets.has(assetId));
+          if (automaticSubtitleFixture === 'cached') await savedDirectoryWait;
           const formats = automaticSubtitleFixture === 'generic' ? ['srt'] : ['srt', 'vtt', 'ass', 'bad', 'late'];
           const hasDirectorySubtitles = quarkSubtitleFixture || (automaticSubtitleFixture && automaticSubtitleFixture !== 'candidates' && !automaticSubtitleFixture.startsWith('expired-'));
           const subtitles = hasDirectorySubtitles ? formats.map(type => ({ id: `sub-${type}`, name: `关联字幕.${type}`, type: ['bad', 'late'].includes(type) ? 'srt' : type, url: `/api/quark/subtitle?${new URLSearchParams({ assetId, subtitleId: `sub-${type}` })}` })) : [];
-          if (automaticSubtitleFixture === 'directory') {
+          if (['directory', 'cached', 'bad-simplified'].includes(automaticSubtitleFixture)) {
             Object.assign(subtitles[0], { name: '影片.繁体.srt', language: 'zh' });
-            Object.assign(subtitles[1], { name: '影片.简体.vtt', language: 'zh' });
+            if (automaticSubtitleFixture === 'bad-simplified') Object.assign(subtitles[3], { name: '影片.简体.srt', language: 'zh' });
+            else Object.assign(subtitles[1], { name: '影片.简体.vtt', language: 'zh' });
           }
           if (automaticSubtitleFixture === 'broken') Object.assign(subtitles[3], { name: '影片.简体.srt', language: 'zh' });
           if (quarkSubtitleFixture) subtitles.push({ id: 'unsafe', name: '外站字幕', type: 'srt', url: 'https://example.invalid/a.srt' }, { id: 'other-asset', name: '别的影片字幕', type: 'srt', url: `/api/quark/subtitle?assetId=${'f'.repeat(32)}&subtitleId=other-asset` });
           return route.fulfill({ json: { subtitles } });
         }
         if (parsed.pathname === '/api/quark/subtitles/auto') {
-          assert.equal(method, 'POST'); assert.deepEqual(Object.keys(body), ['assetId']); assert.ok(quarkAssets.has(body.assetId));
+          assert.equal(method, 'POST'); assert.deepEqual(Object.keys(body), body.refresh === true ? ['assetId', 'refresh'] : ['assetId']); assert.ok(quarkAssets.has(body.assetId));
           const mode = automaticSubtitleFixture;
+          if (mode === 'cached') return route.fulfill({ json: body.refresh ? { status: 'unavailable' } : {
+            status: 'found', cached: true, subtitle: { name: '已保存的简体.srt', type: 'srt', content: subtitleFixtures.srt.replace('开头字幕', 'NAS 简体字幕') },
+          } });
+          if (mode === 'temporary') { automaticSubtitleFixture = 'broken'; return route.fulfill({ json: { status: 'unavailable' } }); }
           if (mode === 'held') await new Promise(ok => { releaseAutomaticSubtitle = ok; });
           if (mode === 'candidates') return route.fulfill({ json: { status: 'ambiguous', candidates: onlineSubtitleChoices } });
           if (mode === 'expired-found') return route.fulfill({ json: {
@@ -414,7 +422,11 @@ try {
           if (type === 'late') await new Promise(ok => { releaseQuarkSubtitle = ok; });
           return route.fulfill(type === 'bad' ? { status: 502, body: '固定字幕读取失败' } : { contentType: 'text/plain; charset=utf-8', body: subtitleFixtures[type] || subtitleFixtures.srt });
         }
-        if (parsed.pathname === '/api/quark/saved') return route.fulfill({ json: { files: [...quarkAssets].filter(([, row]) => ['source', 'id', 'line', 'episode'].every(key => String(row.body[key]) === parsed.searchParams.get(key))).map(([assetId, row], index) => ({ assetId, name: row.name, size: 10485760, sourceName: `原始版本${index + 1}.mkv`, available: row.status !== 'pending' && quarkSavedFixture !== 'missing', status: row.status || 'ready', saved: row.status !== 'pending', position: 0, subtitles: [{ name: `版本${index + 1}.srt`, type: 'srt', size: 100, status: 'ready', available: true }] })) } });
+        if (parsed.pathname === '/api/quark/saved') return route.fulfill({ json: { files: [...quarkAssets].filter(([, row]) => ['source', 'id', 'line', 'episode'].every(key => String(row.body[key]) === parsed.searchParams.get(key))).map(([assetId, row], index) => ({
+          assetId, name: row.name, size: 10485760, sourceName: `原始版本${index + 1}.mkv`, available: row.status !== 'pending' && quarkSavedFixture !== 'missing', status: row.status || 'ready', saved: row.status !== 'pending', position: 0,
+          ...(automaticSubtitleFixture === 'cached' ? { downloadedSubtitle: { name: '已保存的简体.srt', type: 'srt' } }
+            : { subtitles: [{ name: `版本${index + 1}.srt`, type: 'srt', size: 100, status: 'ready', available: true }] }),
+        })) } });
         if (parsed.pathname === '/api/quark/playback') {
           if (holdQuarkPlayback) await new Promise(ok => { releaseQuarkPlayback = ok; });
           if (quarkMode === 'playback-error') return route.fulfill({ status: 502, json: { error: '固定夸克播放链接错误' } });
@@ -732,7 +744,7 @@ try {
     const acceleration = transcodeAcceleration;
     const settings = structuredClone(quarkSettings), mode = quarkMode, duration = transcodeDuration, transcode = transcodeMode, configBefore = app.store.config(), pref = preferences.get(cloudFilm.key), history = app.store.get('history', cloudFilm.key), favorite = app.store.get('favorites', cloudFilm.key);
     const contexts = [], assets = new Map(quarkAssets); quarkAssets.clear();
-    Object.assign(quarkSettings, { enabled: true, configured: true, autoSave: false, account: { connected: true, label: '测试账号' } });
+    Object.assign(quarkSettings, { enabled: true, configured: true, autoSave: false, autoDownloadSubtitles: false, account: { connected: true, label: '测试账号' } });
     quarkMode = 'webm'; quarkResourceReply = null; quarkAssetPosition = 0; app.store.remove('history', cloudFilm.key);
     preferences.set(cloudFilm.key, { introSeconds: 0, outroSeconds: 0, autoNext: true, speed: 1, danmakuEnabled: false, danmakuRows: 1 });
     async function open({ viewport = { width: 1440, height: 1000 }, clock = false, hash = cloudPath, tv = false } = {}) {
@@ -759,6 +771,7 @@ try {
       for (const release of heldQuarkFileReads.values()) release(); heldQuarkFileReads.clear();
       releaseQuarkSubtitle?.(); releaseQuarkSubtitle = null; quarkSubtitleFixture = false;
       releaseAutomaticSubtitle?.(); releaseAutomaticSubtitle = null; automaticSubtitleFixture = '';
+      releaseSavedDirectory?.(); savedDirectoryWait = releaseSavedDirectory = null;
       releaseSubtitleChoice?.(); releaseSubtitleChoice = null; expiredSubtitleMatches = 0;
       holdPreferences = false; releasePreferences?.(); releasePreferences = null;
       quarkCleanupReply = null; automaticDanmakuFixture = false;
@@ -808,13 +821,15 @@ try {
     try {
       await withCloudFixture(async open => {
         quarkMode = 'hls'; transcodeMode = 'enabled'; transcodeAcceleration = 'vaapi';
-        const { page: p } = await open(); await prepareCloudFile(p); await playCloudFile(p);
-        const panel = await openPlaybackSubtitles(p), requests = [], starts = transcodeStarts.length;
+        const { page: p } = await open(), requests = [], starts = transcodeStarts.length;
         await p.route('**/api/transcode/bitmap-subtitles', route => {
           requests.push(route.request().postDataJSON());
           return route.fulfill({ json: { tracks: [{ index: 2, name: '中文字幕', format: 'PGS' }] } });
         });
-        await subtitleChoice(panel, '查找图像字幕').click();
+        await prepareCloudFile(p); await playCloudFile(p);
+        const panel = await openPlaybackSubtitles(p);
+        assert.equal(requests.length, 0, '未开启自动下载时不会主动读取原文件');
+        await subtitleChoice(panel, '查找内嵌字幕').click();
         assert.equal(requests.length, 1);
         const video = p.locator('video');
         await video.evaluate(v => { v.currentTime = 2; });
@@ -836,6 +851,95 @@ try {
       });
       console.log('PASS 内嵌图像字幕刻录、切换文字字幕、保留播放进度以及硬件转码状态');
     } finally { transcodeAcceleration = acceleration; }
+  }
+
+  async function verifyEmbeddedQuarkSubtitles() {
+    await withCloudFixture(async open => {
+      quarkSettings.autoDownloadSubtitles = true;
+      const online = quarkCount('/api/quark/subtitles/auto'), probes = [], segments = [];
+      let releaseLate;
+      const start = async () => {
+        const { page: p } = await open();
+        await p.route('**/api/transcode/bitmap-subtitles', route => {
+          probes.push(route.request().postDataJSON());
+          return route.fulfill({ json: { tracks: [], textTracks: [
+            { index: 4, name: '英文', format: 'ASS', language: 'other' },
+            { index: 5, name: '繁体', format: 'SRT', language: 'zh-Hant' },
+            { index: 6, name: '简体', format: 'SRT', language: 'zh-Hans' },
+          ] } });
+        });
+        await p.route('**/api/quark/subtitles/embedded', async route => {
+          const body = route.request().postDataJSON();
+          const { index, position } = body;
+          assert.deepEqual(body, { assetId: probes.at(-1).quarkAsset, index, position });
+          assert.equal(position % 90, 0); segments.push(body);
+          if (position === 270 && index === 6 || automaticSubtitleFixture === 'broken') return route.fulfill({ status: 503, json: { error: '读取失败' } });
+          if (position === 360) await new Promise(resolve => { releaseLate = resolve; });
+          const line = '00:01:28.000 --> 00:01:32.000\n跨段字幕\n\n';
+          const content = 'WEBVTT\n\n' + (position === 0 ? '00:00:00.000 --> 00:00:08.000\n简中对白\n\n' + line
+            : position === 90 ? line + '00:01:39.000 --> 00:01:49.000\n续段字幕\n\n'
+            : position === 270 ? '00:04:39.000 --> 00:04:45.000\n跳转后的字幕\n\n' : '');
+          return route.fulfill({ json: { start: Math.max(0, position - 5), end: position + 90, content } });
+        });
+        const discovery = p.locator('#quark-resources .quark-discovery');
+        if (!await discovery.evaluate(section => section.open)) await discovery.locator('summary').first().click();
+        await prepareCloudFile(p);
+        await p.locator('#quark-resources').getByRole('button', { name: '夸克播放', exact: true }).click();
+        const video = p.locator('video'), track = video.locator('track');
+        await until(() => video.evaluate(v => v.readyState >= 2 && !v.paused), '自动匹配内嵌字幕时视频正常播放');
+        const panel = await openPlaybackSubtitles(p);
+        const cues = () => track.evaluate(el => Array.from(el.track.cues || [], c => [c.startTime, c.endTime, c.text]));
+        return { p, video, panel, track, cues };
+      };
+      const { video, panel, track, cues } = await start();
+      await panel.getByText('已自动加载原文件的内嵌中文字幕。').waitFor();
+      await until(() => cues().then(rows => rows[0]?.[2] === '简中对白'), '内嵌字幕显示在真实 TextTrack 上');
+      assert.equal(probes.length, 1);
+      assert.deepEqual(segments.map(row => row.index), [6], '优先简体，未选英文或繁中');
+      assert.equal(quarkCount('/api/quark/subtitles/auto'), online, '内嵌字幕可用时无需再查在线源');
+      const advance = time => video.evaluate((v, time) => {
+        Object.defineProperties(v, { currentTime: { configurable: true, value: time }, duration: { configurable: true, value: 540 } });
+        v.dispatchEvent(new Event('timeupdate'));
+      }, time);
+      await advance(52);
+      await until(() => cues().then(rows => rows.length === 3), '预取下个片段并去掉前五秒相同字幕');
+      await video.evaluate(v => v.pause());
+      await advance(96); await advance(98);
+      assert.deepEqual(segments.map(row => row.position), [0, 90], '连续跨段复用预取的内容');
+      await advance(195);
+      await until(() => cues().then(rows => rows.length === 0), '无对白的空片段不视为读取错误');
+      await advance(282);
+      await panel.getByText(/内嵌字幕片段读取失败/).waitFor();
+      await advance(283); await advance(284);
+      assert.deepEqual(segments.map(row => row.position), [0, 90, 180, 270], '失败段不会循环请求');
+      await subtitleChoice(panel, '繁体').click();
+      await until(() => cues().then(rows => rows[0]?.[2] === '跳转后的字幕'), '当段失败后可切换另一条内嵌文字轨');
+      try {
+        await advance(363); await until(() => Boolean(releaseLate), '等待跳转后片段');
+        await subtitleChoice(panel, '关闭字幕').click();
+      } finally { releaseLate?.(); }
+      await advance(458);
+      assert.equal(await track.count(), 0, '迟到片段不能重新开启字幕');
+      assert.equal(segments.at(-1).position, 360);
+
+      quarkMode = 'requires'; quarkAssetPosition = 101; transcodeMode = 'enabled';
+      const compat = await start();
+      await compat.panel.getByText('已自动加载原文件的内嵌中文字幕。').waitFor();
+      await until(() => compat.cues().then(rows => rows[0]?.[2] === '续段字幕'), '兼容播放读取原片所在的字幕分段');
+      assert.deepEqual((await compat.cues())[0], [0, 8, '续段字幕'], '内嵌字幕按原片转码起点校准');
+      await compat.video.evaluate(v => v.pause());
+      quarkMode = 'webm'; quarkAssetPosition = 0;
+      automaticSubtitleFixture = 'directory';
+      const beforeDirectory = probes.length, directory = await start();
+      await directory.panel.getByText('已自动加载夸克目录字幕。').waitFor();
+      assert.equal(probes.length, beforeDirectory, '有可信目录字幕时无需探测内嵌字幕');
+      automaticSubtitleFixture = 'broken';
+      const fallback = await start();
+      await fallback.panel.getByText('已自动加载在线字幕。').waitFor();
+      assert.equal(probes.length, beforeDirectory + 1);
+      assert.equal(quarkCount('/api/quark/subtitles/auto'), online + 1, '目录和内嵌字幕读取都失败才在线补查');
+      console.log('PASS 夸克原片内嵌文本优先简中、边界去重、按需预取、空段、失败切轨、关闭后迟到响应隔离及兼容播放时间校准');
+    });
   }
 
   async function verifyQuarkAutomaticTransfer() {
@@ -1629,6 +1733,9 @@ try {
       await until(() => directory.track.evaluate(track => track.track.mode === 'showing' && track.track.cues?.[0]?.text === 'VTT 第一行\n第二行'), '自动加载夸克目录简体字幕');
       const directoryGroup = directory.panel.getByRole('group', { name: '夸克目录字幕', exact: true });
       assert.equal(await subtitleChoice(directoryGroup, '影片.简体.vtt').getAttribute('aria-pressed'), 'true', '自动选中简体目录字幕');
+      const backup = await start('bad-simplified');
+      await backup.panel.getByText('已自动加载夸克目录字幕。', { exact: true }).waitFor();
+      assert.equal(await subtitleChoice(backup.panel, '影片.繁体.srt').getAttribute('aria-pressed'), 'true', '简体文件损坏时继续加载唯一的其他中文字幕');
       assert.equal(onlineRequests(), before, '目录有可靠简体字幕时无需在线搜索');
 
       const online = await start('broken');
@@ -1641,6 +1748,48 @@ try {
       const generic = await start('generic');
       await generic.panel.getByText('已自动加载夸克目录字幕。', { exact: true }).waitFor();
       assert.equal(await subtitleChoice(generic.panel, '关联字幕.srt').getAttribute('aria-pressed'), 'true', '未配置在线匹配时自动加载唯一安全目录字幕');
+
+      automaticSubtitleFixture = 'cached';
+      savedDirectoryWait = new Promise(resolve => { releaseSavedDirectory = resolve; });
+      const { page: saved } = await open({ tv: true });
+      const file = saved.locator('.quark-saved-file').first();
+      await file.getByText(/NAS 字幕已下载/).waitFor();
+      await file.locator('summary').click();
+      await file.getByText('已保存的简体.srt · 已保存到 NAS', { exact: true }).waitFor();
+      await file.getByRole('button', { name: '播放此文件', exact: true }).click();
+      await until(() => saved.locator('video').evaluate(video => video.readyState >= 2 && !video.paused), '转存文件开始播放');
+      await assertVideoFrames(saved.locator('video'), '已下载字幕的转存文件');
+      await saved.locator('video').focus(); await saved.keyboard.press('ArrowDown');
+      await saved.keyboard.press('ArrowRight');
+      assert.equal(await subtitleToolbarButton(saved).evaluate(el => el === document.activeElement), true, '遥控可从播放画面进入字幕键');
+      await saved.keyboard.press('Enter');
+      const savedPanel = saved.locator('.player-frame .player-subtitles'), savedTrack = saved.locator('video track');
+      await savedPanel.getByText('已加载 NAS 中的字幕。', { exact: true }).waitFor();
+      await until(() => savedTrack.evaluate(el => el.track.cues?.[0]?.text === 'NAS 简体字幕'), '夸克目录缓慢时也能显示 NAS 已下载的字幕');
+      releaseSavedDirectory();
+      await savedPanel.getByText('影片.简体.vtt', { exact: true }).waitFor();
+      assert.equal(await subtitleChoice(savedPanel, '已保存的简体.srt（NAS 字幕）').getAttribute('aria-pressed'), 'true', '已下载的字幕优先于其他目录字幕');
+      const lastAuto = () => quarkRequests.findLast(entry => entry.path === '/api/quark/subtitles/auto').body;
+      assert.equal(lastAuto().refresh, undefined, '初次加载使用 NAS 已下载的字幕');
+      await saved.keyboard.press('ArrowDown');
+      assert.equal(await subtitleChoice(savedPanel, '重新匹配').evaluate(el => el === document.activeElement), true, '遥控可从已下载的字幕向下移动到重新匹配');
+      await saved.keyboard.press('Enter');
+      await savedPanel.getByText(/已保留当前字幕/).waitFor();
+      assert.equal(lastAuto().refresh, true, '点重新匹配可以绕过 NAS 已下载的版本');
+      assert.equal(await savedTrack.evaluate(el => el.track.cues?.[0]?.text), 'NAS 简体字幕', '重新匹配失败仍显示已下载的字幕');
+      automaticSubtitleFixture = 'candidates';
+      await saved.keyboard.press('Enter');
+      const alternate = subtitleChoice(savedPanel, `OpenSubtitles · 简体 · ${onlineSubtitleChoices[1].label}`);
+      await alternate.waitFor();
+      await saved.keyboard.press('ArrowUp');
+      assert.equal(await alternate.evaluate(el => el === document.activeElement), true, '重新匹配后遥控可直接向上选其他字幕');
+      await saved.keyboard.press('Enter');
+      await until(() => savedTrack.evaluate(el => el.track.cues?.[0]?.text === '在线候选简体字幕'), '从 NAS 字幕切换到另一个在线版本');
+
+      const beforeTemporary = onlineRequests(), temporary = await start('temporary');
+      await temporary.panel.getByText('已自动加载在线字幕。', { exact: true }).waitFor();
+      assert.equal(onlineRequests(), beforeTemporary + 2, '在线服务暂时不可用时自动重试一次');
+      assert.equal(lastAuto().refresh, undefined, '自动恢复可直接加载已下载字幕');
 
       const held = await start('held');
       await until(() => Boolean(releaseAutomaticSubtitle), '在线字幕请求等待中');
@@ -1697,6 +1846,7 @@ try {
       await refreshedChoice.click();
       await until(() => expired.track.evaluate(el => el.track.mode === 'showing' && el.track.cues?.[0]?.text === '在线候选简体字幕'), '在线候选过期后自动刷新并应用同来源同语言同版本字幕');
       assert.equal(onlineRequests(), beforeExpiry + 2, '过期候选只触发一次重新匹配');
+      assert.equal(lastAuto().refresh, true, '候选过期后跳过已下载字幕以获取新候选');
       assert.deepEqual(quarkRequests.filter(entry => entry.path === '/api/quark/subtitles/choose').slice(beforeExpiryChoices).map(entry => entry.body.candidateId),
         [onlineSubtitleChoices[1].id, refreshedSubtitleChoices[1].id], '同名的其他来源候选不会替换用户选择');
       assert.equal(await refreshedChoice.getAttribute('aria-pressed'), 'true');
@@ -1743,6 +1893,9 @@ try {
       const { page: settings } = await open({ hash: '#settings' });
       await openSettingsSection(settings, '夸克网盘');
       await settings.getByText(/OpenSubtitles（公开）作为备用源.*公开片名或 IMDb 编号/).waitFor();
+      const download = settings.getByLabel('转存后自动下载中文字幕', { exact: true });
+      assert.equal(await download.isChecked(), false, '旧配置缺少开关时默认关闭');
+      await download.check();
       const key = settings.getByLabel('SubDL API Key', { exact: true });
       const assrt = settings.getByLabel('ASSRT Token', { exact: true });
       const openSubtitles = settings.getByLabel('OpenSubtitles API Key', { exact: true });
@@ -1755,6 +1908,8 @@ try {
       await openSubtitles.fill('browser-test-opensubtitles-key');
       await save.click();
       await until(() => key.getAttribute('placeholder').then(value => value === '已配置，留空保留'), '保存字幕配置后显示配置状态');
+      assert.equal(quarkSettings.autoDownloadSubtitles, true);
+      assert.equal(await download.isChecked(), true);
       assert.equal(await key.inputValue(), '');
       assert.equal(await assrt.inputValue(), '');
       assert.equal(await openSubtitles.inputValue(), '');
@@ -1763,12 +1918,13 @@ try {
       await save.click();
       const lastSettingsSave = () => quarkRequests.findLast(entry => entry.path === '/api/quark/settings' && entry.method === 'PUT');
       await until(() => !Object.hasOwn(lastSettingsSave().body, 'subtitleApiKey'), '留空保存时保留已配置密钥');
-      await clear.check(); await save.click();
+      await download.uncheck(); await clear.check(); await save.click();
       await until(() => clear.isHidden(), '清除字幕配置后隐藏清除操作');
+      assert.equal(lastSettingsSave().body.autoDownloadSubtitles, false);
       assert.equal(lastSettingsSave().body.subtitleApiKey, '');
       assert.equal(Object.hasOwn(lastSettingsSave().body, 'assrtApiKey'), false);
       assert.equal(Object.hasOwn(lastSettingsSave().body, 'openSubtitlesApiKey'), false);
-      console.log('PASS 夸克自动字幕优先简体目录、失败时在线补查、唯一无语种目录回退、手动选择保留、公开备选过期续选和切回，资源设置说明公开备用源');
+      console.log('PASS 夸克自动下载开关、NAS 字幕不等待目录、电视遥控重新匹配和保留当前字幕、损坏简中回退、临时中断重试、手选保留和过期续选');
     });
   }
 
@@ -4581,9 +4737,10 @@ try {
     for (const verify of [verifyQuarkPublicSearch, verifyQuarkAutomaticWebFallback, verifyQuarkPendingSearch, verifyQuarkTelegramSearch, verifyQuarkAutoplay]) { app.store.remove('history', cloudFilm.key); await verify(); }
   }
   else if (process.argv.includes('--bitmap-subtitles-only')) await verifyBitmapSubtitleSelection();
+  else if (process.argv.includes('--embedded-subtitles-only')) await verifyEmbeddedQuarkSubtitles();
   else if (process.argv.includes('--quark-startup-only')) { await verifyQuarkPlaybackRecovery(); await verifyQuarkPictureReadiness(); await verifyQuarkStartupFailure(); await verifyBitmapSubtitleSelection(); }
   else if (process.argv.includes('--quark-tail-only')) { for (const verify of [verifyQuarkStartupFailure, verifyQuarkSubtitles, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyNativeFullscreenControls, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
-  else if (process.argv.includes('--quark-subtitles-only')) { await verifyQuarkSubtitles(); await verifyAutomaticQuarkSubtitles(); }
+  else if (process.argv.includes('--quark-subtitles-only')) { await verifyQuarkSubtitles(); await verifyAutomaticQuarkSubtitles(); await verifyEmbeddedQuarkSubtitles(); }
   else if (process.argv.includes('--playback-fixes-only')) { for (const verify of [verifyQuarkAutomaticTransfer, verifyQuarkFlow, verifyQuarkProgressReadiness, verifyFullFilmTimeline, verifyCompatibilityPauseRelease, verifyQuarkSubtitles, verifyQuarkCleanupFeedback, verifyAutomaticDanmaku]) await verify(); }
   else if (process.argv.includes('--playback-settings-only')) { await verifyPlaybackSettings(); await verifyCompactSettings(); }
   else if (process.argv.includes('--tv-quark-only')) await verifyTvQuarkSelection();
@@ -5613,6 +5770,7 @@ try {
   await verifyQuarkStartupFailure();
   await verifyQuarkSubtitles();
   await verifyAutomaticQuarkSubtitles();
+  await verifyEmbeddedQuarkSubtitles();
   await verifyFullFilmTimeline();
   await verifyCompatibilityPauseRelease();
   await verifyNativeFullscreenControls();

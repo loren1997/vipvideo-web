@@ -107,6 +107,141 @@ function probeRangeMedia(mode = 'valid', size = 4 * 1024 * 1024 + 17) {
 const rawDolby = { url: 'https://movies.example/original.mkv', type: 'mkv', colorSpace: 'dolby-vision' };
 const trustedDolbyProof = { colorSpace: 'dolby-vision', codec: 'hevc', dolbyVisionProfile: 5, dolbyVisionCompatibilityId: 0, rpuPresent: true, rpuSeen: true, blPresent: true, elPresent: false };
 
+const captionProbe = { streams: [
+  { index: 0, codec_type: 'video', codec_name: 'text' },
+  { index: 1, codec_type: 'subtitle', codec_name: 'hdmv_pgs_subtitle', tags: { title: '中文 PGS' } },
+  { index: 3, codec_type: 'subtitle', codec_name: 'subrip', tags: { title: '简体中文', language: 'chi' } },
+  { index: 4, codec_type: 'subtitle', codec_name: 'ass', tags: { title: 'Chinese (Traditional)' } },
+  { index: 5, codec_type: 'subtitle', codec_name: 'webvtt', tags: { language: 'zho' } },
+  { index: 6, codec_type: 'subtitle', codec_name: 'mov_text', tags: { language: 'eng' } },
+  { index: 7, codec_type: 'subtitle', codec_name: 'untrusted' },
+] };
+const captionInput = { episode: rawDolby, owner: 'caption-owner', valid: () => true, index: 3, position: 99 };
+
+test('embedded text subtitles keep bitmap tracks separate and require a verified text index and valid position', async () => {
+  const f = await fixture({ colorProbe: captionProbe });
+  try {
+    const result = await f.service.subtitleTracks(captionInput);
+    assert.deepEqual(result.tracks, await f.service.bitmapSubtitles(captionInput));
+    assert.deepEqual(result.tracks.map(row => row.index), [1]);
+    assert.deepEqual(result.textTracks.map(({ index, format, language }) => [index, format, language]), [
+      [3, 'SRT', 'zh-Hans'], [4, 'ASS', 'zh-Hant'], [5, 'VTT', 'zh'], [6, 'TEXT', 'other'],
+    ]);
+    assert.deepEqual(await f.service.subtitleTracks({ ...captionInput, episode }), { tracks: [], textTracks: [] });
+    for (const fields of [{ index: 1024 }, { index: '3' }, { index: -1 }, { position: -1 }, { position: 1.5 }, { position: 86400 }]) {
+      await assert.rejects(f.service.embeddedSubtitle({ ...captionInput, ...fields }), statusError(400));
+    }
+    for (const index of [0, 1, 7, 8]) await assert.rejects(f.service.embeddedSubtitle({ ...captionInput, index }), statusError(409));
+    await assert.rejects(f.service.embeddedSubtitle({ ...captionInput, episode }), statusError(409));
+    await assert.rejects(f.service.embeddedSubtitle({ ...captionInput, valid: () => false }), statusError(409));
+    assert.equal(f.calls.every(({ command }) => command === 'ffprobe'), true);
+  } finally { await f.close(); }
+});
+
+test('embedded text subtitles seek before input, copy video to null and stop scanning sparse tracks', async () => {
+  const f = await fixture({ colorProbe: captionProbe, run: async ({ child }) => {
+    const vtt = Buffer.from('WEBVTT\n\n01:35.000 --> 01:37.000\n中文\n');
+    child.stdout.write(vtt.subarray(0, -6));
+    child.stdout.write(vtt.subarray(-6));
+    child.stderr.write('out_time_us=96');
+    child.stderr.write('000000\nprogress=continue\n');
+  } });
+  try {
+    const result = await f.service.embeddedSubtitle(captionInput);
+    assert.equal(result.start, 85); assert.equal(result.end, 180);
+    assert.match(result.content, /中文/);
+    const { args } = f.calls.at(-1);
+    assert.ok(args.indexOf('-ss') < args.indexOf('-i'));
+    assert.equal(args[args.indexOf('-ss') + 1], '85');
+    assert.equal(args[args.indexOf('-output_ts_offset') + 1], '85');
+    assert.equal(args[args.indexOf('-c:v') + 1], 'copy');
+    assert.equal(args[args.lastIndexOf('-map') + 1], '0:3');
+    assert.equal(args[args.lastIndexOf('-t') + 1], '95');
+    assert.equal(args.at(-1), 'pipe:1');
+    assert.equal(f.children.at(-1).signals[0], 'SIGTERM');
+    assert.equal((await f.service.status()).running, false);
+  } finally { await f.close(); }
+});
+
+test('embedded text subtitles release the extraction slot on abort, keep the color probe available and reject oversized output', async () => {
+  let started;
+  const running = new Promise(done => { started = done; });
+  let attempt = 0;
+  const f = await fixture({ colorProbe: captionProbe, run: async ({ child }) => {
+    if (++attempt === 1) return started(child);
+    if (attempt === 2) return child.stdout.write(Buffer.alloc(256 * 1024 + 1));
+    child.stdout.write('WEBVTT\n'); child.exit(0);
+  } });
+  try {
+    const controller = new AbortController();
+    const job = f.service.embeddedSubtitle({ ...captionInput, signal: controller.signal });
+    const child = await running;
+    await assert.rejects(f.service.embeddedSubtitle(captionInput), statusError(409));
+    assert.equal((await f.service.subtitleTracks(captionInput)).textTracks.length, 4);
+    controller.abort();
+    await assert.rejects(job, statusError(409));
+    assert.ok(child.signals.includes('SIGTERM'));
+    await assert.rejects(f.service.embeddedSubtitle(captionInput), statusError(502));
+    assert.equal((await f.service.embeddedSubtitle(captionInput)).content, 'WEBVTT\n\n');
+  } finally { await f.close(); }
+});
+
+test('embedded text subtitles pin source size across probing and extraction and reject bad ranges', async () => {
+  const source = probeRangeMedia('changed-total', 10 * 1024 * 1024);
+  const f = await fixture({ media: source.media, colorProbe: captionProbe,
+    inspect: async ({ input }) => {
+      const response = await fetch(input, { headers: { Range: 'bytes=0-63' } });
+      assert.equal((await response.arrayBuffer()).byteLength, 64);
+    },
+    run: async ({ input }) => { await assert.rejects(fetch(input, { headers: { Range: 'bytes=1024-' } })); },
+  });
+  try {
+    await assert.rejects(f.service.embeddedSubtitle(captionInput), statusError(502));
+    assert.deepEqual(source.calls, ['bytes=0-63', 'bytes=1024-8389631']);
+    assert.equal(f.children.at(-1).signals[0], 'SIGTERM');
+    assert.equal((await f.service.status()).running, false);
+  } finally { await f.close(); }
+});
+
+test('embedded text subtitles use absolute cue times on real FFmpeg, with overlap and empty windows', async t => {
+  const { spawn, execFile } = await import('node:child_process'), { promisify } = await import('node:util');
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg', ffprobe = process.env.FFPROBE_PATH || (process.env.FFMPEG_PATH ? join(ffmpeg, '..', process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe') : 'ffprobe');
+  const run = (command, args) => promisify(execFile)(command, args, { windowsHide: true, timeout: 10000 });
+  try { await run(ffmpeg, ['-version']); await run(ffprobe, ['-version']); }
+  catch (error) { if (error.code === 'ENOENT') return t.skip('Local FFmpeg and FFprobe required for embedded subtitles'); throw error; }
+  let data;
+  const media = createMedia({ request: async (target, options) => {
+    const range = /^bytes=(\d+)-(\d+)$/.exec(options.headers.range);
+    const first = Number(range[1]), last = Math.min(Number(range[2]), data.length - 1);
+    assert.ok(last - first + 1 <= 8 * 1024 * 1024);
+    const response = Readable.from([data.subarray(first, last + 1)]);
+    return Object.assign(response, { statusCode: 206, finalUrl: String(target), headers: { 'content-type': 'video/x-matroska',
+      'content-range': 'bytes ' + first + '-' + last + '/' + data.length } });
+  } });
+  const f = await fixture({ media, di: { env: { FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe }, spawn, killTimeout: 1000 } });
+  try {
+    const srt = join(f.root, 'test.srt'), source = join(f.root, 'source.mkv');
+    await writeFile(srt, '1\n00:00:04,000 --> 00:00:08,000\n第一行\n\n2\n00:01:28,000 --> 00:01:32,000\n第二行\n\n' +
+      '3\n00:01:36,100 --> 00:01:38,000\n第三行\n\n4\n00:03:19,000 --> 00:03:20,000\n第四行\n\n5\n00:06:35,000 --> 00:06:36,000\n第五行\n');
+    await run(ffmpeg, ['-hide_banner', '-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=s=96x64:r=1:d=402',
+      '-i', srt, '-map', '0:v', '-map', '1:s', '-c:v', 'ffv1', '-g', '1', '-threads', '1', '-c:s', 'srt',
+      '-metadata:s:s:0', 'language=chi', '-metadata:s:s:0', 'title=简体中文', source]);
+    data = await readFile(source);
+    const input = { episode: rawDolby, owner: 'device-a', valid: () => true, index: 1 };
+    assert.deepEqual(await f.service.subtitleTracks(input), { tracks: [], textTracks: [{ index: 1, name: '简体中文', format: 'SRT', language: 'zh-Hans' }] });
+    const initial = await f.service.embeddedSubtitle({ ...input, position: 0 });
+    assert.match(initial.content, /第一行/); assert.match(initial.content, /第二行/);
+    assert.doesNotMatch(initial.content, /第三行/);
+    const seek = await f.service.embeddedSubtitle({ ...input, position: 130 });
+    assert.equal(seek.start, 85); assert.equal(seek.end, 180);
+    assert.match(seek.content, /01:28\.000 --> (?:00:)?01:32\.000\r?\n第二行/);
+    assert.match(seek.content, /01:36\.100 --> (?:00:)?01:38\.000\r?\n第三行/);
+    assert.doesNotMatch(seek.content, /第一行|第四行|第五行/);
+    const empty = await f.service.embeddedSubtitle({ ...input, position: 270 });
+    assert.equal(empty.content.trim(), 'WEBVTT'); assert.equal(empty.start, 265); assert.equal(empty.end, 360);
+  } finally { await f.close(); }
+});
+
 test('only verified image subtitles are burned and VAAPI video decode and encode stay enabled', async () => {
   const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi', TRANSCODE_ALLOW_SOFTWARE: 'false' }, colorProbe: { streams: [
     { index: 3, codec_type: 'subtitle', codec_name: 'ass' },

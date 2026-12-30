@@ -334,11 +334,13 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       const offset = (page - 1) * PAGE_SIZE;
       if (offset >= total + items.length) return { items: [], hasMore: false, years };
       const narrowed = !search && scope && (year ? countScopeYear.get(scope, year, SCOPED_SORT_LIMIT + 1) : countScope.get(scope, SCOPED_SORT_LIMIT + 1)).count <= SCOPED_SORT_LIMIT;
-      const conditions = [window];
+      const conditions = [window], { searchParts, searchYear } = values;
       if (search) {
-        const terms = searchTerms(search, Array.from(search).length === 1 ? 1 : 2).slice(0, 8);
-        conditions.push('movie_search MATCH ?', 'instr(names, ?)>0');
-        params.push([...new Set(terms)].map(term => `"${term}"`).join(' AND '), search);
+        const parts = searchParts || [search];
+        const terms = parts.flatMap(part => searchTerms(part, Array.from(part).length === 1 ? 1 : 2)).slice(0, 8);
+        const check = parts.map(() => 'instr(names, ?)>0').join(' AND ');
+        conditions.push('movie_search MATCH ?', searchYear ? '(instr(names, ?)>0 OR (hot_year=? AND ' + check + '))' : check);
+        params.push([...new Set(terms)].map(term => '"' + term + '"').join(' AND '), ...(searchYear ? [search, searchYear] : []), ...parts);
       }
       if (narrowed) {
         conditions.push(facetClause);
@@ -353,13 +355,13 @@ export function createQuarkExpandedStore(dataDir, { now = Date.now } = {}) {
       }
       let cursors = pageCursors.get(items);
       if (!cursors) pageCursors.set(items, cursors = new Map());
-      const cursorKey = JSON.stringify([watermark, scope, year, sort, search]);
+      const cursorKey = JSON.stringify([watermark, scope, year, sort, search, searchParts, searchYear]);
       const cursor = cursors.get(`${cursorKey}:${page}`);
       const columns = 'public_id, hot_year, heat, score, premiere, recent_year';
       const order = orders[sort];
       const after = cursor ? `(${order})>(${order.map(() => '?')})` : '';
       if (after) conditions.push(after);
-      const statementKey = JSON.stringify([Boolean(narrowed), Boolean(genre), Boolean(country), Boolean(year), Boolean(cursor), sort, Boolean(search)]);
+      const statementKey = JSON.stringify([Boolean(narrowed), Boolean(genre), Boolean(country), Boolean(year), Boolean(cursor), sort, Boolean(search), searchParts?.length, Boolean(searchYear)]);
       const source = search ? 'movie_search CROSS JOIN movies ON movies.rowid=movie_search.rowid' : narrowed ? facetSource : 'movies';
       const statement = query(statementKey, `SELECT NULL AS row_index, payload, ${columns} FROM ${source}
         WHERE ${conditions.join(' AND ')}

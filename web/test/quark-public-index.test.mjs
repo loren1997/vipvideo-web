@@ -99,6 +99,41 @@ test('a later round reads additional exact TV matches with at most two detail re
   assert.equal(second.reads.filter(url => url.host === tv).length, 2);
 });
 
+test('more resumes a queued listing or detail without losing the skipped index or rereading successful posts', async () => {
+  const provider = createQuarkPublicIndexSearch(), movie = { title: '星际穿越', year: '2014' };
+  const heading = '星际穿越 (2014)';
+  let busy = true;
+  const reader = u => {
+    if (u.host === tv && u.pathname === '/') return page([card(heading), card(heading).replace('123', '234')]);
+    const id = u.searchParams.get('post_id');
+    if (busy && (u.host === api || id === '234')) throw Object.assign(new Error('queue'), { quarkPoolLocal: true });
+    if (u.host === api) return JSON.stringify({ code: 200, data: [item(heading, share + 'lookup')] });
+    if (id) return JSON.stringify({ post_id: Number(id), resources: [{ url: share + id }] });
+  };
+  const first = await search(reader, { movie }, provider);
+  assert.deepEqual(first.rows.map(row => row.url), [share + '123']);
+  assert.equal(first.more, true);
+  busy = false;
+  const second = await search(reader, { movie, page: 1, continuation: first.continuation }, provider);
+  assert.deepEqual(second.rows.map(row => row.url).sort(), [share + '234', share + 'lookup']);
+  assert.deepEqual(second.reads.map(u => u.host).sort(), [api, tv, tv]);
+  assert.equal(second.more, false);
+});
+
+test('a late response does not consume an index page or extend the three-round budget', async () => {
+  const provider = createQuarkPublicIndexSearch();
+  const movie = { title: '星际穿越', year: '2014' };
+  let time = 0, continuation;
+  for (let n = 0; n < 3; n++) {
+    time = 0;
+    const run = await search(u => { time = 16000; return empty(u.host); },
+      { movie, page: n, now: () => time, continuation }, provider);
+    assert.equal(run.more, n !== 2);
+    assert.equal(run.reads[0]?.searchParams.get('s'), movie.title);
+    continuation = run.continuation;
+  }
+});
+
 test('the pool deduplicates TV post IDs across query spellings and clears them for a fresh retry', async () => {
   const posts = [];
   const pool = createQuarkSearchPool({

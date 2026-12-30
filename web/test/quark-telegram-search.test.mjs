@@ -392,8 +392,9 @@ test('does not accept redirects outside the public channel and preserves bounded
 const channelPost = (channel, ...args) => post(...args).replaceAll('Quark_Movies', channel);
 
 test('default catalog covers verified film, series and animation channels without duplicate usernames', () => {
-  assert.equal(DEFAULT_QUARK_TELEGRAM_CHANNELS.length, 40);
-  assert.equal(new Set(DEFAULT_QUARK_TELEGRAM_CHANNELS.map(value => value.toLowerCase())).size, 40);
+  assert.equal(DEFAULT_QUARK_TELEGRAM_CHANNELS.length, 44);
+  assert.equal(new Set(DEFAULT_QUARK_TELEGRAM_CHANNELS.map(value => value.toLowerCase())).size, DEFAULT_QUARK_TELEGRAM_CHANNELS.length);
+  assert.deepEqual(DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(8, 12), ['wangpan_HD', 'jnjy_5', 'kkwpzy', 'quark_ziyuan']);
   for (const channel of ['Quark_Movies', 'panpansou', 'Netdisk_Movies', 'kuakedongman', 'guoman4K', 'yunpanx', 'WFYSFX03', 'seedhub_pro', 'mqte5', 'jpnd5']) assert.ok(DEFAULT_QUARK_TELEGRAM_CHANNELS.includes(channel));
   assert.ok(Object.isFrozen(DEFAULT_QUARK_TELEGRAM_CHANNELS));
 });
@@ -439,6 +440,56 @@ test('accepts the observed bracketed title label without borrowing a later diffe
   assert.deepEqual(extract(mixed, { url: 'https://t.me/s/gokuapan' }).rows, []);
 });
 
+test('standalone category tags on public posts expose only the adjacent dated title and its own links', () => {
+  const options = { url: 'https://t.me/s/quark_ziyuan', title: '生化危机:爆发夜', aliases: [] };
+  const tag = '<a href="?q=%23%E7%94%B5%E5%BD%B1">#电影</a><br/>';
+  const title = '[4K全规格终极合集][<mark>生化危机</mark>：爆发夜 2026][DV+HDR10+]';
+  const tagged = heading => channelPost('quark_ziyuan', 11, heading,
+    '夸克：' + link + '<br/>' + tag + '另一部电影 (2026)<br/>' + link.replace('abc', 'ddd')).replace('名称：<b>', tag + '<b>');
+  assert.deepEqual(extract(tagged(title), options).rows.map(row => row.url), [link]);
+  for (const heading of [title.replace('2026', '2025'), title + ' (2025)', '其他电影 (2026) 幕后纪录片 ' + title, '简介：' + title]) {
+    assert.deepEqual(extract(tagged(heading), options).rows, []);
+  }
+});
+
+test('a complete canonical Telegram page stops at the last page and ignores foreign or malformed cursors', async () => {
+  for (const href of ['', 'https://other.invalid/s/Quark_Movies?q=希望&before=21',
+    '/s/Other_Channel?q=希望&before=21', '/s/Quark_Movies?q=其他&before=21',
+    '/s/Quark_Movies?q=希望&before=20', '/s/Quark_Movies?q=希望&before=21&before=3']) {
+    const search = createQuarkTelegramSearch(), calls = [];
+    const options = { year: 2026, now: () => now, read: async url => {
+      calls.push(url);
+      return '<head><link rel="canonical" href="/s/Quark_Movies?q=希望&before=99">'
+        + (href ? '<link rel="prev" href="' + href + '">' : '') + '</head>' + post(21, '希望 (2026)', link);
+    } };
+    const first = await search('希望', options);
+    assert.deepEqual(first.map(row => row.url), [link]);
+    assert.equal(first.pending, false);
+    await search('希望', { ...options, page: 1 });
+    assert.deepEqual(calls, [pageUrl]);
+  }
+});
+
+test('a confirmed older page follows the first alias sample and uses only the oldest same-channel post', async () => {
+  const channels = [...DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(0, 10)], calls = [];
+  const search = createTelegramSearch({ channels });
+  const options = { aliases: ['Hope'], year: 2026, now: () => now, read: async value => {
+    const url = new URL(value), channel = url.pathname.split('/').at(-1);
+    calls.push(value);
+    const canonical = '<link rel="canonical" href="' + value + '&before=99">';
+    if (url.searchParams.has('before')) return '<head><link rel="canonical" href="' + value + '"></head>' + post(10, '希望 (2026)', link);
+    const prev = value === pageUrl ? '<link rel="prev" href="/s/Quark_Movies?q=希望&amp;before=21">' : '';
+    return '<head>' + canonical + prev + '</head>' + channelPost(channel, 21, '希望 (2021)', link)
+      + channelPost('Other_Channel', 1, '希望 (2026)', link);
+  } };
+  let result;
+  for (let page = 0; page < 3; page++) result = await search('希望', { ...options, page });
+  assert.equal(calls.length, 21);
+  assert.equal(calls[18], pageUrl + '&before=21');
+  assert.deepEqual(result.map(row => row.url), [link]);
+  assert.equal(result.pending, false);
+});
+
 test('more searches untouched channels before aliases or older pages even after useful results', async () => {
   const search = createTelegramSearch(), calls = []; let active = 0, maximumActive = 0;
   const options = { aliases: ['Hope'], year: 2026, now: () => now, read: async (url, duration, maxBytes, end, signal) => {
@@ -453,14 +504,16 @@ test('more searches untouched channels before aliases or older pages even after 
   assert.equal(first.progress.attemptedChannels, 8);
   for (let batch = 1; batch < 6; batch++) await search('希望', { ...options, page: 1 });
   assert.equal(calls.length, 48); assert.equal(maximumActive, 2);
-  const channels = DEFAULT_QUARK_TELEGRAM_CHANNELS.length;
-  assert.deepEqual(calls.slice(0, channels).map(call => call.channel), [...DEFAULT_QUARK_TELEGRAM_CHANNELS]);
+  const channels = 40;
+  assert.deepEqual(calls.slice(0, channels).map(call => call.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(0, channels));
   assert.ok(calls.slice(0, channels).every(call => call.q === '希望' && call.before === null));
   assert.ok(calls.slice(channels).every(call => call.q === 'Hope' && call.before === null));
+  await search('希望', { ...options, page: 1 });
+  assert.deepEqual(calls.slice(48, 52).map(call => call.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(channels));
 });
 
 test('a large discovered list leaves room for compact and official aliases before resuming untouched channels', async () => {
-  const extras = Array.from({ length: 88 }, (_, i) => 'OtherChannel' + i), calls = [];
+  const extras = Array.from({ length: 128 - DEFAULT_QUARK_TELEGRAM_CHANNELS.length }, (_, i) => 'OtherChannel' + i), calls = [];
   const search = createTelegramSearch({ resolveChannels: async () => [...DEFAULT_QUARK_TELEGRAM_CHANNELS, ...extras] });
   const title = '生化危机:爆发夜', options = { aliases: ['Resident Evil'], year: 2026, now: () => now, read: async value => {
     const url = new URL(value), channel = url.pathname.split('/').at(-1), q = url.searchParams.get('q');
@@ -471,12 +524,12 @@ test('a large discovered list leaves room for compact and official aliases befor
   for (let batch = 0; batch < 6; batch++) results = await search(title, { ...options, page: batch });
   assert.equal(results.progress.totalChannels, 128);
   assert.equal(calls.length, 48);
-  assert.deepEqual(calls.slice(0, 40).map(row => row.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS);
+  assert.deepEqual(calls.slice(0, 40).map(row => row.channel), DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(0, 40));
   assert.equal(calls.filter(row => row.q === '生化危机爆发夜').length, 4);
   assert.equal(calls.filter(row => row.q === 'Resident Evil').length, 4);
   assert.deepEqual(results.map(row => row.url), [link]);
   await search(title, { ...options, page: 1 });
-  assert.deepEqual(calls.slice(48).map(row => row.channel), extras.slice(0, 8));
+  assert.deepEqual(calls.slice(48).map(row => row.channel), [...DEFAULT_QUARK_TELEGRAM_CHANNELS.slice(40), ...extras].slice(0, 8));
   assert.ok(calls.slice(48).every(row => row.q === title));
 });
 

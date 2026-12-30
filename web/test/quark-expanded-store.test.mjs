@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { compareQuarkItems } from '../lib/catalog-filters.mjs';
+import { compareQuarkItems, quarkTitleQuery } from '../lib/catalog-filters.mjs';
 import { createQuarkExpandedStore } from '../lib/quark-expanded-store.mjs';
 import { normalizeExpandedTmdbMovie } from '../lib/netflix-catalog.mjs';
 
@@ -116,6 +116,12 @@ test('existing movies acquire a title index and keep searchable snapshots during
   assert.deepEqual(find('夜幕'), ['tmdb:movie:1']);
   assert.deepEqual(find('furious', { country: '美国', genre: '动作', year: '2024' }), ['tmdb:movie:1']);
   assert.deepEqual(find('furious', { country: '日本' }), []);
+  assert.deepEqual(find('', quarkTitleQuery('火 Furious（2024）')), ['tmdb:movie:1']);
+  assert.deepEqual(find('', quarkTitleQuery('幕 火')), ['tmdb:movie:1']);
+  assert.deepEqual(find('', quarkTitleQuery('火 Furious 2025')), []);
+  assert.deepEqual(find('', quarkTitleQuery('眼 火 2024')).sort(), ['tmdb:movie:1', 'tmdb:movie:3']);
+  assert.deepEqual(find('', quarkTitleQuery('火 日本 2024')), []);
+  assert.deepEqual(quarkTitleQuery('1917'), { search: '1917' });
   existing.finish(1, movie(1, { title: '别名已修正' }), now + 1);
   assert.deepEqual(find('furious'), ['tmdb:movie:1']);
   assert.deepEqual(find('furious', {}, existing.watermark()), []);

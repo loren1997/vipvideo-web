@@ -9,6 +9,14 @@ const LANGUAGES = 'zh-hans,zh-hant';
 const TYPES = new Set(['srt', 'vtt', 'ass']);
 const clean = value => typeof value === 'string' && !/[\u0000-\u001f\u007f]/.test(value) ? value.trim().slice(0, 300) : '';
 export const subtitleTitleKey = value => clean(value).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+// Preserve the two-query budget. If a translation isn't available, try the
+// spelling commonly used in Chinese filenames (我，许可 → 我许可).
+export function subtitleQueries(names) {
+  const [first, second] = names;
+  if (!first || second) return names.slice(0, 2);
+  const compact = first.replace(/(?<=\p{Script=Han})\s*[,，、:：·]\s*(?=\p{Script=Han})/gu, '');
+  return compact === first ? [first] : [first, compact];
+}
 const imdbId = value => /^tt[0-9]{7,12}$/i.test(String(value ?? '')) ? String(value).toLowerCase() : '';
 const tmdbId = value => /^[1-9][0-9]{0,11}$/.test(String(value ?? '')) ? String(value) : '';
 const coordinate = (value, max) => /^\d{1,3}$/.test(String(value ?? '')) && Number(value) >= 1 && Number(value) <= max ? Number(value) : undefined;
@@ -26,9 +34,24 @@ export function filenameEpisode(value) {
   return pairs.some(row => !row.season || !row.episode || row.season !== first.season || row.episode !== first.episode) ? null : first;
 }
 
+// A single-season pack often contains just EP03.ass or 第03集.srt. Never
+// infer a season from the requested episode alone.
+export function episodeForSeason(value, season) {
+  const pair = filenameEpisode(value);
+  if (pair !== undefined) return pair;
+  const name = clean(value).normalize('NFKC');
+  if (/(?:\bep?\d+|第\s*\d+)[ ._]*[-~–—][ ._]*\d{1,3}(?!\d)/i.test(name)) return null;
+  const hits = [...name.matchAll(/(?:^|[^a-z0-9])ep?[ ._-]*(\d{1,3})(?![a-z0-9])|第\s*(\d{1,3})\s*[集话]/gi)];
+  if (!hits.length) return;
+  if (hits.length !== 1) return null;
+  const episode = Number(hits[0][1] || hits[0][2]);
+  return episode && season ? { season, episode } : null;
+}
+
 function episodeMatches(file, subtitle, expected) {
   const pack = subtitle.full_season === true || subtitle.full_season === 1 || subtitle.full_season === '1' || Number(subtitle.episode_end) > Number(subtitle.episode_from);
-  const labels = [filenameEpisode(file.name), filenameEpisode(file.release_name), ...(pack ? [] : [filenameEpisode(subtitle.release_name)])];
+  const season = coordinate(file.season, 99) ?? coordinate(subtitle.season, 99);
+  const labels = [file.name, file.release_name, ...(pack ? [] : [subtitle.release_name])].map(value => episodeForSeason(value, season));
   if (labels.includes(null)) return false;
   const seasons = [coordinate(file.season, 99), coordinate(subtitle.season, 99), ...labels.map(row => row?.season)].filter(value => value !== undefined);
   const episodes = [coordinate(file.episode, 999), ...(pack ? [] : [coordinate(subtitle.episode, 999)]), ...labels.map(row => row?.episode)].filter(value => value !== undefined);
@@ -57,6 +80,15 @@ export function releaseRank(selected, labels) {
   return Math.max(0, ...editions.map(row => Number(!!selected.cut && row.cut === selected.cut) * 3 + Number(!!selected.source && row.source === selected.source) * 2 + Number(!!selected.platform && row.platform === selected.platform) * 2));
 }
 
+// Only break ties after verifying the title/year or ID and episode. A common
+// resolution or language alone doesn't establish the same source or cut.
+export function compatibleEdition(selected, labels) {
+  const editions = labels.map(releaseOf);
+  return Boolean(selected.source) && editions.every(row => !row.cut || row.cut === selected.cut) &&
+    editions.some(row => row.source === selected.source && (!selected.platform || row.platform === selected.platform) &&
+      (!selected.cut || row.cut === selected.cut));
+}
+
 function downloadUrl(file, subtitle) {
   try {
     const target = new URL(file.url, DOWNLOAD);
@@ -68,13 +100,13 @@ function downloadUrl(file, subtitle) {
   } catch { return ''; }
 }
 
-export function decodeSubtitle(bytes, type) {
+export function decodeSubtitle(bytes, type, encoding = '') {
   const bom = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : '';
   let content;
   try { content = new TextDecoder(bom || 'utf-8', { fatal: true }).decode(bytes); }
   catch (error) {
     if (bom) throw error;
-    content = new TextDecoder('gb18030', { fatal: true }).decode(bytes);
+    content = new TextDecoder(/^big-?5$/i.test(encoding) ? 'big5' : 'gb18030', { fatal: true }).decode(bytes);
   }
   if (Buffer.byteLength(content) > MAX_SUBTITLE || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]|<(?:!doctype|html|head|body|script)\b/i.test(content)) throw new Error('Invalid subtitle text');
   const timed = /^\s*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}[ \t]*-->[ \t]*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}/m.test(content);
@@ -114,16 +146,20 @@ function selectCandidate(data, match, lookup) {
       const url = downloadUrl(file, subtitle);
       if (!url) continue;
       const labels = [file.name, file.release_name, subtitle.release_name];
+      if (!lookup.series && labels.some(label => episodeForSeason(label) !== undefined)) continue;
       if (!lookup.series && years.size && labels.some(label => conflictingReleaseYear(label, titles, years))) continue;
       const rank = releaseRank(lookup.release, labels);
-      if (rank >= 0) candidates.set(url, { url, type, language, rank, label: clean(file.release_name) || clean(subtitle.release_name) || clean(file.name) });
+      if (rank >= 0) candidates.set(url, { url, type, language, rank, compatible: compatibleEdition(lookup.release, labels),
+        label: clean(file.release_name) || clean(subtitle.release_name) || clean(file.name) });
     }
   }
   const sorted = [...candidates.values()].sort((a, b) => b.rank - a.rank || a.language.localeCompare(b.language));
   const [first, second] = sorted;
   if (!first) return { status: data.subtitles.length ? 'ambiguous' : 'missing', matched: true };
-  if (second && second.rank === first.rank && second.language === first.language) return { status: 'ambiguous', matched: true, choices: sorted.slice(0, 4) };
-  return { status: 'candidate', ...first };
+  if (second && second.rank === first.rank && second.language === first.language && !(lookup.preferCompatible && first.compatible)) {
+    return { status: 'ambiguous', matched: true, choices: sorted.slice(0, 4) };
+  }
+  return { status: 'candidate', ...first, choices: lookup.preferCompatible ? sorted.slice(1, 5) : [] };
 }
 
 export function createOnlineSubtitleLookup({ request = networkRequest, now = Date.now } = {}) {
@@ -179,7 +215,7 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     } };
   }
 
-  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false } = {}) {
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -188,15 +224,17 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     const titleKeys = new Set(titles.map(subtitleTitleKey));
     const tmdb = tmdbId(info.tmdbId), imdb = imdbId(info.imdbId), series = info.series === true, type = series ? 'tv' : 'movie';
     const years = [...new Set([info.year, ...(!series && Array.isArray(info.years) ? info.years.slice(0, 3) : [])].map(filmYear).filter(Boolean))];
-    const episodeLabel = series ? filenameEpisode(info.releaseName) : undefined;
+    const episodeLabel = series ? episodeForSeason(info.releaseName, coordinate(info.season, 99)) : undefined;
     const season = coordinate(info.season, 99) ?? episodeLabel?.season;
     const episode = coordinate(info.episode, 999) ?? episodeLabel?.episode;
     if (series && (!season || !episode || episodeLabel === null || episodeLabel && (episodeLabel.season !== season || episodeLabel.episode !== episode))) return { status: 'ambiguous' };
     if (!tmdb && !imdb && (!titles.length || !years.length)) return { status: 'ambiguous' };
     const release = releaseOf(info.releaseName);
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, years, type, season, episode, release.key, includeCandidates]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), tmdb, imdb, titles, years, type, season, episode, release.key, includeCandidates, preferCompatible]);
     const stored = cache.get(cacheKey);
-    if (stored && stored.until > now()) return structuredClone(stored.result);
+    const deliver = ({ result, choices }) => ({ ...structuredClone(result),
+      ...(includeCandidates && choices?.length ? { candidates: choices.map(candidate) } : {}) });
+    if (stored && stored.until > now()) return deliver(stored);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
     const calls = [];
     const consistent = row => row && String(row.type).toLowerCase() === type &&
@@ -205,14 +243,14 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     if (tmdb) calls.push({ params: { tmdb_id: tmdb }, match: row => consistent(row) && tmdbId(row.tmdb_id) === tmdb });
     if (imdb) calls.push({ params: { imdb_id: imdb }, match: row => consistent(row) && imdbId(row.imdb_id) === imdb });
     if (years.length) {
-      for (const title of titles.slice(0, 2)) calls.push({ params: { film_name: title },
+      for (const title of subtitleQueries(titles)) calls.push({ params: { film_name: title },
         match: row => consistent(row) && (tmdb && tmdbId(row.tmdb_id) === tmdb || imdb && imdbId(row.imdb_id) === imdb ||
           years.includes(filmYear(row.year)) && [row.name, row.original_name].some(value => titleKeys.has(subtitleTitleKey(value)))) });
     }
 
     const timeout = AbortSignal.timeout(10000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const identify = { series, season, episode, release, years, titleKeys };
+    const identify = { series, season, episode, release, years, titleKeys, preferCompatible };
     const search = params => {
       const url = SEARCH + '?' + new URLSearchParams({ ...params, type, languages: LANGUAGES, ...(series ? { season, episode } : {}) });
       return get(url, { authorization: 'Bearer ' + key, accept: 'application/json' }, requestSignal,
@@ -242,17 +280,21 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
           if (chosen.matched && (series || chosen.choices?.length) && !calls.slice(index + 1).some(call => call.params.tmdb_id || call.params.imdb_id)) break;
         }
         if (chosen.status !== 'candidate') continue;
-        const downloaded = await download(chosen, requestSignal);
+        let downloaded = await download(chosen, requestSignal);
+        if (downloaded.status === 'missing' && chosen.choices[0]?.compatible) {
+          downloaded = await download(chosen.choices.shift(), requestSignal);
+        }
         if (downloaded.status !== 'found') continue;
         result = downloaded;
+        choices = chosen.choices;
         break;
       }
       requestSignal.throwIfAborted();
-      if (result.status === 'ambiguous' && choices && includeCandidates) return { ...result, candidates: choices.map(candidate) };
+      if (result.status === 'ambiguous' && choices?.length && includeCandidates) return deliver({ result, choices });
       cache.delete(cacheKey);
-      cache.set(cacheKey, { result, until: now() + (result.status === 'found' ? 600000 : 120000) });
+      cache.set(cacheKey, { result, choices, until: now() + (result.status === 'found' ? 600000 : 120000) });
       while (cache.size > 8) cache.delete(cache.keys().next().value);
-      return structuredClone(result);
+      return deliver({ result, choices });
     } catch { return { status: 'unavailable' }; }
     finally { active--; }
   };

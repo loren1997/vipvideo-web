@@ -443,6 +443,111 @@ test('saved catalog movie falls back to public subtitles with no API key and kee
   assert.equal((await service.chooseOnlineSubtitle(assetId, other.id, { owner })).status, 'expired');
 });
 
+test('a transfer starts one background download without a key, reuses encrypted subtitles after restart and honors manual choices', { timeout: 5000 }, async t => {
+  const owner = '1'.repeat(64), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const movie = { ...detail, type: 'movie', source: 'quark-library', id: '1234567' };
+  const found = text => ({ status: 'found', subtitle: { name: '简体.srt', type: 'srt', content: text } });
+  let calls = 0;
+  const { service, state, connect, save, metadata, options } = await fixture(t, {
+    subtitleMetadata: async () => ({ ...movie, originalTitle: 'Original', englishTitle: 'Export' }),
+    publicSubtitleLookup: async (info, access) => {
+      calls++;
+      entered.resolve({ info, access });
+      await release.promise;
+      return { ...found(SRT), candidates: [{ label: '备用', language: 'zh', load: async () => found(SRT.replace('中文', '备选')) }] };
+    },
+  });
+  await connect({ autoDownloadSubtitles: true });
+  const { assetId, status } = await save(movie);
+  assert.equal(status, 'ready');
+  const { info, access } = await entered.promise;
+  assert.equal(info.catalogTitle, 'Export');
+  assert.deepEqual(info.catalogAliases, ['Original', movie.title]);
+  assert.equal(access.preferCompatible, true);
+  assert.equal(access.apiKey, undefined);
+  await service.savedFiles(movie);
+  const playing = service.onlineSubtitle(assetId, { owner });
+  release.resolve();
+  assert.deepEqual(await playing, { ...found(SRT), cached: true });
+  assert.equal(calls, 1);
+  assert.equal(state.saved, 1);
+  assert.ok(!JSON.stringify([...metadata]).includes('中文字幕'));
+  assert.equal(service.subtitleCoverage().get(movie.id), 'zh');
+  assert.equal((await service.savedFiles(movie)).files[0].downloadedSubtitle.type, 'srt');
+  const { candidates } = await service.onlineSubtitle(assetId, { owner, refresh: true });
+  assert.equal(calls, 2);
+  await service.chooseOnlineSubtitle(assetId, candidates[0].id, { owner });
+  await service.stop();
+  const restarted = createQuark(options); t.after(() => restarted.stop());
+  assert.equal((await restarted.settings()).autoDownloadSubtitles, true);
+  const cached = await restarted.onlineSubtitle(assetId);
+  assert.equal(cached.cached, true);
+  assert.match(cached.subtitle.content, /备选字幕/);
+  assert.equal(calls, 2);
+  state.files[0].size++;
+  await assert.rejects(restarted.onlineSubtitle(assetId));
+  assert.equal((await restarted.savedFiles(movie)).files[0].downloadedSubtitle, undefined);
+});
+
+test('opening an old series backfills only the registered episode, and switching off cancels the write', { timeout: 5000 }, async t => {
+  const series = { ...detail, source: 'quark-library', id: '1234567', type: 'series', title: '剧集', category: 'tv', season: 2,
+    year: '2025', lines: [{ episodes: [{ name: '第1集', seasonYear: '2026' }] }] };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const { service, state, connect, save, metadata } = await fixture(t, {
+    subtitleMetadata: async () => null, cachedSubtitleMetadata: () => ({ ...series, originalTitle: 'Series' }),
+    publicSubtitleLookup: async (info, { signal }) => {
+      entered.resolve({ info, signal });
+      await release.promise;
+      return { status: 'found', subtitle: { name: '简体.srt', type: 'srt', content: SRT } };
+    },
+  });
+  await connect();
+  state.source = [sourceVideo('episode', '剧集.2026.S02E01.mkv')];
+  assert.equal((await save(series)).status, 'ready');
+  const before = metadata.get('quark-registry-v1');
+  await service.configure({ autoDownloadSubtitles: true });
+  await service.savedFiles(series);
+  const { info, signal } = await entered.promise;
+  assert.deepEqual([info.series, info.season, info.episode, info.year], [true, 2, 1, '2025']);
+  await service.configure({ autoDownloadSubtitles: false });
+  assert.equal(signal.aborted, true);
+  release.resolve();
+  await service.stop();
+  assert.equal(metadata.get('quark-registry-v1'), before);
+  assert.equal(metadata.has('quark-caption-v1'), false);
+  assert.equal(state.saved, 1);
+});
+
+test('a saved library episode can use its registered IMDb ID if its metadata server goes offline', async t => {
+  const entered = Promise.withResolvers();
+  const { service, state, connect, save } = await fixture(t, {
+    subtitleMetadata: async () => { throw new Error('offline'); },
+    publicSubtitleLookup: async info => { entered.resolve(info); return { status: 'found', subtitle: { name: '简体.srt', type: 'srt', content: SRT } }; },
+  });
+  await connect({ autoDownloadSubtitles: true });
+  const drama = { ...detail, type: 'series', source: 'quark-library', category: 'tv', id: '1234567', title: '剧集',
+    imdbId: 'tt35685457', lines: [{ episodes: [{ name: '第1集' }] }] };
+  state.source = [sourceVideo('episode', '剧集.2026.S01E01.mkv')];
+  const { assetId } = await save(drama);
+  const info = await entered.promise;
+  assert.deepEqual([info.series, info.season, info.episode, info.imdbId, info.catalogTitle], [true, 1, 1, drama.imdbId, undefined]);
+  assert.equal((await service.onlineSubtitle(assetId)).cached, true);
+});
+
+test('matched Chinese sidecars do not use online lookup quota when auto downloads are on', async t => {
+  let calls = 0;
+  const { service, state, connect, save } = await fixture(t, {
+    onlineSubtitleLookup: async () => { calls++; return { status: 'missing' }; },
+  });
+  await connect({ autoDownloadSubtitles: true, subtitleApiKey: 'fixture' });
+  state.source = [sourceVideo(), sourceSubtitle()];
+  assert.equal((await save()).status, 'ready');
+  const { files } = await service.savedFiles(detail);
+  assert.equal(files[0].subtitles[0].available, true);
+  await service.stop();
+  assert.equal(calls, 0);
+});
+
 test('verified subtitle choices are bound to the current session, registered asset and expiry', async t => {
   const owner = '1'.repeat(64), anotherOwner = '2'.repeat(64), key = 'a'.repeat(32);
   const { service, state, connect, save, metadata } = await fixture(t, {

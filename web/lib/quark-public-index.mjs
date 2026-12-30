@@ -118,14 +118,15 @@ async function tvIndex(word, options) {
     if (seen.has(id) || !matches(name, query)) continue;
     if (options.signal?.aborted || options.now() >= options.deadline) break;
     if (details === 2) { nextPosts(); break; }
-    seen.add(id);
     details++;
     let post;
     try { post = JSON.parse(await read(TV + '/wp-json/postkit/v1/pan_view?post_id=' + anchor[1])); }
     catch (error) {
-      if (error?.httpStatus === 404 || error instanceof SyntaxError) continue;
+      if (error?.httpStatus === 404 || error instanceof SyntaxError) { seen.add(id); continue; }
       throw error;
     }
+    if (options.signal?.aborted || options.now() >= options.deadline) break;
+    seen.add(id);
     if (String(post?.post_id) !== anchor[1] || !Array.isArray(post.resources)) continue;
     publish(post.resources.slice(0, 20).flatMap(row => direct(name, row?.url)));
   }
@@ -158,8 +159,14 @@ export function createQuarkPublicIndexSearch() {
       const [{ index, number }, ...remaining] = tasks;
       if (!Number.isInteger(index) || !words[index] || !Number.isInteger(number) || number < 1 || number > ROUNDS) return;
       const seen = new Set(previous?.seen);
+      // Local queue contention must not consume this provider's current
+      // cursor. A later round can retry it within the same overall budget.
+      const resume = pending => {
+        if (page + 1 < ROUNDS && pending.length) next[id] = { tasks: pending.slice(0, ROUNDS - page - 1), seen: [...seen] };
+      };
       attempted++;
-      if (provider.retryAt > now() || signal?.aborted || now() >= deadline) return;
+      if (provider.retryAt > now() || signal?.aborted) return;
+      if (now() >= deadline) return resume(tasks);
       try {
         const rows = await provider.search(words[index], {
           query, read, now, publish, number, seen, signal, deadline,
@@ -171,12 +178,14 @@ export function createQuarkPublicIndexSearch() {
           },
           nextPosts: () => remaining.unshift({ index, number }),
         });
-        if (signal?.aborted || now() >= deadline) return;
+        if (signal?.aborted) return;
+        if (now() >= deadline) return resume(tasks);
         publish(rows);
         succeeded++;
-        if (page + 1 < ROUNDS && remaining.length) next[id] = { tasks: remaining.slice(0, ROUNDS - page - 1), seen: [...seen] };
+        resume(remaining);
       } catch (error) {
-        if (signal?.aborted || error?.quarkPoolLocal || now() >= deadline) return;
+        if (signal?.aborted) return;
+        if (error?.quarkPoolLocal || now() >= deadline) return resume(tasks);
         provider.retryAt = now() + ([403, 429].includes(error?.httpStatus) ? 300000 : 30000);
       }
     }));

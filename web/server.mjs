@@ -35,6 +35,7 @@ import { createQuarkPublicIndexSearch } from './lib/quark-public-index.mjs';
 import { createQuarkBrowserSearch } from './lib/quark-browser-client.mjs';
 import { createQuarkTelegramSearch } from './lib/quark-telegram-search.mjs';
 import { createQuarkQasTelegramSearch } from './lib/quark-qas-telegram.mjs';
+import { cloudSaverService } from './lib/quark-cloudsaver-service.mjs';
 import { createQuarkChannelCatalog } from './lib/quark-channel-catalog.mjs';
 import { createQuarkMedia } from './lib/quark-media.mjs';
 
@@ -75,7 +76,7 @@ function quarkTitleId(value) {
 export function createApp({ password = process.env.APP_PASSWORD, dataDir = process.env.DATA_DIR ?? resolve(root, 'data'),
   homeRequest = requestHomeSource, catalog = createCatalog({ request: homeRequest }), media = createMedia({ request: homeRequest }), initialConfig = defaults, cookieSecure = process.env.COOKIE_SECURE === 'true',
   logger = console, maintenance, live, ratings, danmaku, playability, discovery, transcoder, adMarkers, quark, quarkMedia, quarkSearchPool, quarkCatalog, quarkPosters,
-  netflixCatalog, tmdbToken = process.env.TMDB_API_READ_TOKEN, qasTelegramSearch = createQuarkQasTelegramSearch() } = {}) {
+  netflixCatalog, tmdbToken = process.env.TMDB_API_READ_TOKEN, qasTelegramSearch = createQuarkQasTelegramSearch(), cloudSaverSearch = cloudSaverService() } = {}) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 1024) throw new Error('APP_PASSWORD 必须设置，且长度为 8–1024 个字符');
   const initial = validateConfig(initialConfig);
   const store = createStore(dataDir, initial);
@@ -122,7 +123,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const searchPool = quarkSearchPool ?? createQuarkSearchPool({
     store, getSearchApi: async () => (await quarkService.settings()).searchApi,
     telegramSearch: createQuarkTelegramSearch({ resolveChannels: createQuarkChannelCatalog({ store }).resolve }),
-    publicIndexSearch: createQuarkPublicIndexSearch(), qasTelegramSearch,
+    publicIndexSearch: createQuarkPublicIndexSearch(), qasTelegramSearch, cloudSaverSearch,
     ...(process.env.QUARK_BROWSER_URL === 'http://quark-browser:3020' ? { renderSearch: createQuarkBrowserSearch() } : {}),
   });
   const qasTelegramConfigured = typeof qasTelegramSearch === 'function';
@@ -387,7 +388,8 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         if (['/api/quark/subtitles/auto', '/api/quark/subtitles/choose'].includes(path) && method === 'POST') {
           const choosing = path.endsWith('/choose');
           const input = await readBody(req);
-          if (url.search || !input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== (choosing ? 2 : 1)
+          const refresh = !choosing && input?.refresh === true;
+          if (url.search || !input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== (choosing || refresh ? 2 : 1)
             || !Object.hasOwn(input, 'assetId') || choosing && (!Object.hasOwn(input, 'candidateId') || typeof input.candidateId !== 'string' || !/^[a-f0-9]{32}$/.test(input.candidateId))) throw badRequest('字幕查询参数无效');
           const assetId = text(input.assetId, '夸克影片标识', 200), owner = hashToken(token);
           const valid = () => { requireSession(owner); return true; };
@@ -395,7 +397,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const controller = new AbortController(), cancel = () => controller.abort();
           res.once('close', cancel);
           try {
-            const options = { owner, valid, visible: ensureVisible, signal: controller.signal };
+            const options = { owner, valid, visible: ensureVisible, signal: controller.signal, ...(refresh ? { refresh } : {}) };
             const result = choosing ? await quarkService.chooseOnlineSubtitle(assetId, input.candidateId, options) : await quarkService.onlineSubtitle(assetId, options);
             if (res.destroyed) return;
             valid();
@@ -411,7 +413,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
             const { name, type, content } = result?.subtitle || {};
             if (result?.status !== 'found' || typeof name !== 'string' || !['srt', 'vtt', 'ass'].includes(type) || typeof content !== 'string'
               || !content.length || Buffer.byteLength(content) > 2 * 1024 * 1024) return json(res, 200, { status: 'unavailable' });
-            return json(res, 200, { status: 'found', subtitle: { name, type, content }, ...(candidates.length ? { candidates } : {}) });
+            return json(res, 200, { status: 'found', subtitle: { name, type, content }, ...(result.cached === true ? { cached: true } : {}), ...(candidates.length ? { candidates } : {}) });
           } catch (error) {
             if (!res.destroyed) throw error;
           } finally { res.removeListener('close', cancel); }
@@ -432,6 +434,38 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         }
         const transcodeAsset = /^\/api\/transcode\/([^/]+)\/([^/]+)$/.exec(path);
         if (transcodeAsset && ['GET', 'HEAD'].includes(method)) return await transcodeService.serve(req, res, transcodeAsset[1], transcodeAsset[2]);
+        if (path === '/api/quark/subtitles/embedded' && method === 'POST') {
+          const body = await readBody(req);
+          const { assetId, index, position } = body || {};
+          if (url.search || !body || Object.keys(body).length !== 3 || !Number.isSafeInteger(index) || index < 0 || index > 1023
+            || !Number.isSafeInteger(position) || position < 0 || position >= 86400) throw badRequest('内嵌字幕轨道或进度无效');
+          const controller = new AbortController(), cancel = () => controller.abort(), owner = hashToken(token);
+          const { signal } = controller;
+          const authorized = () => !signal.aborted && store.authenticated(owner);
+          res.once('close', cancel);
+          let lease;
+          try {
+            lease = await cloudMedia.playback(text(assetId, '夸克影片标识', 200), {
+              owner, valid: authorized, signal, originalFile: true, deferOriginalColor: true,
+            });
+            ensureVisible(lease.category);
+            const valid = () => authorized() && lease.valid() && (lease.category !== 'adult' || store.config().showAdult === true);
+            const cached = lease.caption?.(index, position);
+            const { start, end, content } = cached || await transcodeService.embeddedSubtitle({ owner, valid, signal, index, position,
+              episode: lease.episode, mediaOverride: lease.media, proxyPath: lease.proxyPath });
+            if (res.destroyed) return;
+            requireSession(owner); ensureVisible(lease.category);
+            if (!valid()) throw Object.assign(new Error('播放源已修改，请刷新后重试'), { status: 409 });
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > position || end <= position || end - start > 100
+              || typeof content !== 'string' || !/^WEBVTT\b/.test(content) || Buffer.byteLength(content) > 512 * 1024)
+              throw Object.assign(new Error('内嵌字幕片段无效'), { status: 502 });
+            if (!cached) lease.rememberCaption?.(index, position, { start, end, content });
+            return json(res, 200, { start, end, content });
+          } finally {
+            res.removeListener('close', cancel);
+            lease?.release?.();
+          }
+        }
         if (['/api/transcode/start', '/api/transcode/bitmap-subtitles'].includes(path) && method === 'POST') {
           const body = await readBody(req);
           const inspectSubtitles = path === '/api/transcode/bitmap-subtitles', bitmapSubtitle = body?.bitmapSubtitle;
@@ -446,10 +480,14 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const snapshot = store.config(), owner = hashToken(token);
           const controller = new AbortController(), cancel = () => { if (!res.writableEnded) controller.abort(Object.assign(new Error('播放请求已取消'), { status: 499 })); };
           res.once('close', cancel); res.once('finish', () => res.removeListener('close', cancel));
-          let selected, category, unchanged, mediaOverride, proxyPath, trustedColorProbe;
+          let selected, category, unchanged, mediaOverride, proxyPath, trustedColorProbe, inspectionLease;
           if (body?.quarkAsset !== undefined) {
             const lease = await cloudMedia.playback(text(body.quarkAsset, '夸克影片标识', 200), { owner, quality, signal: controller.signal, valid: () => !controller.signal.aborted && store.authenticated(owner),
               ...(inspectSubtitles || bitmapSubtitle !== undefined ? { originalFile: true } : {}), ...(inspectSubtitles ? { deferOriginalColor: true } : {}) });
+            if (inspectSubtitles) {
+              inspectionLease = lease;
+              res.once('close', () => inspectionLease.release?.());
+            }
             selected = lease.episode; category = lease.category; ensureVisible(category);
             mediaOverride = lease.media; proxyPath = lease.proxyPath; unchanged = lease.valid;
             if (lease.originalDolby && selected.type !== 'hls' && selected.colorSpace === 'dolby-vision' && selected.sourceColorSpace === 'dolby-vision' &&
@@ -474,11 +512,13 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const valid = () => !controller.signal.aborted && store.authenticated(owner) && unchanged() && (category !== 'adult' || store.config().showAdult === true);
           const input = { episode: selected, owner, valid, ...(mediaOverride ? { mediaOverride, proxyPath } : {}) };
           if (inspectSubtitles) {
-            const tracks = await transcodeService.bitmapSubtitles({ ...input, signal: controller.signal });
+            const probe = { ...input, signal: controller.signal };
+            const { tracks, textTracks } = inspectionLease && transcodeService.subtitleTracks
+              ? await transcodeService.subtitleTracks(probe) : { tracks: await transcodeService.bitmapSubtitles(probe) };
             if (controller.signal.aborted) return;
             requireSession(owner); ensureVisible(category);
             if (!unchanged()) throw Object.assign(new Error('播放源已修改，请刷新后重试'), { status: 409 });
-            return json(res, 200, { tracks });
+            return json(res, 200, { tracks, ...(textTracks?.length ? { textTracks } : {}) });
           }
           const result = await transcodeService.start({ ...input, position, speed, quality, signal: controller.signal, live: body?.liveId !== undefined, ...(trustedColorProbe ? { trustedColorProbe } : {}), ...(bitmapSubtitle !== undefined ? { bitmapSubtitle } : {}) });
           if (!valid()) {

@@ -449,11 +449,11 @@ test('channel cursors continue past the fourth page while Google page numbers wr
   } finally { await f.pool.stop(); }
 });
 
-function fixture({ request, discoveryRequest, webRequest, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, getSearchApi, googleSearch = async () => { throw new Error('Fixture Google search unavailable'); }, saved, now = Date.now } = {}) {
+function fixture({ request, discoveryRequest, webRequest, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, cloudSaverSearch, getSearchApi, googleSearch = async () => { throw new Error('Fixture Google search unavailable'); }, saved, now = Date.now } = {}) {
   const metadata = new Map(saved ? [[KEY, JSON.stringify(saved)]] : []), calls = [], discoveryCalls = [];
   const store = { meta: key => metadata.get(key), setMeta: (key, value) => metadata.set(key, value) };
   const transport = async (url, options) => { calls.push({ url, options }); return request ? request(url, options) : response(json(undefined, new URL(url).searchParams.get('kw') || '电影')); };
-  const pool = createQuarkSearchPool({ store, now, googleSearch, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, getSearchApi, webRequest: webRequest || transport,
+  const pool = createQuarkSearchPool({ store, now, googleSearch, renderSearch, telegramSearch, publicIndexSearch, qasTelegramSearch, cloudSaverSearch, getSearchApi, webRequest: webRequest || transport,
     request: transport,
     discoveryRequest: async (url, options) => {
       discoveryCalls.push({ url, options });
@@ -1981,6 +1981,35 @@ test('only an explicit archive search receives the selected year and bounded ali
   try {
     for (const poll of [false, true, true]) await f.pool.request('https://manual.example/api/search?kw=希望', { ...options, poll });
     assert.deepEqual(calls, [{ title: '希望', aliases: ['代号', 'Project'], year: '2026' }]);
+  } finally { await f.pool.stop(); }
+});
+
+test('CloudSaver completes independently, merges with existing shares and is not triggered by polling or private archive search', async () => {
+  const address = 'https://manual.example/api/search?kw=电影', extra = 'https://pan.quark.cn/s/second123';
+  const gate = Promise.withResolvers(), queries = [];
+  const f = fixture({ cloudSaverSearch: (title, { year }) => { queries.push([title, year]); return gate.promise; } });
+  const search = async options => JSON.parse(await readText(await f.pool.request(address, { year: '2026', ...options })));
+  try {
+    await search(); await flush();
+    assert.equal((await search({ poll: true })).pending, true);
+    gate.resolve([{ name: '电影 2026', url: quarkUrl }, { name: '电影 2026', url: extra }]);
+    await flush();
+    const merged = await search({ poll: true });
+    assert.deepEqual(merged.results.map(item => item.url).sort(), [quarkUrl + '?pwd=1234', extra].sort());
+    assert.equal(f.pool.status().cloudSaver.state, 'ok');
+    await search({ qasTelegram: true, forceRefresh: true });
+    assert.deepEqual(queries, [['电影', '2026']]);
+  } finally { gate.resolve([]); await f.pool.stop(); }
+});
+
+test('CloudSaver failure leaves other sources intact and reports no raw error', async () => {
+  const f = fixture({ cloudSaverSearch: async () => { throw new Error('private data'); } });
+  try {
+    const address = 'https://manual.example/api/search?kw=电影';
+    await lookup(f.pool, address); await flush();
+    const data = await readText(await f.pool.request(address, { poll: true }));
+    assert.ok(JSON.parse(data).results.some(row => row.url === quarkUrl + '?pwd=1234'));
+    assert.match(data, /CloudSaver/); assert.doesNotMatch(data, /private data/);
   } finally { await f.pool.stop(); }
 });
 

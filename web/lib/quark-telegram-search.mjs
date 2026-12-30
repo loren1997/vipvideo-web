@@ -5,6 +5,7 @@ import { extractQuarkArticle, quarkPasswordDate, quarkSearchPageState, quarkSear
 // Search the first group with alternate titles as well as the original.
 export const DEFAULT_QUARK_TELEGRAM_CHANNELS = Object.freeze([
   'Quark_Movies', 'WFYSFX03', 'panpansou', 'seedhub_pro', 'ucquark', 'QuarkFree', 'xvth5', 'mqte5',
+  'wangpan_HD', 'jnjy_5', 'kkwpzy', 'quark_ziyuan',
   'kuakedongman', 'guoman4K', 'PanjClub', 'SharePanFilms', 'fcij5', 'jpnd5', 'yunpanNB', 'phzvip',
   'Netdisk_Movies', 'yunpanquark', 'quark_res', 'baicaoZY', 'tgsearchers7', 'yunpanx', 'yydf_hzl', 'alyp_17362',
   'Aliyun_4K_Movies', 'shareAliyun', 'dianying4k', 'WPpindao', 'Panzi88com', 'zh_vip', 'rbzhwpzy', 'CBduanju',
@@ -42,6 +43,8 @@ function roundupHeading(line) {
 }
 
 const downloadAction = /^点(?:击)?(?:这里|此)(?:下载|转存|保存|获取|查看)?$/;
+const mediaTag = /^#(?:电影|电视剧|动漫|综艺)$/;
+const editionPrefix = /^\[(?:[48]K|1080P)全规格(?:终极)?合集\]\s*(?=\[)/i;
 const downloadPrefix = /^(?:🔗\uFE0F?\s*)?(?:夸克(?:网盘|云盘)?(?:链接|地址)?|下载(?:链接|地址)?|链接)\s*[:：]\s*/u;
 
 // Treat neutral download buttons as resource labels, but never borrow a
@@ -62,11 +65,16 @@ function postSections(body) {
     .split(/<br\b[^>]*>|\r?\n/i);
   const labels = lines.map(lineText);
   const sections = [];
-  for (const [index, line] of labels.entries()) {
+  for (const [index, label] of labels.entries()) {
+    // Some channels place the category alone before a bracketed title.
+    // Only the adjacent line can supply it. Preserve all years and titles.
+    if (mediaTag.test(label)) continue;
+    const tagged = mediaTag.test(labels[index - 1] || '');
+    const line = tagged ? label.replace(editionPrefix, '') : label;
     if (!line && !sections.length) continue;
     const explicit = telegramTitlePrefix.test(line);
     const item = !explicit && roundupHeading(line);
-    if (!sections.length || explicit || item) {
+    if (!sections.length || tagged || explicit || item) {
       if (sections.length >= 40) break;
       const year = yearLine.exec(labels[index + 1] || '');
       const heading = (item || line.replace(telegramTitlePrefix, '')) + (year ? ' (' + (year[1] || year[2]) + ')' : '');
@@ -155,6 +163,32 @@ export function extractQuarkTelegramResults(html, { url, title, aliases = [], ye
   return { rows: [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0)), nextBefore };
 }
 
+// Complete Telegram search pages signal older results with rel=prev. A
+// canonical page without it is terminal. Fragments without this metadata
+// retain the decreasing post-ID fallback. Never follow a supplied URL.
+function olderPage(html, address, oldest) {
+  if (!oldest) return;
+  const end = html.slice(0, 65536).search(/<\/head>/i);
+  if (end < 0) return;
+  const head = html.slice(0, end);
+  if (!/<head\b/i.test(head)) return;
+  const requested = new URL(address);
+  let canonical = false;
+  for (const [tag] of head.matchAll(/<link\b[^<>]{1,4096}>/gi)) {
+    const rel = attribute(tag, 'rel').toLowerCase(), href = attribute(tag, 'href');
+    if (!href || !['canonical', 'prev'].includes(rel)) continue;
+    let url;
+    try { url = new URL(href.replace(/&amp;/gi, '&'), requested); } catch { continue; }
+    if (url.origin !== requested.origin || url.username || url.password || url.hash
+      || url.pathname.toLowerCase() !== requested.pathname.toLowerCase()
+      || url.searchParams.get('q') !== requested.searchParams.get('q')
+      || url.searchParams.size !== (url.searchParams.has('before') ? 2 : 1)) continue;
+    if (rel === 'canonical') canonical = true;
+    else if (url.searchParams.get('before') === oldest) return true;
+  }
+  if (canonical) return false;
+}
+
 export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CHANNELS, resolveChannels } = {}) {
   const cache = new Map(), allowed = new Map(channelNames(channels).map(channel => [channel.toLowerCase(), channel]));
   let activeChannels = [...allowed.values()];
@@ -214,7 +248,7 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
       const available = () => queries.filter(query => active.has(query.channel) && !query.exhausted && !failed.has(query.channel));
       // Six batches cover 40 primary searches and eight alternate lookups.
       // A long discovered list must not crowd out the compact title or alias.
-      const primary = new Set(channels.slice(0, DEFAULT_QUARK_TELEGRAM_CHANNELS.length));
+      const primary = new Set(channels.slice(0, 40));
       const snapshot = () => [...rows.values()].sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
       let readFailure = '', queueBlocked = false;
       const fetchQuery = async query => {
@@ -253,7 +287,8 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
           const parsed = extractQuarkTelegramResults(html, { url: resultUrl, title, aliases, year, now: now(), channels: [query.channel] });
           for (const row of parsed.rows) mergeRow(rows, row);
           query.attempted = true; query.depth++;
-          query.exhausted = !parsed.nextBefore || query.before !== undefined && Number(parsed.nextBefore) >= Number(query.before);
+          query.older = olderPage(html, address, parsed.nextBefore);
+          query.exhausted = !parsed.nextBefore || query.older === false || query.before !== undefined && Number(parsed.nextBefore) >= Number(query.before);
           if (!query.exhausted) query.before = parsed.nextBefore;
           if (parsed.rows.length && typeof onResults === 'function') onResults(snapshot());
         } catch (error) {
@@ -281,6 +316,8 @@ export function createQuarkTelegramSearch({ channels = DEFAULT_QUARK_TELEGRAM_CH
         const sample = new Set(healthy.slice(0, names.length > 2 ? 4 : 8));
         const early = new Set(tried.length >= 8 && end - now() <= 15000 ? healthy.slice(0, 2) : []);
         const rank = query => {
+          // Explore one confirmed older page before speculative extra aliases.
+          if (query.depth === 1 && query.older) return 0.5;
           if (query.depth) return query.depth * names.length + query.index;
           if (!query.index) return primary.has(query.channel) ? -3 : 0;
           if (query.index <= 2 && early.has(query.channel)) return query.index - 6;

@@ -116,6 +116,21 @@ test('OpenSubtitles verifies parent identity, both episode coordinates and confl
   assert.equal(calls.length, 3);
 });
 
+test('OpenSubtitles auto mode spends a single download on a verified tie and excludes an older film', async t => {
+  const { calls, lookup } = fixture(t, () => response({ data: [
+    row(40, { filename: 'The.Furious.1984.srt' }), row(41), row(42),
+  ] }));
+  const result = await lookup(MOVIE, { preferCompatible: true, includeCandidates: true });
+  assert.equal(result.status, 'found');
+  assert.equal(result.candidates.length, 1);
+  assert.equal(result.candidates[0].language, 'zh-Hans');
+  const cached = await lookup(MOVIE, { preferCompatible: true, includeCandidates: true });
+  assert.equal(cached.subtitle.content, SUBTITLE);
+  assert.equal(typeof cached.candidates[0].load, 'function');
+  assert.equal(calls.filter(({ options }) => options.method === 'POST').length, 1);
+  assert.doesNotMatch(JSON.stringify(result), /fixture-opensubtitles-key|https:/);
+});
+
 test('OpenSubtitles does not spend the download quota on tied results or a title with conflicting provider IDs', async t => {
   const { calls, lookup } = fixture(t, () => response({ data: [row(44), row(45), row(46, { details: { ...feature, tmdb_id: 99 } })] }));
   assert.deepEqual(await lookup(), { status: 'ambiguous' });

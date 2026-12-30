@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readBuffer, readText, requestQuarkSubtitle as networkRequest } from './network.mjs';
-import { decodeSubtitle, filenameEpisode, releaseOf, releaseRank, subtitleTitleKey } from './quark-online-subtitles.mjs';
+import { compatibleEdition, conflictingReleaseYear, decodeSubtitle, episodeForSeason, releaseOf, releaseRank, subtitleQueries, subtitleTitleKey } from './quark-online-subtitles.mjs';
 
 const API = 'https://api.opensubtitles.com/api/v1';
 const USER_AGENT = 'VipVideo v1.0';
@@ -45,22 +45,28 @@ function selectSubtitle(data, info, field) {
     const releaseLabels = [titleText(track.release), titleText(file.file_name)];
     if (info.series) {
       if (coordinate(feature.season_number, 99) !== info.season || coordinate(feature.episode_number, 999) !== info.episode) continue;
-      const positions = releaseLabels.map(filenameEpisode);
+      const positions = releaseLabels.map(label => episodeForSeason(label, info.season));
       if (positions.some(position => position === null || position && (position.season !== info.season || position.episode !== info.episode))) continue;
+    } else {
+      const years = new Set([...info.years, trackYear(feature.year)].filter(Boolean));
+      const titles = new Set([...info.titleKeys, subtitleTitleKey(feature.title), subtitleTitleKey(feature.movie_name)].filter(Boolean));
+      if (releaseLabels.some(label => episodeForSeason(label) !== undefined || years.size && conflictingReleaseYear(label, titles, years))) continue;
     }
     const rank = releaseRank(info.release, releaseLabels);
     if (rank < 0) continue;
     const prior = candidates.get(id);
-    if (!prior || prior.rank < rank) candidates.set(id, { id, rank, language, label: releaseLabels.find(Boolean) || labels.get(language) });
+    if (!prior || prior.rank < rank) candidates.set(id, { id, rank, language, label: releaseLabels.find(Boolean) || labels.get(language),
+      compatible: compatibleEdition(info.release, releaseLabels) });
   }
   const priority = [...labels.keys()];
   const sorted = [...candidates.values()].sort((a, b) => b.rank - a.rank || priority.indexOf(a.language) - priority.indexOf(b.language));
   const [first, second] = sorted;
   if (!first) return { status: data.data.length ? 'ambiguous' : 'missing' };
-  if (second?.rank === first.rank && second.language === first.language || Number(data.total_pages) > 1 && first.rank < 8) {
+  const tied = second?.rank === first.rank && second.language === first.language;
+  if (tied && !(info.preferCompatible && first.compatible) || Number(data.total_pages) > 1 && first.rank < 8) {
     return { status: 'ambiguous', choices: sorted.slice(0, 4) };
   }
-  return { status: 'candidate', ...first };
+  return { status: 'candidate', ...first, choices: info.preferCompatible ? sorted.slice(1, 5) : [] };
 }
 
 export function createOpenSubtitlesLookup({ request = networkRequest, now = Date.now } = {}) {
@@ -120,13 +126,13 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     } };
   }
 
-  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false } = {}) {
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
     const series = info.series === true, type = series ? 'episode' : 'movie';
     const season = coordinate(info.season, 99), episode = coordinate(info.episode, 999);
-    const releaseName = titleText(info.releaseName), position = series ? filenameEpisode(releaseName) : undefined;
+    const releaseName = titleText(info.releaseName), position = series ? episodeForSeason(releaseName, season) : undefined;
     if (series && (!season || !episode || position === null || position && (position.season !== season || position.episode !== episode))) return { status: 'ambiguous' };
     const titles = [...new Map([info.title, ...(Array.isArray(info.aliases) ? info.aliases.slice(0, 6) : [])]
       .map(titleText).filter(value => value.length >= 2 && subtitleTitleKey(value)).map(value => [subtitleTitleKey(value), value])).values()];
@@ -136,16 +142,20 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     // The subtitle API reports the episode's year rather than the parent series premiere year.
     if (!imdb && !tmdb && (series || !titles.length || !years.length)) return { status: 'ambiguous' };
     const release = releaseOf(releaseName);
-    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), ids, titles, years, type, season, episode, release.key, includeCandidates]);
+    const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), ids, titles, years, type, season, episode, release.key, includeCandidates, preferCompatible]);
     const cached = cache.get(cacheKey);
-    if (cached?.until > now()) return structuredClone(cached.result);
+    // Keep only file IDs and labels in the cache. Choices request fresh signed
+    // URLs, while replaying the automatic result doesn't spend another credit.
+    const deliver = ({ result, choices }) => ({ ...structuredClone(result),
+      ...(includeCandidates && choices?.length ? { candidates: choices.map(candidate) } : {}) });
+    if (cached?.until > now()) return deliver(cached);
     if (active || blockedUntil > now() || quotaUntil > now()) return { status: 'unavailable' };
 
     const requests = Object.entries(ids).map(([field, id]) => ({ field, params: { [series ? 'parent_' + field : field]: id } }));
-    if (!series && years.length) for (const title of titles.slice(0, 2)) requests.push({ params: { query: title.toLowerCase(), ...(years.length === 1 ? { year: years[0] } : {}) } });
+    if (!series && years.length) for (const title of subtitleQueries(titles)) requests.push({ params: { query: title.toLowerCase(), ...(years.length === 1 ? { year: years[0] } : {}) } });
     const timeout = AbortSignal.timeout(9000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const action = { ids, years, titleKeys: new Set(titles.map(subtitleTitleKey)), series, season, episode, release };
+    const action = { ids, years, titleKeys: new Set(titles.map(subtitleTitleKey)), series, season, episode, release, preferCompatible };
     const headers = authHeaders(key);
     const search = (params, page) => {
       const query = new URLSearchParams({ ...params, foreign_parts_only: 'exclude', languages, type,
@@ -172,14 +182,15 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
         }
         if (choice.status !== 'candidate') continue;
         result = await download(choice, headers, requestSignal);
+        choices = choice.choices;
         break;
       }
       requestSignal.throwIfAborted();
-      if (result.status === 'ambiguous' && choices && includeCandidates) return { ...result, candidates: choices.map(candidate) };
+      if (result.status === 'ambiguous' && choices?.length && includeCandidates) return deliver({ result, choices });
       cache.delete(cacheKey);
-      cache.set(cacheKey, { result, until: now() + (result.status === 'found' ? 600000 : 120000) });
+      cache.set(cacheKey, { result, choices, until: now() + (result.status === 'found' ? 600000 : 120000) });
       while (cache.size > 8) cache.delete(cache.keys().next().value);
-      return structuredClone(result);
+      return deliver({ result, choices });
     } catch { return { status: 'unavailable' }; }
     finally { active = false; }
   };
