@@ -614,16 +614,20 @@ function posterImage(item, src, eager, className) {
   return image;
 }
 function fieldsOf(item) {
-  return { key: item.key, title: item.title, year: item.year || '', type: item.type || 'movie', poster: item.poster || '', source: item.source || '', id: String(item.id ?? ''), ...(item.category ? { category: item.category } : {}) };
+  return { key: item.homeGroup?.key || item.key, title: item.title, year: item.year || '', type: item.type || 'movie', poster: item.poster || '', source: item.source || '', id: String(item.id ?? ''), ...(item.category ? { category: item.category } : {}) };
 }
 
 function visibleItem(item) { return config.showAdult === true || item.category !== 'adult'; }
 
 function sameContentCategory(first, second) { return (first.category === 'adult') === (second.category === 'adult'); }
 
+function sameSourceItem(first, second) {
+  return first.source === second.source && String(first.id) === String(second.id);
+}
+
 function sourceCandidates(target, items) {
   const matching = items.filter(item => visibleItem(item) && sameContentCategory(target, item));
-  return matching.filter((item, index) => matching.findIndex(other => other.source === item.source && String(other.id) === String(item.id)) === index);
+  return matching.filter((item, index) => matching.findIndex(other => sameSourceItem(other, item)) === index);
 }
 
 function leaveAdultScreen() {
@@ -684,15 +688,26 @@ function openItem(item, resume = false, opener = document.activeElement) {
     const candidates = item.items ? sourceCandidates(item, item.items) : [item];
     const selected = candidates.find(candidate => candidate.source === item.source && String(candidate.id) === String(item.id)) || candidates[0];
     if (!selected) return notify('这个分类暂时没有可用的影视源，请重新搜索。', true);
-    const saved = library.history.find(record => record.key === item.key && sameContentCategory(item, record) && config.sources.some(source => source.id === record.source && source.enabled !== false));
+    const home = opener?.closest('#browse-results') && item.items;
+    const saved = library.history.find(record => sameContentCategory(item, record) &&
+      (home ? candidates.some(candidate => sameSourceItem(candidate, record)) : record.key === item.key) &&
+      config.sources.some(source => source.id === record.source && source.enabled !== false));
     openingItem = { ...item, ...selected, ...(saved || {}) };
+    if (home) {
+      // Keep every original source key. The display key never replaces
+      // the provider's id when fetching details or verifying a stream.
+      const current = candidates.find(row => sameSourceItem(row, openingItem));
+      openingItem.homeGroup = { key: saved?.key || item.key, items: candidates, doubanId: item.douban?.id };
+      openingItem.key = current.key || item.key;
+      openingItem.candidates = candidates;
+    }
     goto('detail', { source: openingItem.source, id: openingItem.id });
   }
 }
 
 function card(item, options = {}) {
   const element = node('article', undefined, 'media-card');
-  element.dataset.focusScope = `film:${item.key || JSON.stringify([item.source, item.id, item.title, item.year])}`;
+  element.dataset.focusScope = `film:${item.homeKey || item.key || JSON.stringify([item.source, item.id, item.title, item.year])}`;
   const cover = button('', event => openItem(item, options.resume, event.currentTarget), 'poster-link');
   cover.setAttribute('aria-label', `${options.resume ? '继续观看' : item.source === 'quark-library' ? '查看' : '播放'} ${item.title}`);
   const poster = posterFor(item);
@@ -778,7 +793,8 @@ function presetButton() {
 function groupCards(groups) {
   return groups.map(group => {
     const items = sourceCandidates(group, group.items || []);
-    return items.length ? { ...group, ...items[0], key: group.key, items, releaseDate: browseReleaseDate(group), genres: group.genres || items[0].genres || [] } : null;
+    const fields = group.homeKey ? { ...items[0], ...group } : { ...group, ...items[0] };
+    return items.length ? { ...fields, key: group.key, items, releaseDate: browseReleaseDate(group), genres: group.genres || items[0].genres || [] } : null;
   }).filter(Boolean);
 }
 
@@ -795,6 +811,76 @@ function mergeGroups(previous, incoming) {
     }
   }
   return [...groups.values()];
+}
+
+// Source pages can overlap. Keep ownership and only the extra versions
+// found later, not a second copy of every poster in the browsing session.
+function homePosition() {
+  const identities = new Map(), titles = new Map(), byId = new Map();
+  function identify(group, batch) {
+    const key = group.homeKey || group.key;
+    const id = group.douban?.id;
+    const year = Number(/^\d{4}/.exec(group.year)?.[0]);
+    const fits = entry => !year || !entry.minYear || (year >= entry.maxYear - 1 && year <= entry.minYear + 1);
+    let owner = identities.get(key);
+    if (!owner && group.homeIdKey && year) {
+      owner = byId.get(group.homeIdKey)?.find(fits);
+    }
+    if (!owner) {
+      for (const title of group.homeTitleKeys || []) {
+        const match = titles.get(title);
+        if (match && fits(match) && (!match.id || !id || match.id === id)) { owner = match; break; }
+      }
+    }
+    owner ||= { batch, id };
+    if (year) {
+      owner.minYear = Math.min(owner.minYear || year, year);
+      owner.maxYear = Math.max(owner.maxYear || year, year);
+    }
+    owner.id ||= id;
+    identities.set(key, owner);
+    if (group.homeIdKey && year) {
+      const known = byId.get(group.homeIdKey) || [];
+      if (!known.includes(owner)) known.push(owner);
+      byId.set(group.homeIdKey, known);
+    }
+    for (const title of group.homeTitleKeys || []) {
+      if (!titles.has(title)) titles.set(title, owner);
+      else if (titles.get(title) !== owner) titles.set(title, null);
+    }
+    return owner;
+  }
+  return { number: 1, starts: [{ batch: 1, part: 0 }], next: new Map(), identify };
+}
+
+function mergeHomeGroup(first, incoming) {
+  const group = first || { ...incoming, items: [], genres: [], countries: [] };
+  const date = browseReleaseDate(incoming);
+  if (date && (!group.releaseDate || date < group.releaseDate)) group.releaseDate = date;
+  for (const field of ['poster', 'typeName', 'remarks', 'netflix']) if (!group[field] && incoming[field]) group[field] = incoming[field];
+  if (incoming.douban) group.douban = { ...incoming.douban, ...group.douban };
+  group.genres = [...new Set([...group.genres, ...incoming.items.flatMap(item => item.genres || []), ...(incoming.genres || [])])];
+  group.countries = [...new Set([...group.countries, ...(incoming.countries || [])])];
+  for (const item of incoming.items) {
+    if (!group.items.some(other => sameSourceItem(other, item))) group.items.push(item);
+  }
+  return group;
+}
+
+function partitionHomeRows(position, batch, rows) {
+  const local = new Map();
+  for (const row of rows) {
+    const owner = position.identify(row, batch);
+    if (owner.batch !== batch) {
+      owner.extra = mergeHomeGroup(owner.extra, row);
+      continue;
+    }
+    local.set(owner, mergeHomeGroup(local.get(owner), row));
+  }
+  for (const [owner, group] of local) {
+    if (owner.extra) mergeHomeGroup(group, owner.extra);
+  }
+  return [...local.values()];
 }
 
 function failuresList(sources, label = '影视源', hasResults = true) {
@@ -1002,7 +1088,7 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
   if (!Object.hasOwn(categories, category)) category = 'movie';
   const params = browseParams(category, selectedSource, filters);
   const key = new URLSearchParams(params).toString();
-  const position = homePositions.get(key) || { number: 1, starts: [{ batch: 1, part: 0 }] };
+  const position = homePositions.get(key) || homePosition();
   homePositions.delete(key); homePositions.set(key, position);
   if (homePositions.size > 24) homePositions.delete(homePositions.keys().next().value);
   function filter(source, values) {
@@ -1100,8 +1186,9 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
     const visible = groups.slice(offset, offset + size);
     position.number = number;
     const leftovers = groups.length > offset + size;
-    more = leftovers || Boolean(result.hasMore && start.batch < 100);
-    if (more) position.starts[number] = leftovers ? { batch: start.batch, part: start.part + 1 } : { batch: start.batch + 1, part: 0 };
+    const next = position.next.get(start.batch) ?? (result.hasMore && start.batch < 100 ? start.batch + 1 : 0);
+    more = leftovers || Boolean(next);
+    if (more) position.starts[number] = leftovers ? { batch: start.batch, part: start.part + 1 } : { batch: next, part: 0 };
     const active = document.activeElement;
     const anchor = listing.contains(active) && active.closest('.media-card');
     const before = anchor && anchor.getBoundingClientRect().top;
@@ -1147,26 +1234,49 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
     updatePagers();
     if (!lastResult) listing.replaceChildren(node('div', `正在加载${categories[category]}…`, 'loading'));
     try {
-      const path = `/api/browse?${new URLSearchParams({ ...params, page: start.batch, progressive: '1', snapshot: '1' })}`;
-      const draw = result => {
-        updateSourceChoices();
-        filterBar.update(result.facets, start.batch);
-        const allowed = row => (category === 'adult') === (row.category === 'adult');
-        const rows = [...(result.groups || []), ...(result.cachedMatches || [])].filter(allowed)
-          .map(group => ({ ...group, items: group.items.filter(allowed) })).filter(group => group.items.length);
-        if (moving && !rows.length && result.complete === false) return;
-        const previous = batch === start.batch && (lastResult?.complete === false || resume) ? groups : [];
-        // A later poll can move a title ahead of earlier hits. Keep the
-        // server's latest ranking while accumulating per-title metadata.
-        const ranked = ['score', 'release-score', 'latest-hot'].includes(filters.sort);
-        groups = ranked ? mergeGroups(rows, previous) : sortBrowseGroups(mergeGroups(previous, rows), filters.sort);
-        batch = start.batch; lastResult = result; browseGroups = groups;
-        show(number, result, moving);
-        moving = false;
-      };
-      const cached = !force && resourceSnapshot(path);
-      if (cached?.complete === false) draw(cached);
-      await progressiveResults(path, current, draw, force, resume);
+      for (let skipped = 0; skipped < 3; skipped++) {
+        const path = `/api/browse?${new URLSearchParams({ ...params, page: start.batch, progressive: '1', snapshot: '1' })}`;
+        let duplicate = false;
+        const draw = result => {
+          updateSourceChoices();
+          filterBar.update(result.facets, start.batch);
+          const allowed = row => (category === 'adult') === (row.category === 'adult');
+          const rows = [...(result.groups || []), ...(result.cachedMatches || [])].filter(allowed)
+            .map(group => ({ ...group, items: group.items.filter(allowed) })).filter(group => group.items.length);
+          // New snapshots already contain the complete set of sources so far.
+          // Older progressive responses may only carry incremental metadata.
+          const previous = batch === start.batch && (lastResult?.complete === false || resume) &&
+            !rows.some(row => row.homeKey) ? groups : [];
+          const incoming = partitionHomeRows(position, start.batch, [...previous, ...rows]);
+          if (moving && !incoming.length && (rows.length || result.complete === false)) {
+            duplicate = true;
+            return;
+          }
+          duplicate = false;
+          groups = sortBrowseGroups(incoming, filters.sort);
+          batch = start.batch; lastResult = result; browseGroups = groups;
+          show(number, result, moving);
+          moving = false;
+        };
+        const cached = !force && resourceSnapshot(path);
+        if (cached?.complete === false) draw(cached);
+        const result = await progressiveResults(path, current, draw, force, resume);
+        if (!result || !current() || !duplicate) break;
+        // A whole batch can be repeats. Keep the last useful page visible
+        // and bound automatic reads even for sources that loop indefinitely.
+        const next = result.hasMore && start.batch < 100 ? start.batch + 1 : 0;
+        position.next.set(batch, next);
+        for (const group of groups) {
+          const extra = position.identify(group, batch).extra;
+          if (extra) mergeHomeGroup(group, extra);
+        }
+        show(position.number, lastResult, false);
+        if (!next || skipped === 2) {
+          if (next) notify('本轮只有重复影片，已合并来源。可继续翻页。');
+          break;
+        }
+        start.batch = next;
+      }
     } catch (error) {
       if (!current()) return;
       if (error.adultHidden) { leaveAdultScreen(); return; }
@@ -1625,8 +1735,28 @@ async function renderSearch(query, stamp) {
   } catch (error) { if (stamp === routeVersion) results.replaceChildren(empty('搜索暂时不可用', error.message, button('重试', () => goto('search', { q: query }), 'button'))); }
 }
 
+function matchesHomeRecord(data, record) {
+  if (!sameContentCategory(data, record)) return false;
+  return data.homeGroup ? data.homeGroup.items.some(item => sameSourceItem(item, record)) ||
+    record.key === data.homeGroup.key && record.source === data.source :
+    data.key === record.key || sameSourceItem(data, record) && data.title === record.title && data.year === record.year && data.type === record.type;
+}
+
+function matchesCandidate(target, candidate, item) {
+  if (!sameContentCategory(target, item)) return false;
+  const group = target.homeGroup;
+  if (group?.doubanId && item.douban?.id && group.doubanId !== item.douban.id) return false;
+  if (item.key === target.key && item.year === target.year && item.type === target.type) return true;
+  // Only an explicit member of the merged home card may have a different
+  // title/year/type. Recheck its own metadata against the live response.
+  return Boolean(group && group.items.some(member => sameSourceItem(member, candidate) &&
+    sameSourceItem(member, item) && member.key === item.key &&
+    member.year === item.year && member.type === item.type && sameContentCategory(member, item)));
+}
+
 function findCandidates(data) {
-  const items = [...(data.candidates || []), ...(lastSearch.groups.find(group => group.key === data.key)?.items || []), ...(browseGroups.find(group => group.key === data.key)?.items || [])];
+  const home = data.homeGroup?.items || browseGroups.find(group => group.items.some(item => sameSourceItem(data, item)))?.items;
+  const items = [...(data.candidates || []), ...(home || []), ...(lastSearch.groups.find(group => group.key === data.key)?.items || [])];
   return sourceCandidates(data, items);
 }
 
@@ -1656,7 +1786,12 @@ async function fetchDetail(candidate, target, flow, stamp, request) {
       if (stamp !== routeVersion || request !== playVersion) return null;
       if (target && !sameContentCategory(target, data)) throw new Error('这个来源的影片分类不匹配');
       if (!visibleItem(data)) { leaveAdultScreen(); return null; }
-      if (target?.key && (flow.tried.size > 1 || target.source !== candidate.source) && (data.key !== target.key || data.year !== target.year || data.type !== target.type)) throw new Error('这个来源的影片信息不匹配');
+      if (target?.key && (flow.tried.size > 1 || !sameSourceItem(target, candidate)) && !matchesCandidate(target, candidate, data)) throw new Error('这个来源的影片信息不匹配');
+      if (target?.homeGroup && matchesCandidate(target, candidate, data)) data.homeGroup = target.homeGroup;
+      else if (target?.key && target.key !== data.key && !target.homeGroup && sameSourceItem(target, data) && matchesHomeRecord(data, target)) {
+        // A saved version may carry the home card's shared history key.
+        data.homeGroup = { key: target.key, items: [target], doubanId: data.douban?.id };
+      }
       data.candidates = target ? findCandidates(target) : findCandidates(data);
       if (target?.candidatesPromise) data.candidatesPromise = target.candidatesPromise;
       return data;
@@ -1696,7 +1831,7 @@ function playDuration(current) {
 }
 
 function historyRecord(current) {
-  return { ...fieldsOf(current.detail), line: current.line || 0, episode: current.episode || 0, url: current.quarkOnly ? '' : current.originalUrl || current.url, mode: current.mode, ...(current.quarkOnly && current.quarkAsset ? { quarkAsset: current.quarkAsset, episodeName: current.episodeName || '' } : {}), ...(current.mode === 'parser' ? { parser: current.parser || '' } : { position: playPosition(current), duration: playDuration(current) }) };
+  return { ...fieldsOf(current.detail), line: current.line || 0, episode: current.episode || 0, ...(current.detail.homeGroup && current.episodeName ? { episodeName: current.episodeName.slice(0, 200) } : {}), url: current.quarkOnly ? '' : current.originalUrl || current.url, mode: current.mode, ...(current.quarkOnly && current.quarkAsset ? { quarkAsset: current.quarkAsset, episodeName: current.episodeName || '' } : {}), ...(current.mode === 'parser' ? { parser: current.parser || '' } : { position: playPosition(current), duration: playDuration(current) }) };
 }
 
 function stopTranscode(id, keepalive = false, strict = false) {
@@ -1930,7 +2065,7 @@ function verifyOptions(data, candidates) {
     try {
       const own = candidate.source === data.source && String(candidate.id) === String(data.id);
       const item = own ? data : await withVerificationSlot(() => valid() ? api(`/api/detail?${new URLSearchParams({ source: candidate.source, id: candidate.id })}`, { timeoutMs: 10000 }) : null);
-      if (!valid() || item.key !== data.key || item.year !== data.year || item.type !== data.type || !sameContentCategory(data, item)) return;
+      if (!valid() || !matchesCandidate(data, candidate, item)) return;
       const preferred = selectionFor(item, reference);
       const indexes = item.lines.map((_line, index) => index).sort((first, second) => Number(second === preferred?.line) - Number(first === preferred?.line));
       for (const line of indexes) {
@@ -1973,7 +2108,7 @@ async function openDetail(source, id, stamp) {
   if (source === 'quark-library') { goto('quark-detail', { id }); return; }
   content.replaceChildren(node('div', '正在读取影片与播放线路…', 'loading'));
   const request = ++playVersion;
-  const cached = [...lastSearch.groups, ...browseGroups].flatMap(group => group.items.map(item => ({ ...item, key: group.key }))).find(item => item.source === source && String(item.id) === String(id));
+  const cached = [...lastSearch.groups, ...browseGroups].flatMap(group => group.items.map(item => ({ ...item, key: item.key || group.key }))).find(item => item.source === source && String(item.id) === String(id));
   const target = openingItem?.source === source && String(openingItem.id) === String(id) ? openingItem : cached || library.history.find(item => item.source === source && String(item.id) === String(id)) || library.favorites.find(item => item.source === source && String(item.id) === String(id));
   detailTarget = target || null;
   openingItem = null;
@@ -1992,7 +2127,7 @@ async function openDetail(source, id, stamp) {
   }
   if (!data || stamp !== routeVersion || request !== playVersion) return;
   detail = data;
-  const saved = library.history.find(record => record.key === data.key && sameContentCategory(data, record));
+  const saved = library.history.find(record => matchesHomeRecord(data, record));
   const selected = selectionFor(data, saved || {});
   detail.selectedLine = selected?.line || 0;
   renderDetail(data, findCandidates(data));
@@ -2039,7 +2174,7 @@ function renderDetail(data, candidates) {
   else if (data.source === 'quark-library') info.append(node('p', '暂无中文简介，可参考上映年份和类型。', 'detail-description'));
   if (data.source === 'quark-library' && data.originalDescription) { const original = node('details'); original.className = 'detail-original-description'; original.append(node('summary', '查看原文简介'), node('p', data.originalDescription, 'muted')); info.append(original); }
   const actions = node('div', undefined, 'detail-actions');
-  const history = library.history.find(record => record.key === data.key && record.source === data.source && sameContentCategory(data, record));
+  const history = library.history.find(record => record.source === data.source && matchesHomeRecord(data, record));
   const start = button(history ? `继续播放 · ${formatTime(history.position || 0)}` : '▷ 播放第一集', () => {
     const selected = selectionFor(data, history || {});
     if (selected) void startEpisode(data, selected.line, selected.episode, history?.position || 0);
@@ -2095,7 +2230,7 @@ async function renderRatings(data, host) {
 }
 
 function updateFavoriteButton(data, element) {
-  const saved = library.favorites.some(item => item.key === data.key);
+  const saved = library.favorites.some(item => matchesHomeRecord(data, item));
   element.textContent = saved ? '★ 已收藏' : '☆ 收藏'; element.setAttribute('aria-pressed', String(saved));
   element.className = `button${saved ? ' selected' : ''}`;
 }
@@ -2103,8 +2238,9 @@ function updateFavoriteButton(data, element) {
 async function toggleFavorite(data, element) {
   element.disabled = true;
   try {
-    if (library.favorites.some(item => item.key === data.key)) {
-      await api(`/api/favorites?${new URLSearchParams({ key: data.key })}`, { method: 'DELETE' }); library.favorites = library.favorites.filter(item => item.key !== data.key);
+    const favorite = library.favorites.find(item => matchesHomeRecord(data, item));
+    if (favorite) {
+      await api(`/api/favorites?${new URLSearchParams({ key: favorite.key })}`, { method: 'DELETE' }); library.favorites = library.favorites.filter(item => item.key !== favorite.key);
     } else { const record = fieldsOf(data); await api('/api/favorites', { method: 'POST', body: record }); library.favorites.unshift(record); }
     updateFavoriteButton(data, element);
   } catch (error) { notify(error.message, true); }
@@ -2156,7 +2292,9 @@ function renderSources(data, candidates) {
   const unique = [...data.verification.sources.values()];
   for (const candidate of unique) {
     const selected = candidate.source === data.source && String(candidate.id) === String(data.id);
-    const item = button(sourceName(candidate.source), () => void switchSource(data, candidate), `button${selected ? ' selected' : ''}`);
+    const version = unique.some(other => other !== candidate && other.source === candidate.source);
+    const label = version ? `${sourceName(candidate.source)} · ${candidate.title}` : sourceName(candidate.source);
+    const item = button(label, () => void switchSource(data, candidate), `button${selected ? ' selected' : ''}`);
     item.disabled = selected; item.setAttribute('aria-pressed', String(selected)); row.append(item);
   }
   if (data.verification.pending) row.append(node('span', '正在验证可播放来源…', 'muted'));

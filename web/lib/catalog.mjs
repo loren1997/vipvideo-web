@@ -1,6 +1,7 @@
 import { request as networkRequest, readText, validateUrl } from './network.mjs';
 import { compareQuarkItems, hasNetflixLabel, matchesQuarkCountry, motionComicLabel, motionComicTags, motionComicTitle, normalizeCountries, validCountryFilter } from './catalog-filters.mjs';
 import { createHomeSnapshots } from './home-snapshots.mjs';
+import { homeYear, indexHomeItems } from './home-groups.mjs';
 
 function failure(message, status = 502, cause) {
   return Object.assign(new Error(message, cause ? { cause } : undefined), { status });
@@ -191,17 +192,20 @@ function catalogItems(result, category, source = result.source) {
   return result.items;
 }
 
-function aggregate(results, category) {
+function aggregate(results, category, home = false) {
   const groups = new Map();
   const failedSources = [];
+  const identities = home ? indexHomeItems(results.flatMap(result => catalogItems(result, category))) : null;
   for (const result of results) {
     if (result.error) failedSources.push({ source: result.source.id, name: result.source.name, error: result.error.message });
     for (const item of catalogItems(result, category)) {
-      if (!groups.has(item.key)) {
+      const identity = identities?.get(item);
+      const key = identity?.homeKey ?? item.key;
+      if (!groups.has(key)) {
         const { source, id, ...fields } = item;
-        groups.set(item.key, { ...fields, items: [] });
+        groups.set(key, { ...fields, ...identity, items: [] });
       }
-      const group = groups.get(item.key);
+      const group = groups.get(key);
       if (item.category === 'adult') group.category = 'adult';
       if (!group.items.some(existing => existing.source === item.source && existing.id === item.id)) group.items.push(item);
       for (const field of ['poster', 'typeName', 'remarks']) if (!group[field] && item[field]) group[field] = item[field];
@@ -210,14 +214,15 @@ function aggregate(results, category) {
       group.countries = [...new Set([...group.countries, ...item.countries])];
       group.netflix ||= item.netflix;
       if (item.catalogPopularity > (group.catalogPopularity || 0)) group.catalogPopularity = item.catalogPopularity;
-      if (!group.douban?.score && item.douban?.score) group.douban = item.douban;
+      if (identity && item.douban) group.douban = { ...item.douban, ...group.douban };
+      else if (!group.douban?.score && item.douban?.score) group.douban = item.douban;
     }
   }
   return { groups: [...groups.values()], failedSources };
 }
 
-function catalogSnapshot(entry, category) {
-  return entry.snapshot ??= aggregate(entry.results.filter(Boolean), category);
+function catalogSnapshot(entry, category, home) {
+  return entry.snapshot ??= aggregate(entry.results.filter(Boolean), category, home);
 }
 
 async function fromSources(sources, load, completed, signal, parallel = 3) {
@@ -438,7 +443,7 @@ export function createCatalog({ request = networkRequest, store, getConfig, logg
       return kind === 'motion-comic' ? { ...video, _catalogComic: true } : video;
     }) : list;
   }
-  async function sourceBrowse(source, category, page, { genre, year }, signal, partialPages = new Map(), parallel = 3) {
+  async function sourceBrowse(source, category, page, { genre, year }, signal, partialPages = new Map(), snapshot = false) {
     const types = await sourceTypes(source, false, signal);
     const readPage = async type => {
       const saved = partialPages.get(type?.id);
@@ -457,7 +462,8 @@ export function createCatalog({ request = networkRequest, store, getConfig, logg
           vod_class: [video.vod_class, typeName].filter(Boolean).join(',') };
       });
       if (list.length && !recognized) throw failure('影视源未提供可识别的影片分类');
-      const result = { videos: filtered.filter(video => (!year || String(video.vod_year || '').trim() === year) && (!genre || genres(video).includes(genre))),
+      const matchesYear = video => !year || (snapshot ? homeYear(video.vod_year) : String(video.vod_year || '').trim()) === year;
+      const result = { videos: filtered.filter(video => matchesYear(video) && (!genre || genres(video).includes(genre))),
         categoryCount: filtered.length, hasMore: hasMore(body, page) };
       catalogItems(result, category, source);
       partialPages.set(type?.id, result);
@@ -489,7 +495,7 @@ export function createCatalog({ request = networkRequest, store, getConfig, logg
       return readPage(child);
     }, row => {
       if (row.error && row.error.code !== 'BROWSE_DEFERRED') partialPages.set(row.source.id, { error: row.error.message });
-    }, signal, parallel);
+    }, signal, snapshot ? 1 : 3);
     for (const child of children) {
       const pageResult = partialPages.get(child.id);
       if (!pageResult) result.deferred = true;
@@ -537,9 +543,9 @@ export function createCatalog({ request = networkRequest, store, getConfig, logg
       const version = signature(config);
       const scope = JSON.stringify([version, category, sourceId, genre]);
       const key = JSON.stringify([scope, page, year]);
-      const load = (source, signal, partialPages) => sourceBrowse(source, category, page, filters, signal, partialPages, useSnapshot ? 1 : 3);
+      const load = (source, signal, partialPages) => sourceBrowse(source, category, page, filters, signal, partialPages, useSnapshot);
       const format = (results, entry) => {
-        const snapshot = catalogSnapshot(entry, category);
+        const snapshot = catalogSnapshot(entry, category, useSnapshot);
         const facets = { genres: Object.keys(GENRES), years: new Set(), countries: new Set() };
         const inCountry = item => groupedCountry ? matchesQuarkCountry(item.countries, country) : !country || item.countries.includes(country);
         const matches = item => (!year || item.year === year) && inCountry(item) && (!platform || item.netflix);
@@ -559,7 +565,7 @@ export function createCatalog({ request = networkRequest, store, getConfig, logg
         entry.facetScope = scope;
         for (const other of (useSnapshot ? home.pages : browseCache).values()) {
           if (other === entry || other.facetScope !== scope || other.done && other.expires <= Date.now()) continue;
-          const rows = catalogSnapshot(other, category).groups;
+          const rows = catalogSnapshot(other, category, useSnapshot).groups;
           collect(rows);
           if (!includeKnown || known.length >= 100) continue;
           for (const row of rows) {

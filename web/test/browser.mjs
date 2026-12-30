@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { createApp } from '../server.mjs';
+import { indexHomeItems } from '../lib/home-groups.mjs';
 import { parsePlaylist } from '../lib/live.mjs';
 
 // 用浏览器可解码的静音 WAV 验证媒体事件，HLS 转发与真实 URL 解析由模块测试覆盖。
@@ -649,14 +650,12 @@ try {
       assert.equal(await card.locator('.card-meta').getAttribute('title'), '喜剧 · 惊悚 · 悬疑'); assert.match(await card.locator('.card-meta').textContent(), /3 个来源/);
       await until(() => nextBrowse(p).isEnabled(), '渐进完成后可翻页');
       metadataProgress.stage = 3; await nextBrowse(p).click();
-      await until(() => card.locator('.card-date').textContent().then(text => text === '2025-11-05'), '下一页只显示当前页的元数据');
-      assert.match(await card.locator('.card-meta').textContent(), /1 个来源/);
-      assert.equal(await card.locator('.card-meta').getAttribute('title'), '动作');
-      metadataProgress.stage = 2; await prevBrowse(p).click();
-      await until(() => card.locator('.card-date').textContent().then(text => text === '2025-08-03'), '上一页恢复该页已补全的信息');
-      assert.equal(await card.locator('.card-meta').getAttribute('title'), '喜剧 · 惊悚 · 悬疑');
+      await until(() => card.locator('.card-meta').textContent().then(text => text.includes('4 个来源')), '全重复的末批仍给第一页补齐来源');
+      assert.equal(await card.locator('.card-date').textContent(), '2025-08-03', '跨批同片保留最早首映日期');
+      assert.equal(await card.locator('.card-meta').getAttribute('title'), '喜剧 · 惊悚 · 悬疑 · 动作');
       assert.deepEqual(await titles(), ['聚合补全样例', '日期排序参照样例']);
-      console.log('PASS 同页渐进补全类型、首映日期及排序，独立翻页不混入其他页的来源');
+      assert.ok(!await nextBrowse(p).isVisible() || await nextBrowse(p).isDisabled(), '末批全重复不产生空页');
+      console.log('PASS 首页同片渐进及跨批补全来源、类型和首映日期，末批全重复留在原页');
     } finally { metadataProgress = null; await isolated?.value.close(); }
   }
 
@@ -4580,6 +4579,94 @@ try {
     assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '跨过100部的溢出影片不会丢失或重新请求');
   }
 
+  async function verifyHomeDuplicateBatches(open) {
+    const { page: p } = await open({ hash: '#quark' });
+    const film = (title, id, source = 'first') => fixture(title, 'movie', id, '剧情片', '正片', [source]);
+    function indexed(title, id, source, year = '2025', subject) {
+      const { items: [item] } = film(title, id, source);
+      Object.assign(item, { year, key: JSON.stringify([title, year, 'movie']) });
+      if (subject) item.douban = { id: subject };
+      return { ...item, ...indexHomeItems([item]).get(item), items: [item] };
+    }
+    const original = indexed('海风来信', 'movie'), formatted = indexed('海风 来信', 'movie');
+    const alias = indexed('海风·来信', 'movie-page2', 'second'), remake = indexed('海风来信', 'remake', 'third', '1998');
+    const untagged = indexed('回家的路', 'road', 'first', '2026');
+    const tagged = indexed('回家的路（国语版）', 'road2', 'second', '2026', '902');
+    const conflict = indexed('回家的路', 'road3', 'third', '2026', '903');
+    const premiere = indexed('长昼', 'day', 'first', '2026', '901');
+    const festival = indexed('A Summer Day', 'day2', 'second', '2025', '901');
+    const later = indexed('漫长白日', 'day3', 'third', '2027', '901');
+    const plain = film('林中小屋', 'cabin'), plainAlt = film('林中小屋', 'cabin2', 'second');
+    const middle = film('边境', 'border'), last = film('山丘', 'hill');
+    const batches = [
+      [original, formatted, plain, plain, remake, untagged, premiere],
+      [alias, plainAlt, tagged, festival], [alias],
+      [original, middle, plainAlt, conflict, later],
+      [middle], [alias], [plain],
+      [middle, last],
+      [film('山丘', 'hill2', 'second'), film('林中小屋', 'cabin3', 'third')],
+    ];
+    const reads = [];
+    await p.route('**/api/browse?*', route => {
+      const page = Number(new URL(route.request().url()).searchParams.get('page'));
+      reads.push(page);
+      return route.fulfill({ json: { category: 'movie', page, groups: batches[page - 1], complete: true, hasMore: page < batches.length } });
+    });
+    // Exclude search enrichment and history so the only way to switch is via
+    // the homeKey found on another page. Each detail retains its own raw key.
+    await p.route('**/api/search?*', route => route.fulfill({ json: { groups: [], complete: true } }));
+    await p.route('**/api/state', route => route.fulfill({ json: { history: [], favorites: [] } }));
+    await p.route('**/api/history*', route => route.fulfill({ json: { ok: true } }));
+    await p.route('**/api/detail?*', async route => {
+      const query = new URL(route.request().url()).searchParams;
+      const data = await catalog.detail(app.store.config(), query.get('source'), query.get('id'));
+      const group = query.get('source') === 'second' ? alias : original;
+      return route.fulfill({ json: { ...data, ...group.items[0], items: group.items } });
+    });
+    const list = p.locator('#browse-results'), cards = list.locator('.media-card');
+    const titles = () => list.locator('.card-title').allTextContents();
+    const firstPage = [original.title, plain.title, remake.title, untagged.title, premiere.title];
+    const secondPage = [middle.title, conflict.title, later.title];
+    async function expectTitles(expected) {
+      await until(async () => (await titles()).join('|') === expected.join('|'), '跨批去重后当前页只显示 ' + expected.join('、'));
+    }
+    await p.locator('nav a[href="#home"]').click();
+    await expectTitles(firstPage);
+    await nextBrowse(p).click(); await expectTitles(secondPage);
+    assert.match(await cards.nth(1).innerText(), /1 个来源/, '同名同年但豆瓣编号冲突时不可并入前页');
+    assert.match(await cards.nth(2).innerText(), /2027 .*1 个来源/, '同一编号的2026和2025合并后不可再把2027合入');
+    assert.deepEqual(reads, [1, 2, 3, 4], '自动跳过连续两批重复影片');
+    await nextBrowse(p).click();
+    await until(async () => reads.includes(7) && await nextBrowse(p).isEnabled(), '连续三批重复后仍可继续翻页');
+    assert.equal(reads.at(-1), 7, '单次翻页至多检查三批');
+    assert.deepEqual(await titles(), secondPage, '连续三批重复时不清空本页');
+    await nextBrowse(p).click(); await expectTitles([last.title]);
+    await nextBrowse(p).click();
+    await until(async () => await nextBrowse(p).isDisabled() && (await cards.first().innerText()).includes('2 个来源'), '纯重复末批留在有影片的末页并合入新来源');
+    assert.deepEqual(await titles(), [last.title]);
+    await prevBrowse(p).click(); await expectTitles(secondPage);
+    await prevBrowse(p).click(); await expectTitles(firstPage);
+    assert.match(await cards.nth(0).innerText(), /2 个来源/, '首页标识一致的不同原始 key 合并');
+    assert.match(await cards.nth(1).innerText(), /3 个来源/, '未提供首页标识时按原始 key 跨批合并');
+    assert.match(await cards.nth(2).innerText(), /1998 .*1 个来源/, '不同首页标识的同名影片保留独立卡片');
+    assert.match(await cards.nth(3).innerText(), /2 个来源/, '同年别名按 homeTitleKeys 补齐带编号的来源');
+    assert.match(await cards.nth(4).innerText(), /2 个来源/, '同一 homeIdKey 的2026、2025跨年别名可合并');
+    const opener = cards.first().locator('.poster-link');
+    await opener.click();
+    const playing = source => until(() => p.locator('video').evaluate((video, src) => video.readyState >= 2 && video.currentSrc.includes(src), source).catch(() => false), '切换到' + source);
+    await playing('movie-first');
+    const source = name => p.locator('#source-row').getByRole('button', { name, exact: true });
+    await source('second').click(); await playing('movie-page2-second');
+    await source('first').click(); await playing('movie-first');
+    await p.getByRole('button', { name: '返回首页列表', exact: true }).click();
+    await expectTitles(firstPage);
+    await until(() => opener.evaluate(el => document.activeElement === el), '切换不同原始 key 的来源后返回同一张首页海报');
+    await nextBrowse(p).click(); await expectTitles(secondPage);
+    await nextBrowse(p).click(); await expectTitles([last.title]);
+    assert.ok(await nextBrowse(p).isDisabled());
+    console.log('PASS 首页跨批按 homeKey 和原始 key 去重，补齐来源、切换播放、返回原卡片、连续重复批跳过和末批回退');
+  }
+
   async function verifyHomePagination() {
     await withCloudFixture(async open => {
       const sources = ['first', 'second', 'third', 'fourth'].map(id => ({ id, name: id, api: 'https://api.example.com/' + id, enabled: true }));
@@ -4678,6 +4765,7 @@ try {
           assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), '手机端首页分页不撑破视口');
         }
       }
+      await verifyHomeDuplicateBatches(open);
       await verifyProgressiveMetadata();
     });
     console.log('PASS 首页分类分别记忆页码、快照101部拆成100+1、继续观看和收藏独立每页六部、详情按钮/浏览器后退/电视遥控返回定位，前台仅查快照');
@@ -4771,7 +4859,8 @@ try {
         await chooseHomeFilter(p, '制片国家/地区', '韩国');
         await until(() => p.locator('#browse-results .card-title').allTextContents().then(titles => titles.join() === '喜剧新片样例'), '新筛选第一页包含此前第二页发现的匹配影片');
         await nextBrowse(p).click();
-        await until(async () => await prevBrowse(p).isEnabled() && await nextBrowse(p).isDisabled(), '正常读取筛选后的最后一页');
+        await until(() => catalogRequests.some(row => row.country === '韩国' && row.page === 2), '筛选后读取下一批');
+        await browsePager(p).waitFor({ state: 'hidden' });
         assert.deepEqual(await p.locator('#browse-results .card-title').allTextContents(), ['喜剧新片样例'], '缓存和新页返回同一影片只显示一次');
         await chooseHomeFilter(p, '制片国家/地区', '美国'); await chooseHomeFilter(p, '上映年份', '2025');
         await chooseHomeFilter(p, '影片平台', '奈飞（Netflix）');
@@ -4949,7 +5038,7 @@ try {
   assert.match(await page.locator('#browse-results').textContent(), /正片/);
   await nextBrowse(page).click();
   await page.getByRole('button', { name: '播放 晴天笔记', exact: true }).waitFor();
-  assert.equal(await page.locator('#browse-results .media-card').count(), 2, '下一页整体替换前页影片');
+  assert.deepEqual(await page.locator('#browse-results .card-title').allTextContents(), ['晴天笔记'], '下一页整体替换且不重复展示上一页的海风来信');
   assert.equal(await page.locator('#browse-results').getByRole('button', { name: '播放 详情重试', exact: true }).count(), 0);
   assert.equal(await page.getByLabel('浏览影视源', { exact: true }).locator('option[value="third"]').count(), 0, '尚无成功API结果的源不显示');
   assert.equal(await page.getByLabel('浏览影视源', { exact: true }).locator('option[value="fourth"]').count(), 0);
