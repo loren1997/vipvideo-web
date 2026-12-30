@@ -74,7 +74,7 @@ function quarkTitleId(value) {
 }
 
 export function createApp({ password = process.env.APP_PASSWORD, dataDir = process.env.DATA_DIR ?? resolve(root, 'data'),
-  homeRequest = requestHomeSource, catalog = createCatalog({ request: homeRequest }), media = createMedia({ request: homeRequest }), initialConfig = defaults, cookieSecure = process.env.COOKIE_SECURE === 'true',
+  homeRequest = requestHomeSource, catalog, media = createMedia({ request: homeRequest }), initialConfig = defaults, cookieSecure = process.env.COOKIE_SECURE === 'true',
   logger = console, maintenance, live, ratings, danmaku, playability, discovery, transcoder, adMarkers, quark, quarkMedia, quarkSearchPool, quarkCatalog, quarkPosters,
   netflixCatalog, tmdbToken = process.env.TMDB_API_READ_TOKEN, qasTelegramSearch = createQuarkQasTelegramSearch(), cloudSaverSearch = cloudSaverService() } = {}) {
   if (typeof password !== 'string' || password.length < 8 || password.length > 1024) throw new Error('APP_PASSWORD 必须设置，且长度为 8–1024 个字符');
@@ -99,6 +99,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
     store.setConfig(validateConfig({ ...current, subscriptions: current.subscriptions ?? initial.subscriptions, liveSources: current.liveSources ?? initial.liveSources }));
     store.setMeta('source-services-v1', '1');
   }
+  catalog ??= createCatalog({ request: homeRequest, store, logger, getConfig: () => listingConfig(store.config()) });
   const playabilityService = playability ?? createPlayability({ request: homeRequest });
   const sourceService = maintenance ?? createSourceMaintenance({ store, catalog, request: homeRequest, initialSources: initial.sources, logger, playability: playabilityService });
   const availableConfig = snapshot => sourceService.availableConfig?.(snapshot) ?? snapshot;
@@ -259,11 +260,16 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           return json(res, 200, { authenticated: false });
         }
         if (path === '/api/config' && method === 'GET') return json(res, 200, store.config());
-        if (path === '/api/config' && method === 'PUT') return json(res, 200, store.setConfig(validateConfig(await readBody(req))));
+        if (path === '/api/config' && method === 'PUT') {
+          const result = store.setConfig(validateConfig(await readBody(req)));
+          catalog.configurationChanged?.(listingConfig(result));
+          return json(res, 200, result);
+        }
         if (path === '/api/config/import' && method === 'POST') {
           const body = await readBody(req);
           const { config, warnings } = repairImport(body?.config);
           const result = store.setConfig(importConfig(store.config(), config));
+          catalog.configurationChanged?.(listingConfig(result));
           return json(res, 200, { ...result, ...(warnings.length ? { importWarnings: warnings } : {}) });
         }
         if (path === '/api/config/presets' && method === 'GET') {
@@ -639,6 +645,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
         if (path === '/api/danmaku/binding' && method === 'PUT') return json(res, 200, await danmakuService.bind(await readBody(req)));
         if (path === '/api/browse' && method === 'GET') {
           const category = url.searchParams.get('category') ?? 'movie';
+          ensureVisible(category);
           const snapshot = store.config();
           const current = listingConfig(snapshot);
           const selected = url.searchParams.get('source') ?? undefined;
@@ -648,12 +655,18 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
             category,
             page: url.searchParams.get('page') ?? '1',
             source: isolatedSelection ? undefined : selected,
+            ...(url.searchParams.get('snapshot') === '1' ? { snapshot: true } : {}),
             ...(url.searchParams.get('resume') === '1' ? { resume: true } : {}),
             ...Object.fromEntries(['genre', 'year', 'country', 'platform', 'sort'].filter(key => url.searchParams.has(key)).map(key => [key, url.searchParams.get(key)])),
             ...(url.searchParams.get('progressive') === '1' ? { progressive: true } : {}),
           });
+          requireSession(hashToken(token));
           ensureVisible(category);
-          if (JSON.stringify(snapshot.sources) !== JSON.stringify(store.config().sources)) throw Object.assign(new Error('影视源已修改，请刷新列表'), { status: 409 });
+          const latest = store.config();
+          const available = new Set(availableConfig(latest).sources.map(row => row.id));
+          if (JSON.stringify(snapshot.sources) !== JSON.stringify(latest.sources) || current.sources.some(row => !available.has(row.id))) {
+            throw Object.assign(new Error('影视源已修改，请刷新列表'), { status: 409 });
+          }
           reportOutage(result, snapshot, current, url.searchParams.get('progressive') === '1');
           return json(res, 200, result);
         }
@@ -783,7 +796,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   server.headersTimeout = 10_000;
   return {
     server, store, maintenance: sourceService, live: liveService, discovery: discoveryService, quark: quarkService, quarkSearch: searchPool, quarkCatalog: cloudCatalog,
-    async close() { cloudMedia.invalidate(); await Promise.all([sourceService.stop?.(), liveService.stop?.(), discoveryService.stop?.(), transcodeService.close?.(), quarkService.stop?.(), searchPool.stop?.(), cloudCatalog.stop?.(), cloudPosters.stop?.()]); if (server.listening) { const done = new Promise((ok) => server.close(ok)); server.closeIdleConnections(); await done; } store.close(); },
+    async close() { cloudMedia.invalidate(); await Promise.all([catalog.stop?.(), sourceService.stop?.(), liveService.stop?.(), discoveryService.stop?.(), transcodeService.close?.(), quarkService.stop?.(), searchPool.stop?.(), cloudCatalog.stop?.(), cloudPosters.stop?.()]); if (server.listening) { const done = new Promise((ok) => server.close(ok)); server.closeIdleConnections(); await done; } store.close(); },
   };
 }
 

@@ -617,6 +617,28 @@ test('progressive browsing/search forward their flag and private API responses s
   assert.equal(received[2].resume, true);
 });
 
+test('homepage snapshots keep the authenticated browse contract and reject logout during a cold load', async t => {
+  let release, started, received;
+  const hold = new Promise(resolve => { release = resolve; });
+  const pending = new Promise(resolve => { started = resolve; });
+  const { call, login } = await running(t, { catalog: { ...catalog, async browse(config, options) {
+    received = options;
+    started(); await hold;
+    return { groups: [], complete: true, failedSources: [] };
+  } } });
+  const path = '/api/browse?snapshot=1&progressive=1&category=motion-comic&page=2&sort=score';
+  assert.equal((await call(path)).status, 401);
+  const cookie = await login();
+  assert.equal((await call('/api/browse?snapshot=1&category=adult', undefined, cookie)).status, 403);
+  assert.equal(received, undefined);
+  const result = call(path, undefined, cookie);
+  await pending;
+  assert.deepEqual(received, { snapshot: true, progressive: true, category: 'motion-comic', page: '2', source: undefined, sort: 'score' });
+  try { assert.equal((await call('/api/auth/logout', {}, cookie)).status, 200); }
+  finally { release(); }
+  assert.equal((await result).status, 401);
+});
+
 test('pending browse/search responses are rejected when their configured sources change', async t => {
   for (const route of ['/api/browse?progressive=1', '/api/search?q=sample&progressive=1']) {
     let release, entered;

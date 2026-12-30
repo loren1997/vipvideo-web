@@ -1,5 +1,6 @@
 import { request as networkRequest, readText, validateUrl } from './network.mjs';
-import { hasNetflixLabel, normalizeCountries, validCountryFilter } from './catalog-filters.mjs';
+import { compareQuarkItems, hasNetflixLabel, matchesQuarkCountry, motionComicLabel, motionComicTags, motionComicTitle, normalizeCountries, validCountryFilter } from './catalog-filters.mjs';
+import { createHomeSnapshots } from './home-snapshots.mjs';
 
 function failure(message, status = 502, cause) {
   return Object.assign(new Error(message, cause ? { cause } : undefined), { status });
@@ -9,6 +10,7 @@ const ROOT_NAMES = {
   movie: /^(?:全部)?(?:电影|电影片|影片|movies?|films?)(?:频道)?$/i,
   tv: /^(?:全部)?(?:电视剧|连续剧|剧集|电视|tv|series)(?:频道)?$/i,
   anime: /^(?:全部)?(?:动漫|动漫片|动画|动画片|anime|animation)(?:频道)?$/i,
+  'motion-comic': /^(?:全部)?(?:动态漫[画畫]?|動態漫[画畫]?|(?:AI(?:GC)?)?漫[剧劇]|动画短剧|motioncomic)(?:频道)?$/i,
   variety: /^(?:全部)?(?:综艺|综艺片|电视节目|电视栏目|栏目|variety)(?:频道)?$/i,
   adult: /^(?:三级|三級|限制级|限制級|成人|伦理|倫理|情色|福利|R18|18禁)(?:内容|频道)?$/i,
 };
@@ -35,6 +37,17 @@ const GENRES = {
   音乐: /音乐|音樂|歌舞|\bmusical?\b/i,
   运动: /运动|運動|体育|體育|\bsports?\b/i,
   青春: /青春|校园|校園|\byouth\b/i,
+  传记: /传记|傳記|\bbiography\b/i,
+  歌舞: /歌舞|\bmusical\b/i,
+  灾难: /灾难|災難|\bdisaster\b/i,
+  西部: /西部|\bwestern\b/i,
+  纪录片: /纪录|記錄|记录|紀錄|\bdocumentary\b/i,
+  短片: /短片|短电影|\bshort(?: film)?\b/i,
+  真人秀: /真人秀|\breality\b/i,
+  脱口秀: /脱口秀|脫口秀|\btalk show\b/i,
+  儿童: /儿童|兒童|少儿|\bkids\b/i,
+  新闻: /新闻|新聞|\bnews\b/i,
+  肥皂剧: /肥皂剧|肥皂劇|\bsoap\b/i,
 };
 
 function genres(video) {
@@ -63,11 +76,19 @@ function adultVideo(video) {
 function inferCategory(value, includeAdult = true) {
   const name = String(value || '').normalize('NFKC').replace(/\s+/g, '');
   if (includeAdult && adultCategory(name)) return 'adult';
+  if (motionComicLabel(value) || ROOT_NAMES['motion-comic'].test(name) || /[动動][态態]漫|(?:^|[^动動])漫[剧劇]/.test(name)) return 'motion-comic';
   if (ROOT_NAMES.variety.test(name) || /综艺|栏目|晚会|真人秀|脱口秀|variety/i.test(name)) return 'variety';
   if (/动漫|动画|番剧|卡通|anime|animation/i.test(name)) return 'anime';
   if (ROOT_NAMES.tv.test(name) || /电视剧|连续剧|剧集|短剧|微剧|(?:国产|大陆|内地|欧美|海外|日韩|港台|香港|台湾|日本|韩国|泰国|日|韩|泰|港|台|美)剧/i.test(name)) return 'tv';
   if (/电影|影片|(?:动作|喜剧|爱情|科幻|恐怖|惊悚|战争|剧情|犯罪|悬疑|奇幻|冒险|灾难|记录|纪录|伦理|家庭|传记|历史|歌舞|青春|武侠|古装|其他)片/i.test(name) || ROOT_NAMES.movie.test(name)) return 'movie';
   return '';
+}
+
+function isMotionComic(video, kind) {
+  if (kind === 'motion-comic' || video?._catalogComic || motionComicTitle(video?.vod_name)) return true;
+  const tags = [video?.type_name, video?.vod_type_name, video?.vod_class, video?.vod_tag]
+    .flatMap(value => typeof value === 'string' ? value.slice(0, 1000).split(/[,，;/、|]/u) : []);
+  return motionComicTags(tags, kind === 'anime') || /(?:^|\s)[动動][态態]漫[画畫]?(?:\s|$)/u.test(video?.vod_name || '');
 }
 
 function classifyTypes(entries) {
@@ -86,7 +107,7 @@ function classifyTypes(entries) {
     for (let current = type; current && !seen.has(current.id); current = byId.get(current.parent)) {
       seen.add(current.id);
       if (current.category === 'adult') { category = 'adult'; break; }
-      if (current.category) category = current.category;
+      if (current.category && category !== 'motion-comic') category = current.category;
     }
     if (category) categories.set(type.id, category);
   }
@@ -139,16 +160,18 @@ function metadata(video, source, categoryHint) {
   const typeName = String(video.type_name || video.vod_type_name || '').trim();
   const remarks = String(video.vod_remarks ?? '');
   const inferredCategory = inferCategory(typeName, false);
-  const category = adultVideo(video) || categoryHint === 'adult' ? 'adult' : categoryHint || inferredCategory;
-  const type = lines.some(line => line.episodes.length > 1) || /电视剧|连续剧|剧集|综艺|动漫|动画剧|短剧/.test(typeName) || inferredCategory === 'tv' || inferredCategory === 'variety' || (inferredCategory === 'anime' && !/电影|动画片/.test(typeName)) ? 'series' : 'movie';
+  const category = adultVideo(video) || categoryHint === 'adult' ? 'adult' : categoryHint || (isMotionComic(video, inferredCategory) ? 'motion-comic' : inferredCategory);
+  const type = category === 'motion-comic' || lines.some(line => line.episodes.length > 1) || /电视剧|连续剧|剧集|综艺|动漫|动画剧|短剧/.test(typeName) || inferredCategory === 'tv' || inferredCategory === 'variety' || (inferredCategory === 'anime' && !/电影|动画片/.test(typeName)) ? 'series' : 'movie';
   const normalizedTitle = title.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
   let poster = '';
   try { if (video.vod_pic) poster = validateUrl(video.vod_pic).href; } catch { /* 无效海报不妨碍影片搜索。 */ }
   const douban = {};
   if (/^[1-9]\d{0,11}$/.test(String(video.vod_douban_id ?? ''))) douban.id = String(video.vod_douban_id);
   const score = Number(video.vod_douban_score);
+  const hits = Number(video.vod_hits);
   if (String(video.vod_douban_score ?? '').trim() && Number.isFinite(score) && score > 0 && score <= 10) douban.score = score;
   return { key: JSON.stringify([normalizedTitle, year, type]), source: source.id, id: String(video.vod_id), title, year, type, poster, typeName, remarks,
+    ...(Number.isSafeInteger(hits) && hits > 0 ? { catalogPopularity: hits } : {}),
     genres: genres(video), releaseDate: releaseDate(video.vod_pubdate), countries: normalizeCountries(video.vod_area),
     netflix: hasNetflixLabel(video.vod_platform, video.vod_tv, video.vod_producer, video.vod_tag, video.vod_class, typeName),
     ...(category ? { category } : {}), ...(Object.keys(douban).length ? { douban } : {}), lines };
@@ -186,6 +209,7 @@ function aggregate(results, category) {
       group.genres = [...new Set([...group.genres, ...item.genres])];
       group.countries = [...new Set([...group.countries, ...item.countries])];
       group.netflix ||= item.netflix;
+      if (item.catalogPopularity > (group.catalogPopularity || 0)) group.catalogPopularity = item.catalogPopularity;
       if (!group.douban?.score && item.douban?.score) group.douban = item.douban;
     }
   }
@@ -196,10 +220,10 @@ function catalogSnapshot(entry, category) {
   return entry.snapshot ??= aggregate(entry.results.filter(Boolean), category);
 }
 
-async function fromSources(sources, load, completed, signal) {
+async function fromSources(sources, load, completed, signal, parallel = 3) {
   const results = new Array(sources.length);
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(3, sources.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(parallel, sources.length) }, async () => {
     while (next < sources.length && !signal?.aborted) {
       const index = next++;
       const source = sources[index];
@@ -221,7 +245,12 @@ function untilAborted(promise, signal) {
   });
 }
 
-export function createCatalog({ request = networkRequest } = {}) {
+function sourceSignature(config) {
+  return JSON.stringify((config.configuredSources ?? config.sources).map(source => [source.id, source.api, source.name, source.enabled]));
+}
+
+export function createCatalog({ request = networkRequest, store, getConfig, logger } = {}) {
+  const home = createHomeSnapshots({ store, getConfig, logger, fromSources });
   const typeCache = new Map();
   const browseCache = new Map();
   const searchCache = new Map();
@@ -260,13 +289,13 @@ export function createCatalog({ request = networkRequest } = {}) {
   function signature(config) {
     // A health check may restore sources one at a time. Only real configuration
     // changes and loss of access invalidate work already in progress.
-    const sources = JSON.stringify((config.configuredSources ?? config.sources).map(source => [source.id, source.api, source.name, source.enabled]));
+    const sources = sourceSignature(config);
     const ids = new Set(config.sources.filter(source => source.enabled !== false).map(source => source.id));
     const removed = [...availableIds].some(id => !ids.has(id));
     availableIds = ids;
     const value = JSON.stringify([config.showAdult === true, sources]);
     if (removed || sources !== typeSignature) { typeCache.clear(); typeSignature = sources; }
-    if (removed || value !== configSignature) { browseCache.clear(); searchCache.clear(); browseAttempts.clear(); recentBrowseSuccess = undefined; configSignature = value; }
+    if (removed || value !== configSignature) { home.reset(); browseCache.clear(); searchCache.clear(); browseAttempts.clear(); recentBrowseSuccess = undefined; configSignature = value; }
     return value;
   }
   async function batch(cache, key, ttl, sources, load, format, progressive, resume = false) {
@@ -403,9 +432,13 @@ export function createCatalog({ request = networkRequest } = {}) {
   async function classifiedVideos(source, body, priority = false) {
     const list = videos(body);
     const types = Array.isArray(body.class) ? classifyTypes(body.class) : list.some(video => video?.type_id != null) ? await sourceTypes(source, priority) : undefined;
-    return types ? list.map(video => types.categories.get(String(video?.type_id)) === 'adult' ? { ...video, _catalogAdult: true } : video) : list;
+    return types ? list.map(video => {
+      const kind = types.categories.get(String(video?.type_id));
+      if (kind === 'adult') return { ...video, _catalogAdult: true };
+      return kind === 'motion-comic' ? { ...video, _catalogComic: true } : video;
+    }) : list;
   }
-  async function sourceBrowse(source, category, page, { genre, year }, signal, partialPages = new Map()) {
+  async function sourceBrowse(source, category, page, { genre, year }, signal, partialPages = new Map(), parallel = 3) {
     const types = await sourceTypes(source, false, signal);
     const readPage = async type => {
       const saved = partialPages.get(type?.id);
@@ -414,7 +447,8 @@ export function createCatalog({ request = networkRequest } = {}) {
       const list = videos(body);
       let recognized = false;
       const filtered = list.filter(video => {
-        const kind = adultVideo(video) || types.categories.get(String(video?.type_id)) === 'adult' ? 'adult' : types.categories.get(String(video?.type_id)) || inferCategory(video?.type_name || video?.vod_type_name);
+        const classified = types.categories.get(String(video?.type_id)) || inferCategory(video?.type_name || video?.vod_type_name);
+        const kind = adultVideo(video) || classified === 'adult' ? 'adult' : isMotionComic(video, classified) ? 'motion-comic' : classified;
         if (kind) recognized = true;
         return kind === category;
       }).map(video => {
@@ -429,7 +463,11 @@ export function createCatalog({ request = networkRequest } = {}) {
       partialPages.set(type?.id, result);
       return result;
     };
-    const { root, leaves, matching } = selectTypes(types, category);
+    // Sources without a dedicated comic shelf often mark individual
+    // animated shows as 动态漫. Still require an explicit mark on each row.
+    let selection = selectTypes(types, category);
+    if (category === 'motion-comic' && !selection.matching.length) selection = selectTypes(types, 'anime');
+    const { root, leaves, matching } = selection;
     // 子分类 ID 由每个源自己提供，不能把喜剧等类别固定成某个数字。
     const genreTypes = genre ? matching.filter(type => GENRES[genre].test(type.name)) : [];
     if (!genreTypes.length && root) {
@@ -451,7 +489,7 @@ export function createCatalog({ request = networkRequest } = {}) {
       return readPage(child);
     }, row => {
       if (row.error && row.error.code !== 'BROWSE_DEFERRED') partialPages.set(row.source.id, { error: row.error.message });
-    }, signal);
+    }, signal, parallel);
     for (const child of children) {
       const pageResult = partialPages.get(child.id);
       if (!pageResult) result.deferred = true;
@@ -467,6 +505,8 @@ export function createCatalog({ request = networkRequest } = {}) {
   }
 
   return {
+    stop: home.stop,
+    configurationChanged: signature,
     async search(config, value, { progressive = false } = {}) {
       const q = String(value ?? '').trim();
       if (!q || q.length > 100) throw failure('请输入 1 到 100 个字符的关键词', 400);
@@ -479,41 +519,45 @@ export function createCatalog({ request = networkRequest } = {}) {
         (_, entry) => ({ ...catalogSnapshot(entry) }), progressive);
     },
 
-    async browse(config, { category = 'movie', page = 1, source: sourceId, progressive = false, resume = false, genre = '', year = '', country = '', platform = '', sort = 'updated' } = {}) {
-      if (typeof category !== 'string' || !Object.hasOwn(ROOT_NAMES, category)) throw failure('分类必须为 movie、tv、anime、variety 或 adult', 400);
+    async browse(config, { category = 'movie', page = 1, source: sourceId, progressive = false, resume = false, snapshot: useSnapshot = false, genre = '', year = '', country = '', platform = '', sort = 'updated' } = {}) {
+      if (typeof category !== 'string' || !Object.hasOwn(ROOT_NAMES, category)) throw failure('分类必须为 movie、tv、anime、motion-comic、variety 或 adult', 400);
       if (category === 'adult' && config.showAdult !== true) throw failure('三级内容已隐藏，请先在设置中开启显示', 403);
       if (!((typeof page === 'number' && Number.isInteger(page)) || (typeof page === 'string' && /^[1-9]\d{0,2}$/.test(page))) || Number(page) < 1 || Number(page) > 100) throw failure('页码必须为 1 到 100 的整数', 400);
       page = Number(page);
       if (typeof genre !== 'string' || genre && !Object.hasOwn(GENRES, genre)) throw failure('影片类型无效，请选择提供的类型', 400);
       const currentYear = new Date().getFullYear();
       if (typeof year !== 'string' || year && (!/^\d{4}$/.test(year) || Number(year) < 1900 || Number(year) > currentYear + 3)) throw failure('上映年份必须为 1900 至当前年份加 3 的四位年份', 400);
-      if (!['updated', 'release', 'year'].includes(sort)) throw failure('排序方式无效', 400);
-      if (!validCountryFilter(country) || !['', 'netflix'].includes(platform)) throw failure('制片国家/地区或平台筛选无效', 400);
-      country = normalizeCountries(country)[0] || '';
+      if (!['updated', 'release', 'year', 'score', 'release-score', 'latest-hot'].includes(sort)) throw failure('排序方式无效', 400);
+      const groupedCountry = useSnapshot && ['中国', '其他'].includes(country);
+      if ((!groupedCountry && !validCountryFilter(country)) || !['', 'netflix'].includes(platform)) throw failure('制片国家/地区或平台筛选无效', 400);
+      if (!groupedCountry) country = normalizeCountries(country)[0] || '';
       const sources = config.sources.filter(source => source.enabled !== false && (sourceId === undefined || source.id === sourceId));
       if (sourceId !== undefined && !sources.length) throw failure('影视源不存在或已停用', 400);
       const filters = { genre, year, country, platform, sort };
-      const scope = JSON.stringify([signature(config), category, sourceId, genre]);
+      const version = signature(config);
+      const scope = JSON.stringify([version, category, sourceId, genre]);
       const key = JSON.stringify([scope, page, year]);
-      return batch(browseCache, key, 180000, sources, (source, signal, partialPages) => sourceBrowse(source, category, page, filters, signal, partialPages), (results, entry) => {
+      const load = (source, signal, partialPages) => sourceBrowse(source, category, page, filters, signal, partialPages, useSnapshot ? 1 : 3);
+      const format = (results, entry) => {
         const snapshot = catalogSnapshot(entry, category);
         const facets = { genres: Object.keys(GENRES), years: new Set(), countries: new Set() };
-        const matches = item => (!year || item.year === year) && (!country || item.countries.includes(country)) && (!platform || item.netflix);
+        const inCountry = item => groupedCountry ? matchesQuarkCountry(item.countries, country) : !country || item.countries.includes(country);
+        const matches = item => (!year || item.year === year) && inCountry(item) && (!platform || item.netflix);
         const result = { ...snapshot, groups: snapshot.groups.filter(matches) };
-        const includeKnown = page === 1 && (country || platform || year);
+        const includeKnown = !useSnapshot && page === 1 && (country || platform || year);
         const seen = new Set(result.groups.map(group => group.key));
         const known = [];
         const collect = rows => {
           for (const item of rows) {
             if (platform && !item.netflix) continue;
-            if ((!country || item.countries.includes(country)) && /^\d{4}$/.test(item.year) && +item.year >= 1900 && +item.year <= currentYear + 3) facets.years.add(item.year);
+            if (inCountry(item) && /^\d{4}$/.test(item.year) && +item.year >= 1900 && +item.year <= currentYear + 3) facets.years.add(item.year);
             if (!year || year === item.year) for (const name of item.countries) facets.countries.add(name);
           }
         };
         collect(snapshot.groups);
         // Keep options from loaded pages and other year selections for the lifetime of their source responses.
         entry.facetScope = scope;
-        for (const other of browseCache.values()) {
+        for (const other of (useSnapshot ? home.pages : browseCache).values()) {
           if (other === entry || other.facetScope !== scope || other.done && other.expires <= Date.now()) continue;
           const rows = catalogSnapshot(other, category).groups;
           collect(rows);
@@ -528,14 +572,25 @@ export function createCatalog({ request = networkRequest } = {}) {
         // The client merges these known matches by film key without skipping subsequent source pages.
         if (known.length) result.cachedMatches = known;
         // 采集 API 按资源更新时间分页；上映顺序只适用于已加载的影片。
-        if (sort !== 'updated') {
+        if (useSnapshot) for (const group of result.groups) group.catalogPopularity ??= new Set(group.items.map(row => row.source)).size;
+        if (['score', 'release-score', 'latest-hot'].includes(sort)) {
+          const compare = (a, b) => compareQuarkItems(a, b, sort) || a.title.localeCompare(b.title, 'zh-CN');
+          result.groups.sort(compare); known.sort(compare);
+        } else if (sort !== 'updated') {
           const value = item => sort === 'release' ? item.releaseDate : /^\d{4}$/.test(item.year) ? item.year : '';
           const compare = (a, b) => value(b).localeCompare(value(a)) || a.title.localeCompare(b.title, 'zh-CN');
           result.groups.sort(compare); known.sort(compare);
         }
         return { category, page, ...result, filters, facets: { genres: facets.genres, years: [...facets.years].sort().reverse(), countries: [...facets.countries].sort((a, b) => a.localeCompare(b, 'zh-CN')) },
           sortScope: 'loaded', hasMore: results.some(result => result.hasMore === true) };
-      }, progressive, resume);
+      };
+      if (useSnapshot) {
+        const disk = category !== 'adult' && page === 1 && !sourceId && !genre && !year ? 'home-page-v1:' + category : undefined;
+        const matches = current => version === JSON.stringify([current.showAdult === true, sourceSignature(current)]) &&
+          sources.every(source => current.sources.some(row => row.id === source.id && row.enabled !== false));
+        return home.read({ key, category, sources, matches, disk, load, format, progressive });
+      }
+      return batch(browseCache, key, 180000, sources, load, format, progressive, resume);
     },
 
     async detail(config, sourceId, id) {

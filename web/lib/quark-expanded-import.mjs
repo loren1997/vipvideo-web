@@ -8,6 +8,10 @@ const HOUR = 3600000;
 const RETRY = 60000;
 const DETAIL_INTERVAL = 350;
 const CHANGE_INTERVAL = 15000;
+const CHANGE_CATCHUP_INTERVAL = 2000;
+// /movie/changes can exceed the Discover API's 500 pages on bulk edits.
+// Bound both the response and the saved cursor to two million changes/day.
+const MAX_CHANGE_PAGES = 20000;
 const SEED_BATCH = 1000;
 const MAX_EXPORT_BYTES = 512 * 1024 * 1024;
 const MAX_EXPORT_LINE = 16 * 1024;
@@ -37,8 +41,9 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
   const trackChanges = !!accessToken && typeof store.requeue === 'function';
   let refreshTitleAliases = !!accessToken && typeof store.queueTitleAliasRefresh === 'function';
   let cursor = trackChanges ? store.meta(CHANGE_CURSOR) : undefined;
+  let changeProgress;
   let exportAt = 0, changeAt = trackChanges ? 0 : Infinity, nextAt, timer, job;
-  let started = false, pending = false, exportError = '', detailError = '', changeError = '';
+  let started = false, pending = false, lastWasChange = false, exportError = '', detailError = '', changeError = '';
 
   async function seedDay(day) {
     const [year, month, date] = day.split('-');
@@ -148,7 +153,7 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     const today = dayOf(at);
     const start = Date.parse(cursor?.day);
     if (!Number.isFinite(start) || dayOf(start) !== cursor.day ||
-        !Number.isInteger(cursor?.page) || cursor.page < 1 || cursor.page > 500) {
+        !Number.isInteger(cursor?.page) || cursor.page < 1 || cursor.page > MAX_CHANGE_PAGES) {
       cursor = { day: today, page: 1 };
       store.meta(CHANGE_CURSOR, cursor);
     }
@@ -162,14 +167,20 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     try {
       const raw = await readApi('changes?' + query);
       if (raw?.page !== cursor.page || !Array.isArray(raw.results) || raw.results.length > 100 ||
-          !Number.isInteger(raw.total_pages) || raw.total_pages < 0 || raw.total_pages > 500) throw new Error('变更列表格式异常');
+          !Number.isInteger(raw.total_pages) || raw.total_pages < 0 || raw.total_pages > MAX_CHANGE_PAGES) {
+        throw failure('TMDB 影片变更列表分页异常，稍后自动重试。');
+      }
       const ids = raw.results.map(row => row?.id).filter(id => Number.isSafeInteger(id) && id > 0);
       shutdown.signal.throwIfAborted();
       if (ids.length) store.requeue(ids, start + DAY);
       const checkpoint = cursor.page < raw.total_pages ? { day: cursor.day, page: cursor.page + 1 } : { day: end, page: 1 };
       store.meta(CHANGE_CURSOR, checkpoint);
+      changeProgress = { day: cursor.day, completed: Math.min(cursor.page, raw.total_pages), pages: raw.total_pages };
       cursor = checkpoint;
-      changeAt = cursor.day === today ? nextDay(now()) : now() + CHANGE_INTERVAL;
+      // Keep ordinary polls sparse. Catch up if behind by a day or more,
+      // or if this day's remaining pages would take over an hour.
+      const behind = end < today || (raw.total_pages - raw.page) * CHANGE_INTERVAL > HOUR;
+      changeAt = cursor.day === today ? nextDay(at) : now() + (behind ? CHANGE_CATCHUP_INTERVAL : CHANGE_INTERVAL);
       changeError = '';
     } catch (error) {
       shutdown.signal.throwIfAborted();
@@ -189,11 +200,14 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     if (at >= exportAt) await refreshExport(at);
     shutdown.signal.throwIfAborted();
     if (now() < blockedUntil) return Math.min(blockedUntil, exportAt);
-    if (now() >= changeAt && await refreshChanges(now())) {
-      return Math.min(now() + DETAIL_INTERVAL, exportAt, changeAt);
-    }
     const [id] = store.pending(1, now());
     pending = id !== undefined;
+    // A delayed timer must still leave a turn for a queued movie detail.
+    if (!(pending && lastWasChange) && now() >= changeAt && await refreshChanges(now())) {
+      lastWasChange = true;
+      return Math.min(now() + DETAIL_INTERVAL, exportAt, changeAt);
+    }
+    lastWasChange = false;
     if (!pending) return Math.min(now() + RETRY, exportAt, changeAt);
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error('队列影片标识无效');
 
@@ -254,6 +268,7 @@ export function createQuarkExpandedImport({ store, token, request = networkReque
     status() {
       const error = detailError || exportError || changeError;
       return { configured: !!accessToken, syncing: !!job || pending,
+        ...(changeProgress ? { changeProgress: { ...changeProgress } } : {}),
         ...(error ? { error } : {}), ...(updatedAt === undefined ? {} : { updatedAt }), ...(nextAt === undefined ? {} : { nextAt }) };
     },
   };

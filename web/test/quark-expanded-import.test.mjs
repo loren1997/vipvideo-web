@@ -182,6 +182,97 @@ test('the completed-day movie changes cursor resumes the next page and hands off
   assert.deepEqual(requeued, [{ ids: [1], before: TODAY }, { ids: [2], before: TODAY }]);
 });
 
+test('a bulk change day resumes beyond page 500 and checkpoints the final partial page', async t => {
+  const at = Date.UTC(2026, 11, 30);
+  const pages = [], batches = [];
+  const f = fixture(url => {
+    assert.equal(url.searchParams.get('start_date'), '2026-12-20');
+    assert.equal(url.searchParams.get('end_date'), '2026-12-21');
+    const page = Number(url.searchParams.get('page'));
+    pages.push(page);
+    const results = Array.from({ length: page === 1740 ? 41 : 100 }, (_, i) => ({ id: (page - 1) * 100 + i + 1 }));
+    return response(url, 200, line({ page, total_pages: 1740, total_results: 173941, results }));
+  }, { at, exportDay: '2026-12-30' });
+  f.store.requeue = (ids, before) => batches.push([ids.length, ids.at(-1), before]);
+  const day = '2026-12-20', until = Date.UTC(2026, 11, 21);
+  for (const page of [1, 500, 501, 1740]) {
+    if (page !== 501) f.store.meta(CHANGE_CURSOR, { day, page });
+    const worker = f.create(TOKEN);
+    t.after(() => worker.stop());
+    await worker.start();
+    assert.equal(worker.status().error, undefined);
+    assert.deepEqual(f.store.meta(CHANGE_CURSOR), page === 1740 ? { day: '2026-12-21', page: 1 } : { day, page: page + 1 });
+    assert.deepEqual(worker.status().changeProgress, { day, completed: page, pages: 1740 });
+    await worker.stop();
+  }
+  assert.deepEqual(pages, [1, 500, 501, 1740]);
+  assert.deepEqual(batches, [[100, 100, until], [100, 50000, until], [100, 50100, until], [41, 173941, until]]);
+});
+
+test('change backlogs catch up at a bounded pace without starving details on a late tick', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(url => {
+    if (!url.pathname.endsWith('/changes')) return response(url, 200, line(movie(7)));
+    const page = Number(url.searchParams.get('page'));
+    return response(url, 200, line({ page, total_pages: 1740, results: [{ id: page }] }));
+  }, { exportDay: '2026-12-04' });
+  f.store.requeue = () => {};
+  f.store.meta(CHANGE_CURSOR, { day: '2026-12-01', page: 501 });
+  f.store.seed([movie(7)]);
+  const worker = f.create(TOKEN);
+  t.after(() => worker.stop());
+  await worker.start();
+  let elapsed = 0;
+  const advance = async ms => {
+    elapsed += ms;
+    f.setTime(TODAY + elapsed);
+    t.mock.timers.tick(ms);
+    await worker.start();
+  };
+  await advance(2500);
+  assert.equal(f.checked.get(7).id, 7);
+  assert.equal(f.requests.length, 2);
+  await advance(10);
+  assert.deepEqual(f.store.meta(CHANGE_CURSOR), { day: '2026-12-01', page: 503 });
+  assert.equal(f.requests.length, 3);
+  await advance(350);
+  assert.equal(worker.status().nextAt, TODAY + 4510);
+  assert.equal(f.requests.length, 3);
+});
+
+test('invalid change pages and rate limits preserve the high cursor for the next retry', async t => {
+  const saved = { day: '2026-12-03', page: 1200 };
+  const ok = { page: saved.page, total_pages: 1740, results: [{ id: 8 }] };
+  let payload;
+  const f = fixture(url => payload ? response(url, 200, line(payload)) : response(url, 429, '', { 'retry-after': '90' }),
+    { exportDay: '2026-12-04' });
+  const ids = [];
+  f.store.requeue = batch => ids.push(...batch);
+  f.store.meta(CHANGE_CURSOR, saved);
+  for (payload of [{ ...ok, page: 1 }, { ...ok, total_pages: 999999 }, { ...ok, results: Array(101).fill({ id: 1 }) }, null]) {
+    const worker = f.create(TOKEN);
+    t.after(() => worker.stop());
+    await worker.start();
+    assert.match(worker.status().error, payload ? /变更列表分页异常/ : /请求受限/);
+    assert.deepEqual(f.store.meta(CHANGE_CURSOR), saved);
+    assert.deepEqual(ids, []);
+    await worker.stop();
+  }
+  payload = ok;
+  const blocked = f.create(TOKEN);
+  t.after(() => blocked.stop());
+  await blocked.start();
+  assert.equal(blocked.status().nextAt, TODAY + 90000);
+  assert.equal(f.requests.length, 4);
+  await blocked.stop();
+  f.setTime(TODAY + 90000);
+  const restored = f.create(TOKEN);
+  t.after(() => restored.stop());
+  await restored.start();
+  assert.deepEqual(ids, [8]);
+  assert.deepEqual(f.store.meta(CHANGE_CURSOR), { ...saved, page: 1201 });
+});
+
 test('the importer queues old titles for alias enrichment only once per worker', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const f = fixture(url => response(url, 404), { exportDay: '2026-12-04' });

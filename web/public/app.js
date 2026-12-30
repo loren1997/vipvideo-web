@@ -4,6 +4,15 @@ let config = { platforms: [], parsers: [], sources: [], subscriptions: [], liveS
 let library = { favorites: [], history: [] };
 let lastSearch = { q: '', groups: [] };
 let browseGroups = [];
+let homePage;
+const homePositions = new Map();
+const collectionPages = { recent: 1, favorites: 1 };
+function clearHome() {
+  homePage = undefined;
+  homePositions.clear();
+  collectionPages.recent = collectionPages.favorites = 1;
+  browseGroups = [];
+}
 let quarkLibraryHash = '#quark';
 let quarkLibraryPage;
 let quarkCatalogWatch;
@@ -294,20 +303,16 @@ function moveTvFocus(key, current) {
     }
     if (panel.contains(current)) {
       const group = current.closest('.quark-filter-group');
-      if (current.matches('select')) {
-        const fields = tvControls(panel).filter(element => element.matches('select'));
-        const index = fields.indexOf(current) + step * (horizontal ? 1 : 3);
-        return tvAim(index < 0 ? toggle : fields[index] || $('.tv-filter-done', panel));
-      }
+      if (current.matches('select') && horizontal) return;
       if (group && horizontal) {
         const choices = tvControls(group);
         return tvAim(choices[choices.indexOf(current) + step]);
       }
-      if (!horizontal && (group || current.matches('.tv-filter-done'))) {
-        const rows = [...panel.querySelectorAll('.quark-filter-group,.tv-filter-done')];
+      if (!horizontal && (group || current.matches('select,.tv-filter-done'))) {
+        const rows = [...panel.querySelectorAll('.quark-filter-group,select,.tv-filter-done')];
         const next = rows[rows.indexOf(group || current) + step];
         if (next?.matches('.quark-filter-group')) return tvAim($('[aria-pressed="true"]', next) || $('button', next));
-        if (group) return tvAim(next || toggle);
+        if (next || group) return tvAim(next || toggle);
         if (step > 0) return current.click();
       }
     }
@@ -315,6 +320,14 @@ function moveTvFocus(key, current) {
       const rect = current.getBoundingClientRect(), start = first.getBoundingClientRect();
       if (key === 'ArrowLeft' && Math.abs(rect.left - start.left) < 2) return tvAim(nav);
       if (key === 'ArrowUp' && Math.abs(rect.top - start.top) < 2) return tvAim(panel.hidden ? $('.selected', tabs) : $('.tv-filter-done', panel));
+      if (key === 'ArrowDown') {
+        const pager = $('.home-pagination:not(.quark-pagination-top):not([hidden])', catalog);
+        const cards = pager && catalog.querySelectorAll('.poster-link');
+        if (cards?.length && Math.abs(rect.top - cards[cards.length - 1].getBoundingClientRect().top) < 2) {
+          const buttons = tvControls(pager);
+          if (buttons.length) return tvAim(buttons[buttons.length - 1]);
+        }
+      }
     }
   }
   if (key === 'ArrowDown' && current.closest('.library-search')) {
@@ -622,7 +635,7 @@ function leaveAdultScreen() {
 function applyConfig(next) {
   const changed = Boolean(config.showAdult) !== Boolean(next.showAdult);
   const sourcesChanged = JSON.stringify(config.sources) !== JSON.stringify(next.sources);
-  if (sourcesChanged || changed) { resourceVersion++; sourceSuccess.clear(); playabilityCache.clear(); resourceSnapshots.clear(); }
+  if (sourcesChanged || changed) { clearHome(); resourceVersion++; sourceSuccess.clear(); playabilityCache.clear(); resourceSnapshots.clear(); }
   if (JSON.stringify(config.liveSources) !== JSON.stringify(next.liveSources)) liveSnapshot = null;
   const adultScreen = detail?.category === 'adult' || detailTarget?.category === 'adult' || openingItem?.category === 'adult' || location.hash.startsWith('#home?') && new URLSearchParams(location.hash.split('?')[1]).get('category') === 'adult';
   config = next;
@@ -640,8 +653,23 @@ function acceptImport(next) {
   applyConfig(accepted);
 }
 
+function rememberHome(opener, view) {
+  if (homePage?.page.isConnected && homePage.page.contains(opener)) {
+    homePage.returnFrom = view;
+    homePage.focus = opener;
+    homePage.offset = opener.getBoundingClientRect().top;
+    homePage.scroll = [window.scrollX, window.scrollY];
+  }
+}
+
+function returnHome() {
+  if (homePage?.returnFrom && history.length > 1) history.back();
+  else goto('home');
+}
+
 function openItem(item, resume = false, opener = document.activeElement) {
   if (!visibleItem(item)) { leaveAdultScreen(); return; }
+  rememberHome(opener, item.source === 'quark-library' ? 'quark-detail' : item.key?.startsWith('link:') ? 'link' : 'detail');
   if (item.source === 'quark-library') {
     if (quarkLibraryPage?.hash === location.hash && content.contains(quarkLibraryPage.page) && quarkLibraryPage.page.contains(opener)) {
       quarkLibraryPage.returnFrom = String(item.id);
@@ -758,10 +786,11 @@ function mergeGroups(previous, incoming) {
   const groups = new Map(previous.map(group => [group.key, { ...group, items: [...group.items] }]));
   for (const group of incoming) {
     const existing = groups.get(group.key);
-    if (!existing) groups.set(group.key, { ...group, items: [...group.items], releaseDate: browseReleaseDate(group), genres: [...(group.genres || [])] });
+    const genres = [...group.items.flatMap(item => item.genres || []), ...(group.genres || [])];
+    if (!existing) groups.set(group.key, { ...group, items: [...group.items], releaseDate: browseReleaseDate(group), genres: [...new Set(genres)] });
     else {
       existing.releaseDate = [browseReleaseDate(existing), browseReleaseDate(group)].filter(Boolean).sort()[0] || '';
-      existing.genres = [...new Set([...(existing.genres || []), ...(group.genres || [])])];
+      existing.genres = [...new Set([...(existing.genres || []), ...genres])];
       for (const item of group.items) if (!existing.items.some(other => other.source === item.source && String(other.id) === String(item.id))) existing.items.push(item);
     }
   }
@@ -826,50 +855,8 @@ function mountFilters(page, controls, row, filters, source) {
   display(Boolean(saved?.editingFilters));
 }
 
-function catalogFilterRow(filters, onChange) {
-  const row = node('div', undefined, 'browse-filters');
-  function field(key, label, aria) {
-    const wrapper = node('label', undefined, 'browse-filter'), select = node('select');
-    select.setAttribute('aria-label', aria);
-    select.addEventListener('change', () => onChange({ ...filters, [key]: select.value }));
-    wrapper.append(node('span', label), select); row.append(wrapper);
-    return select;
-  }
-  const genre = field('genre', '类型', '影片类型'), year = field('year', '上映年份', '上映年份');
-  const country = field('country', '国家/地区', '制片国家/地区');
-  const platform = field('platform', '平台', '影片平台');
-  platform.add(new Option('全部平台', ''));
-  platform.add(new Option('奈飞（Netflix）', 'netflix'));
-  platform.value = filters.platform;
-  const sort = field('sort', '排列', '影片排序');
-  const sorts = [['updated', '默认顺序'], ['release', '上映时间（已加载）'], ['year', '年份（已加载）']];
-  for (const [value, label] of sorts) sort.add(new Option(label, value));
-  sort.value = filters.sort;
-  const pages = new Map();
-  function choices(select, values, placeholder, selected) {
-    const unavailable = selected && !values.includes(selected);
-    const list = ['', ...values, ...(unavailable ? [selected] : [])];
-    if (select.options.length !== list.length || list.some((value, i) => select.options[i].value !== value || select.options[i].hidden !== Boolean(unavailable && value === selected))) {
-      select.replaceChildren(...list.map(value => {
-        const option = new Option(value || placeholder, value);
-        if (unavailable && value === selected) option.hidden = option.disabled = true;
-        return option;
-      }));
-    }
-    select.value = selected;
-  }
-  function update(facets = {}, page = 1) {
-    pages.set(page, facets);
-    const values = key => [...new Set([...pages.values()].flatMap(set => set[key] || []).map(String).filter(Boolean))];
-    choices(genre, facets.genres ? values('genres') : browseGenres, '全部类型', filters.genre);
-    choices(year, values('years').sort((a, b) => Number(b) - Number(a)), '全部年份', filters.year);
-    choices(country, values('countries').sort((a, b) => a.localeCompare(b, 'zh')), '全部国家/地区', filters.country);
-  }
-  update();
-  return { row, update };
-}
-
-function quarkFilterTags(filters, onChange) {
+function quarkFilterTags(filters, onChange, home = false) {
+  const prefix = home ? '' : '夸克';
   const row = node('div', undefined, 'quark-filter-tags');
   const pages = new Map();
   function group(key, label, aria) {
@@ -898,11 +885,16 @@ function quarkFilterTags(filters, onChange) {
       if (tags.includes(active)) active.focus({ preventScroll: true });
     };
   }
-  const sort = group('sort', '排列', '夸克影片排序');
-  const genre = group('genre', '类型', '夸克影片类型');
-  const year = group('year', '上映年份', '夸克上映年份');
-  const country = group('country', '制片国家/地区', '夸克制片国家/地区');
-  sort([['release-score', '最热'], ['release', '最新'], ['score', '高分好评']]);
+  const sort = group('sort', '排列', prefix + '影片排序');
+  const genre = group('genre', '类型', prefix + '影片类型');
+  const year = group('year', '上映年份', prefix + '上映年份');
+  const country = group('country', '制片国家/地区', prefix + '制片国家/地区');
+  const orders = [['release-score', '最热'], ['release', '最新'], ['score', '高分好评']];
+  if (home) {
+    orders.push(['year', '年份'], ['updated', '默认顺序']);
+    group('platform', '平台', '影片平台')([['', '全部平台'], ['netflix', '奈飞（Netflix）']]);
+  }
+  sort(orders);
   let years = [], showAllYears = false;
   const moreYears = button('更多年份', () => { showAllYears = !showAllYears; drawYears(); }, 'quark-filter-tag quark-more-years');
   function choices(values, all) { return [['', all], ...values.map(value => [value, value])]; }
@@ -915,9 +907,18 @@ function quarkFilterTags(filters, onChange) {
   function update(facets = {}, page = 1) {
     pages.set(page, facets);
     const values = key => [...new Set([...pages.values()].flatMap(set => set[key] || []).map(String).filter(Boolean))];
-    genre(choices(values('genres'), '全部类型'));
-    country(choices(values('countries'), '全部国家/地区'));
-    years = [...new Set([...values('years'), filters.year].filter(Boolean))].sort((a, b) => Number(b) - Number(a));
+    const genres = values('genres'), countries = values('countries');
+    if (home) {
+      if (!genres.length) genres.push(...browseGenres);
+      if (filters.genre && !genres.includes(filters.genre)) genres.push(filters.genre);
+      countries.splice(0, countries.length, '中国', '美国', '日本', '韩国', '泰国', '印度', '英国', '法国', '德国', '加拿大', '西班牙', '意大利', '澳大利亚', '其他');
+      if (filters.country && !countries.includes(filters.country)) countries.push(filters.country);
+    }
+    genre(choices(genres, '全部类型'));
+    country(choices(countries, '全部国家/地区'));
+    const currentYear = new Date().getFullYear();
+    const available = home ? Array.from({ length: currentYear - 1899 }, (_, i) => String(currentYear - i)) : [];
+    years = [...new Set([...available, ...values('years'), filters.year].filter(Boolean))].sort((a, b) => Number(b) - Number(a));
     drawYears();
   }
   update();
@@ -932,7 +933,8 @@ function browseReleaseDate(item) {
 }
 
 function sortBrowseGroups(groups, sort) {
-  if (sort === 'updated') return groups;
+  // Popularity and scores are ranked by the provider across the source batch.
+  if (!['year', 'release'].includes(sort)) return groups;
   const value = group => {
     if (sort === 'year') return /^\d{4}$/.test(group.year) ? Number(group.year) : 0;
     const date = browseReleaseDate(group);
@@ -943,40 +945,90 @@ function sortBrowseGroups(groups, sort) {
 
 function categoryTabs(category, selectedSource = '', filters = {}) {
   const tabs = node('div', undefined, 'category-tabs'); tabs.setAttribute('aria-label', '影视分类');
-  const categories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺·栏目', live: '电视直播', ...(config.showAdult === true ? { adult: '三级' } : {}) };
+  const categories = { ...quarkCategories, live: '电视直播', ...(config.showAdult === true ? { adult: '三级' } : {}) };
   for (const [id, name] of Object.entries(categories)) {
-    const tab = button(name, () => id === 'live' ? goto('live') : goto('home', browseParams(id, selectedSource, filters)), `button${id === category ? ' selected' : ''}`);
+    const tab = button(name, () => {
+      if (id === 'live') { rememberHome(tab, 'live'); goto('live'); }
+      else goto('home', browseParams(id, selectedSource, filters));
+    }, `button${id === category ? ' selected' : ''}`);
     tab.setAttribute('aria-pressed', String(id === category)); tabs.append(tab);
   }
   return tabs;
 }
 
+function homePager(parent, name, move, top = false) {
+  const pager = node('div', undefined, 'home-pagination quark-pagination' + (top ? ' quark-pagination-top' : ''));
+  pager.dataset.focusScope = name;
+  pager.setAttribute('role', 'navigation');
+  pager.setAttribute('aria-label', name);
+  const previous = button('上一页', () => move(-1), 'button subtle');
+  const label = node('span', '', 'quark-page-number');
+  const next = button('下一页', () => move(1), 'button subtle');
+  pager.append(previous, label, next);
+  pager.hidden = true;
+  parent.append(pager);
+  return (number, more, busy = false) => {
+    pager.hidden = number === 1 && !more;
+    label.textContent = busy ? '加载中…' : `第 ${number} 页`;
+    previous.disabled = busy || number === 1;
+    next.disabled = busy || !more;
+  };
+}
+
+function homeCollection(key, title, records, action, placeholder) {
+  const panel = section(title, records.length ? `${records.length} 部影片` : '', action);
+  panel.dataset.collection = key;
+  if (!records.length) { panel.append(placeholder); return panel; }
+  const size = 6, pages = Math.ceil(records.length / size);
+  const list = node('div'); panel.append(list);
+  const pager = homePager(panel, title + '分页', delta => draw(collectionPages[key] + delta, true));
+  function draw(number, moving) {
+    number = collectionPages[key] = Math.max(1, Math.min(number, pages));
+    list.replaceChildren(grid(records.slice((number - 1) * size, number * size), { resume: key === 'recent' }));
+    pager(number, number < pages);
+    if (moving) tvAim($('.poster-link', list));
+  }
+  draw(collectionPages[key]);
+  return panel;
+}
+
 async function renderHome(category = 'movie', selectedSource = '', stamp = routeVersion, statePromise = null, filters = {}) {
   if (selectedSource && !config.sources.some(source => source.id === selectedSource && source.enabled !== false)) selectedSource = '';
-  filters = { genre: filters.genre || '', year: filters.year || '', country: filters.country || '', platform: filters.platform === 'netflix' ? 'netflix' : '', sort: ['release', 'year'].includes(filters.sort) ? filters.sort : 'updated' };
-  const page = document.createDocumentFragment();
-  const catalog = section('发现好故事', '选一部，直接开始看');
-  const controls = node('div', undefined, 'browse-controls');
-  const categories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺·栏目', ...(config.showAdult === true ? { adult: '三级' } : {}) };
-  if (!categories[category]) category = 'movie';
+  filters = { genre: filters.genre || '', year: filters.year || '', country: filters.country || '', platform: filters.platform === 'netflix' ? 'netflix' : '', sort: ['release', 'year', 'score', 'release-score', 'latest-hot'].includes(filters.sort) ? filters.sort : 'updated' };
+  const page = node('div', undefined, 'home-page');
+  const catalog = section('发现好故事', '片单在后台自动更新');
+  const controls = node('div', undefined, 'browse-controls quark-browse-controls');
+  const categories = { ...quarkCategories, ...(config.showAdult === true ? { adult: '三级' } : {}) };
+  if (!Object.hasOwn(categories, category)) category = 'movie';
+  const params = browseParams(category, selectedSource, filters);
+  const key = new URLSearchParams(params).toString();
+  const position = homePositions.get(key) || { number: 1, starts: [{ batch: 1, part: 0 }] };
+  homePositions.delete(key); homePositions.set(key, position);
+  if (homePositions.size > 24) homePositions.delete(homePositions.keys().next().value);
+  function filter(source, values) {
+    const next = browseParams(category, source, values);
+    homePositions.delete(new URLSearchParams(next).toString());
+    goto('home', next);
+  }
   const tabs = categoryTabs(category, selectedSource, filters);
   const select = node('select'); select.setAttribute('aria-label', '浏览影视源');
   const all = node('option', '全部影视源'); all.value = ''; select.append(all);
   function updateSourceChoices() {
     select.replaceChildren(all);
-    for (const source of config.sources.filter(source => source.enabled !== false && Date.now() - (sourceSuccess.get(source.id) || 0) < 5 * 60 * 1000)) {
+    for (const source of config.sources.filter(source => source.enabled !== false && (source.id === selectedSource || Date.now() - (sourceSuccess.get(source.id) || 0) < 5 * 60 * 1000))) {
       const option = node('option', source.name); option.value = source.id; select.append(option);
     }
     select.value = [...select.options].some(option => option.value === selectedSource) ? selectedSource : '';
   }
   updateSourceChoices();
-  select.addEventListener('change', () => goto('home', browseParams(category, select.value, filters)));
+  select.addEventListener('change', () => filter(select.value, filters));
   controls.append(tabs, select); catalog.append(controls);
-  const filterBar = catalogFilterRow(filters, next => goto('home', browseParams(category, selectedSource, next)));
+  const filterBar = quarkFilterTags(filters, next => filter(selectedSource, next), true);
   mountFilters(catalog, controls, filterBar.row, { ...filters, source: selectedSource }, select);
-  const sortNote = node('p', filters.sort === 'year' ? '排序仅针对已加载影片，按上映年份从新到旧排列。' : '排序仅针对已加载影片；没有完整上映日期的影片排在末尾。', 'filter-note muted'); sortNote.hidden = filters.sort === 'updated'; catalog.append(sortNote);
+  const notes = { year: '本批影片按上映年份从新到旧排列。', release: '本批影片按上映日期从新到旧排列，日期未知的排在末尾。', score: '本批影片按评分从高到低排列。', 'release-score': '本批影片按热度排列。', 'latest-hot': '按上映年份从新到旧，同年按热度排序。' };
+  const sortNote = node('p', notes[filters.sort] || '', 'filter-note muted'); sortNote.hidden = !notes[filters.sort]; catalog.append(sortNote);
   const listing = node('div'); listing.id = 'browse-results'; catalog.append(listing);
-  const more = button('加载更多', () => void loadPage(), 'button subtle'); more.hidden = true; more.classList.add('load-more'); catalog.append(more);
+  const pagers = [homePager(controls, '首页顶部分页', move, true), homePager(catalog, '首页分页', move)];
   page.append(catalog);
   if (!config.sources.some(source => source.enabled !== false)) {
     const guide = node('div', '还没有影视源。添加内置源，或导入兼容 MoonTV / KatelyaTV 的配置后即可浏览影片。', 'notice');
@@ -984,14 +1036,14 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
   }
   const collections = node('div', undefined, 'home-collections');
   const drawCollections = () => {
-  const recent = library.history.filter(item => !item.key.startsWith('link:') && visibleItem(item)).slice(0, 6);
-  const watching = section('继续观看', recent.length ? `${recent.length} 部影片` : '', externalLink('全部记录 →', `${location.origin}/#history`, 'text-link'));
-  const historyLink = $('.text-link', watching); if (historyLink) { historyLink.target = '_self'; historyLink.removeAttribute('rel'); }
-  watching.append(recent.length ? grid(recent, { resume: true }) : empty('从一部影片开始', '搜索并播放后，观看进度会保存在这里。', button('搜索影片', () => goto('search'), 'button primary')));
-  const savedFavorites = library.favorites.filter(visibleItem);
-  const favorites = section('我的收藏', savedFavorites.length ? `${savedFavorites.length} 部` : '', button('查看全部 →', () => goto('favorites'), 'button subtle small'));
-  favorites.append(savedFavorites.length ? grid(savedFavorites.slice(0, 6)) : node('p', '遇到喜欢的影片，点亮收藏按钮，留给下次观看。', 'muted'));
-  collections.replaceChildren(watching, favorites);
+    const recent = library.history.filter(item => !item.key.startsWith('link:') && visibleItem(item));
+    const historyLink = externalLink('全部记录 →', `${location.origin}/#history`, 'text-link');
+    historyLink.target = '_self'; historyLink.removeAttribute('rel');
+    const savedFavorites = library.favorites.filter(visibleItem);
+    collections.replaceChildren(
+      homeCollection('recent', '继续观看', recent, historyLink, empty('从一部影片开始', '搜索并播放后，观看进度会保存在这里。', button('搜索影片', () => goto('search'), 'button primary'))),
+      homeCollection('favorites', '我的收藏', savedFavorites, button('查看全部 →', () => goto('favorites'), 'button subtle small'), node('p', '遇到喜欢的影片，点亮收藏按钮，留给下次观看。', 'muted'))
+    );
   };
   drawCollections(); page.append(collections);
   const platforms = section('平台入口', '在平台找到视频页后，粘贴链接解析');
@@ -1003,53 +1055,129 @@ async function renderHome(category = 'movie', selectedSource = '', stamp = route
   }
   platforms.append(platformGrid.childElementCount ? platformGrid : empty('暂无平台入口', '可在资源设置中添加平台链接。')); page.append(urlForm(), platforms);
   content.replaceChildren(page);
-  if (statePromise) void statePromise.then(state => {
-    if (state && stamp === routeVersion && content.contains(collections)) { library = state; drawCollections(); }
+  const sourcesAtEntry = resourceVersion, hash = location.hash;
+  const valid = () => stamp === routeVersion && hash === location.hash && sourcesAtEntry === resourceVersion && page.isConnected;
+  let generation = 0, pending, more = false, batch, groups = [], lastResult;
+  const size = 100;
+  const syncLibrary = promise => void promise?.then(state => {
+    if (!state || !valid()) return;
+    library = state;
+    // Keep a collection stable while its original card is selected. Playback
+    // can move that title to the beginning of the history on another page.
+    if (!collections.contains(document.activeElement)) drawCollections();
   });
-  let groups = [];
-  let nextPage = 1;
-  const sourcesAtEntry = resourceVersion, hashAtEntry = location.hash;
-  const valid = () => stamp === routeVersion && hashAtEntry === location.hash && sourcesAtEntry === resourceVersion;
-  async function loadPage(force = false, pageNumber = nextPage, resume = false) {
-    if (more.disabled) return;
-    more.disabled = true;
-    if (pageNumber === 1 && !groups.length) listing.replaceChildren(node('div', `正在加载${categories[category]}…`, 'loading'));
-    else more.textContent = '正在加载…';
-    try {
-      const path = `/api/browse?${new URLSearchParams({ ...browseParams(category, selectedSource, filters), page: pageNumber, progressive: '1' })}`;
-      const draw = result => {
-      updateSourceChoices(); filterBar.update(result.facets, pageNumber);
-      const rows = [...(result.groups || []), ...(result.cachedMatches || [])];
-      const incoming = rows.filter(group => category === 'adult' ? group.category === 'adult' : group.category !== 'adult').map(group => ({ ...group, items: group.items.filter(item => category === 'adult' ? item.category === 'adult' : item.category !== 'adult') }));
-      groups = sortBrowseGroups(mergeGroups(groups, incoming.filter(group => group.items.length)), filters.sort); browseGroups = mergeGroups(browseGroups, groups);
-      listing.replaceChildren(); const failures = failuresList(result.failedSources, '影视源', groups.length); if (failures) listing.append(failures);
-      if (result.allSourcesQuarantined && !groups.length) {
-        more.hidden = true;
-        listing.append(unavailableSources(result, button('重新加载', () => void loadPage(true, pageNumber))));
-        return;
+  syncLibrary(statePromise);
+  homePage = {
+    page, hash, resourceVersion,
+    restore(nextStamp, promise) {
+      stamp = nextStamp;
+      content.replaceChildren(page);
+      syncLibrary(promise);
+      // Reattach and focus the original card before a cold snapshot can
+      // redraw it. Subsequent polls preserve its viewport offset by key.
+      if (pending) {
+        generation++;
+        pending = undefined;
+        updatePagers();
+        if (!lastResult || lastResult.complete === false) {
+          void Promise.resolve().then(() => { if (valid()) return loadPage(position.number); });
+        }
       }
+    }
+  };
+  function updatePagers() {
+    for (const display of pagers) display(position.number, more, Boolean(pending));
+  }
+  function move(delta) {
+    if (pending || (delta > 0 && !more) || (delta < 0 && position.number <= 1)) return;
+    void loadPage(position.number + delta);
+  }
+  function show(number, result, moving) {
+    const start = position.starts[number - 1];
+    const maxPart = Math.max(0, Math.ceil(groups.length / size) - 1);
+    if (result.complete !== false) start.part = Math.min(start.part, maxPart);
+    const offset = start.part * size;
+    const visible = groups.slice(offset, offset + size);
+    position.number = number;
+    const leftovers = groups.length > offset + size;
+    more = leftovers || Boolean(result.hasMore && start.batch < 100);
+    if (more) position.starts[number] = leftovers ? { batch: start.batch, part: start.part + 1 } : { batch: start.batch + 1, part: 0 };
+    const active = document.activeElement;
+    const anchor = listing.contains(active) && active.closest('.media-card');
+    const before = anchor && anchor.getBoundingClientRect().top;
+    const failures = failuresList(result.failedSources, '影视源', visible.length);
+    const retry = button('重新加载', () => void loadPage(number, true));
+    listing.replaceChildren();
+    if (failures) listing.append(failures);
+    if (result.allSourcesQuarantined && !visible.length) {
+      more = false;
+      listing.append(unavailableSources(result, retry));
+    } else {
       if (result.complete === false) listing.append(node('p', pendingSources(result), 'resource-progress muted'));
-      if (groups.length) listing.append(grid(groupCards(groups), { priorityCount: 6, releaseDates: filters.sort === 'release' }));
-      else if (result.complete !== false && !result.deferredSources?.length) listing.append(emptyCatalogPage(filters, result.hasMore, result.failedSources?.length, button('重新加载', () => void loadPage(true, pageNumber))));
+      if (visible.length) listing.append(grid(groupCards(visible), { priorityCount: 6, releaseDates: filters.sort === 'release' }));
+      else if (result.complete !== false) listing.append(emptyCatalogPage(filters, more, result.failedSources?.length, retry));
       if (result.complete !== false && result.deferredSources?.length) {
         listing.append(node('p', `本轮还有 ${result.deferredSources.length} 个影视源待检查。`, 'muted'),
-          button('继续检查剩余影视源', () => void loadPage(true, pageNumber, true), 'button subtle'));
+          button('继续检查剩余影视源', () => void loadPage(number, true, true), 'button subtle'));
       }
-      more.hidden = !result.hasMore; more.textContent = '加载更多';
+    }
+    updatePagers();
+    if (moving) {
+      const first = $('.poster-link', listing);
+      if (first) first.focus({ preventScroll: true });
+      listing.scrollIntoView({ block: 'start' });
+    } else if (anchor) {
+      const replacement = [...listing.querySelectorAll('.media-card')].find(card => card.dataset.focusScope === anchor.dataset.focusScope);
+      if (replacement) {
+        $('.poster-link', replacement).focus({ preventScroll: true });
+        window.scrollBy(0, replacement.getBoundingClientRect().top - before);
+      }
+    }
+  }
+  async function loadPage(number, force = false, resume = false) {
+    const start = position.starts[number - 1];
+    let moving = number !== position.number;
+    if (batch === start.batch && lastResult?.complete !== false && lastResult && !force) {
+      show(number, lastResult, moving);
+      return;
+    }
+    pending = ++generation;
+    const ticket = pending;
+    const current = () => valid() && ticket === generation;
+    updatePagers();
+    if (!lastResult) listing.replaceChildren(node('div', `正在加载${categories[category]}…`, 'loading'));
+    try {
+      const path = `/api/browse?${new URLSearchParams({ ...params, page: start.batch, progressive: '1', snapshot: '1' })}`;
+      const draw = result => {
+        updateSourceChoices();
+        filterBar.update(result.facets, start.batch);
+        const allowed = row => (category === 'adult') === (row.category === 'adult');
+        const rows = [...(result.groups || []), ...(result.cachedMatches || [])].filter(allowed)
+          .map(group => ({ ...group, items: group.items.filter(allowed) })).filter(group => group.items.length);
+        if (moving && !rows.length && result.complete === false) return;
+        const previous = batch === start.batch && (lastResult?.complete === false || resume) ? groups : [];
+        // A later poll can move a title ahead of earlier hits. Keep the
+        // server's latest ranking while accumulating per-title metadata.
+        const ranked = ['score', 'release-score', 'latest-hot'].includes(filters.sort);
+        groups = ranked ? mergeGroups(rows, previous) : sortBrowseGroups(mergeGroups(previous, rows), filters.sort);
+        batch = start.batch; lastResult = result; browseGroups = groups;
+        show(number, result, moving);
+        moving = false;
       };
-      const cached = resourceSnapshot(path); if (cached && !force) draw(cached);
-      const result = await progressiveResults(path, valid, draw, force, resume);
-      if (!valid() || !result) return;
-      nextPage = pageNumber + 1;
+      const cached = !force && resourceSnapshot(path);
+      if (cached?.complete === false) draw(cached);
+      await progressiveResults(path, current, draw, force, resume);
     } catch (error) {
-      if (!valid()) return;
+      if (!current()) return;
       if (error.adultHidden) { leaveAdultScreen(); return; }
       if (selectedSource) { sourceSuccess.delete(selectedSource); updateSourceChoices(); }
-      if (pageNumber === 1 && !groups.length) listing.replaceChildren(empty('分类内容暂时不可用', error.message, button('重新加载', () => void loadPage(true, pageNumber, resume))));
-      else { more.textContent = '重试加载更多'; notify(error.message, true); }
-    } finally { more.disabled = false; }
+      if (!listing.querySelector('.poster-link')) listing.replaceChildren(empty('分类内容暂时不可用', error.message, button('重新加载', () => void loadPage(number, true, resume))));
+      else notify(error.message, true);
+    } finally {
+      if (current()) { pending = undefined; updatePagers(); }
+    }
   }
-  if (config.sources.some(source => source.enabled !== false)) await loadPage();
+  if (config.sources.some(source => source.enabled !== false)) await loadPage(position.number);
 }
 
 function mergeQuarkCatalog(rows, incoming, sort, ordered = false) {
@@ -1918,7 +2046,10 @@ function renderDetail(data, candidates) {
   }, 'button primary');
   start.disabled = !data.lines.some(line => line.episodes.length);
   const favorite = button('', () => void toggleFavorite(data, favorite)); updateFavoriteButton(data, favorite);
-  actions.append(...(data.source === 'quark-library' ? [button('返回夸克影院', () => { location.hash = quarkLibraryHash; }, 'button subtle'), favorite] : [start, favorite])); info.append(actions); summary.append(info);
+  if (data.source !== 'quark-library') actions.append(start);
+  if (homePage?.returnFrom) actions.append(button('返回首页列表', returnHome, 'button subtle'));
+  else if (data.source === 'quark-library') actions.append(button('返回夸克影院', () => { location.hash = quarkLibraryHash; }, 'button subtle'));
+  actions.append(favorite); info.append(actions); summary.append(info);
   if (data.source === 'quark-library') {
     if (data.lines[0]?.episodes.length > 1) {
       const field = node(tvMode ? 'div' : 'label', '当前集数', 'quark-episode-choice'), select = node('select'); select.setAttribute('aria-label', '夸克当前集数');
@@ -2057,7 +2188,7 @@ async function switchSource(oldDetail, candidate, flow = { tried: new Set(), qua
 }
 
 async function renderLive(params, stamp) {
-  const page = section('电视直播', '选择频道，即刻播放');
+  const page = section('电视直播', '选择频道，即刻播放', homePage?.returnFrom === 'live' ? button('返回首页列表', returnHome, 'button subtle') : undefined);
   const controls = node('div', undefined, 'browse-controls'); controls.append(categoryTabs('live'));
   const refresh = button('刷新频道', () => void loadChannels(true), 'button small'); controls.append(refresh); page.append(controls);
   const feedback = node('div'); page.append(feedback);
@@ -4359,8 +4490,10 @@ function quarkCatalogStatusPanel() {
       const state = !expanded.configured ? '尚未配置 TMDB' : expanded.error ? '等待重试' : expanded.syncing ? '正在核实资料' : expanded.updatedAt ? '已检查候选' : '等待首次同步';
       const checks = expanded.total > 0 && `已检查 ${catalogCount(expanded.checked)}/${catalogCount(expanded.total)} 条候选`;
       const approved = `资料齐全 ${catalogCount(expanded.eligible)} 部`;
+      const progress = expanded.changeProgress;
+      const changes = progress && `影片变更 ${progress.day} 已同步 ${catalogCount(progress.completed)}/${catalogCount(progress.pages)} 页`;
       const next = expanded.nextAt && `下次检查 ${formatDate(expanded.nextAt)}`;
-      status.append(node('p', [state, checks, approved, next].filter(Boolean).join(' · '), 'maintenance-summary'));
+      status.append(node('p', [state, checks, approved, changes, next].filter(Boolean).join(' · '), 'maintenance-summary'));
       if (expanded.error) status.append(node('p', expanded.error, 'maintenance-error'));
     }
   }
@@ -4762,10 +4895,13 @@ async function renderRoute() {
   quarkCatalogWatch?.abort();
   const hash = location.hash;
   const [view, rawQuery = ''] = hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
+  const cachedHome = homePage;
+  const returningHome = cachedHome?.returnFrom && cachedHome.hash === hash && cachedHome.resourceVersion === resourceVersion;
+  if (!returningHome && (!cachedHome?.returnFrom || view !== cachedHome.returnFrom)) homePage = undefined;
   const cachedQuark = quarkLibraryPage;
   const returningToQuark = view === 'quark' && cachedQuark?.returnFrom && cachedQuark.hash === location.hash && cachedQuark.resourceVersion === resourceVersion;
   if (!returningToQuark && (view !== 'quark-detail' || cachedQuark?.returnFrom !== params.get('id'))) quarkLibraryPage = undefined;
-  if (tvMode && !returningToQuark && (!tvFocusHistory.has(location.hash) || document.activeElement?.closest('.browse-filters,.browse-controls,.quark-filter-tags'))) {
+  if (tvMode && !returningHome && !returningToQuark && (!tvFocusHistory.has(location.hash) || document.activeElement?.closest('.browse-filters,.browse-controls,.quark-filter-tags'))) {
     const active = document.activeElement;
     if (content.contains(active) && active.matches('select,input,textarea,.quark-filter-tag[aria-pressed]')) {
       tvFocusHistory.set(location.hash, { key: tvFocusKey(active), index: tvControls(content).indexOf(active), editingFilters: Boolean(active.closest('.tv-filter-panel')) });
@@ -4797,7 +4933,15 @@ async function renderRoute() {
     if (stamp !== routeVersion) return;
     if (selectedView !== 'home') { const latestState = await statePromise; if (stamp !== routeVersion) return; if (latestState) library = latestState; }
     if (selectedView === 'home' && params.get('category') === 'adult' && !config.showAdult) { leaveAdultScreen(); return; }
-    if (selectedView === 'home') await renderHome(params.get('category') || 'movie', params.get('source') || '', stamp, statePromise, { genre: params.get('genre'), year: params.get('year'), country: params.get('country'), platform: params.get('platform'), sort: params.get('sort') });
+    if (returningHome && homePage === cachedHome && cachedHome.resourceVersion === resourceVersion) {
+      delete cachedHome.returnFrom;
+      cachedHome.restore(stamp, statePromise);
+      cachedHome.focus.focus({ preventScroll: true });
+      window.scrollTo(...cachedHome.scroll);
+      window.scrollBy(0, cachedHome.focus.getBoundingClientRect().top - cachedHome.offset);
+      tvRoutePending = false;
+    }
+    else if (selectedView === 'home') await renderHome(params.get('category') || 'movie', params.get('source') || '', stamp, statePromise, { genre: params.get('genre'), year: params.get('year'), country: params.get('country'), platform: params.get('platform'), sort: params.get('sort') });
     else if (selectedView === 'quark') {
       if (returningToQuark && quarkLibraryPage === cachedQuark && cachedQuark.resourceVersion === resourceVersion) {
         delete cachedQuark.returnFrom;
@@ -4817,7 +4961,7 @@ async function renderRoute() {
   } catch (error) {
     if (stamp !== routeVersion) return;
     if (error.adultHidden) leaveAdultScreen();
-    else content.replaceChildren(empty('暂时无法打开', error.message, button('返回首页', () => goto('home'))));
+    else content.replaceChildren(empty('暂时无法打开', error.message, button(homePage?.returnFrom ? '返回首页列表' : '返回首页', returnHome)));
   }
   finally { if (stamp === routeVersion) { content.setAttribute('aria-busy', 'false'); if (tvRoutePending || tvMode && document.activeElement === document.body) tvFocusRoute(true); } }
 }
@@ -4924,6 +5068,7 @@ function showLogin() {
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   resourceSnapshots.clear();
+  clearHome();
   quarkLibraryPage = undefined;
   routeVersion++; void stopPlayer(); $('#app-view').hidden = true; $('#login-view').hidden = false;
   if (tvMode) {
@@ -4955,6 +5100,11 @@ $('#login-form').addEventListener('submit', async event => {
 $('#logout').addEventListener('click', async () => {
   try { await stopPlayer(); await api('/api/auth/logout', { method: 'POST', body: {} }); library = { favorites: [], history: [] }; showLogin(); }
   catch (error) { notify(error.message, true); }
+});
+$('nav a[href="#home"]').addEventListener('click', event => {
+  if (homePage?.returnFrom && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault(); returnHome();
+  }
 });
 window.addEventListener('hashchange', () => void renderRoute());
 window.addEventListener('scroll', () => quarkLibraryPage?.updateBackToTop(), { passive: true });
@@ -5019,7 +5169,8 @@ window.__vipTvBack = function () {
   if (filters) { filters.click(); return true; }
   const settings = document.activeElement?.closest('details.settings-section[open]');
   if (settings) { settings.open = false; $('summary', settings).focus(); return true; }
-  if (location.hash.startsWith('#quark-detail')) location.hash = quarkLibraryHash;
+  if (homePage?.returnFrom) returnHome();
+  else if (location.hash.startsWith('#quark-detail')) location.hash = quarkLibraryHash;
   else if (location.hash.startsWith('#detail') && history.length > 1) history.back();
   else if (location.hash && location.hash.split('?')[0] !== '#home') goto('home');
   else return false;

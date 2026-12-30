@@ -91,7 +91,15 @@ const quarkMovieGenres = ['动作', '喜剧', '爱情', '科幻', '犯罪', '冒
 const quarkCountries = ['中国', '美国', '日本', '韩国', '泰国', '印度', '英国', '法国', '德国', '加拿大', '西班牙', '意大利', '澳大利亚', '其他'];
 const quarkYears = Array.from({ length: 11 }, (_, index) => String(2026 - index));
 const quarkFilter = (page, name) => page.getByRole('group', { name: `夸克${name}`, exact: true });
+const homeCategories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺', 'motion-comic': '动态漫 / AI 漫剧', adult: '三级' };
+const homeFilter = (page, name) => page.getByRole('group', { name, exact: true });
 const filterTag = (group, name) => group.getByRole('button', { name, exact: true });
+async function chooseHomeFilter(page, label, name) {
+  const field = homeFilter(page, label), tag = filterTag(field, name);
+  if (label === '上映年份' && !await tag.isVisible() && await filterTag(field, '更多年份').isVisible()) await filterTag(field, '更多年份').click();
+  await tag.click();
+  await field.getByRole('button', { name, exact: true, pressed: true }).waitFor();
+}
 const apiReads = [], vendorReads = [];
 let nextContextId = 0;
 let holdVendor = false, releaseVendor;
@@ -166,7 +174,7 @@ const catalog = {
     if (facetScenario) {
       assert.ok(!genre || fixtureGenres.includes(genre), 'fixture严格接收规范genre标签');
       assert.ok(!year || /^\d{4}$/.test(year) && Number(year) >= 1900 && Number(year) <= new Date().getFullYear() + 3);
-      assert.ok(['updated', 'release', 'year'].includes(sort));
+      assert.ok(['updated', 'release', 'year', 'score', 'release-score'].includes(sort));
       const selected = facetFilms.filter(group => (!genre || group.genres.includes(genre)) && (!year || group.year === year)
         && (!country || (group === facetClassic ? ['日本'] : group === facetNew ? ['美国', '韩国'] : ['美国']).includes(country)) && (!platform || platform === 'netflix' && [facetEarly, facetNew].includes(group)));
       const list = Number(page) === 1 ? selected.filter(group => group !== facetNew) : selected.filter(group => group === facetNew);
@@ -623,6 +631,9 @@ try {
     } finally { await isolated?.value.close(); channels.splice(channels.indexOf(channel), 1); }
   }
 
+  const browsePager = page => page.getByRole('navigation', { name: '首页分页', exact: true });
+  const nextBrowse = page => browsePager(page).getByRole('button', { name: '下一页', exact: true });
+  const prevBrowse = page => browsePager(page).getByRole('button', { name: '上一页', exact: true });
   async function verifyProgressiveMetadata() {
     metadataProgress = { reads: 0, stage: 0 }; let isolated;
     try {
@@ -636,11 +647,16 @@ try {
       metadataProgress.stage = 2; await p.clock.fastForward(1000);
       await until(() => card.locator('.card-date').textContent().then(text => text === '2025-08-03'), '同片多个日期取最早有效首映');
       assert.equal(await card.locator('.card-meta').getAttribute('title'), '喜剧 · 惊悚 · 悬疑'); assert.match(await card.locator('.card-meta').textContent(), /3 个来源/);
-      await until(() => p.getByRole('button', { name: '加载更多', exact: true }).isEnabled(), '渐进完成后可加载下一页');
-      metadataProgress.stage = 3; await p.getByRole('button', { name: '加载更多', exact: true }).click();
-      await until(() => card.locator('.card-meta').textContent().then(text => text.includes('4 个来源')), '下一页增加独立来源不替换原items');
-      assert.equal(await card.locator('.card-date').textContent(), '2025-08-03', '较晚上映日期不覆盖既有最早日期'); assert.equal(await card.locator('.card-meta').getAttribute('title'), '喜剧 · 惊悚 · 悬疑 · 动作'); assert.deepEqual(await titles(), ['聚合补全样例', '日期排序参照样例']);
-      console.log('PASS 同key渐进补全日期/合并类型即重排、首源未知不覆盖聚合信息、多源首映取最早有效日期及分页保留来源顺序');
+      await until(() => nextBrowse(p).isEnabled(), '渐进完成后可翻页');
+      metadataProgress.stage = 3; await nextBrowse(p).click();
+      await until(() => card.locator('.card-date').textContent().then(text => text === '2025-11-05'), '下一页只显示当前页的元数据');
+      assert.match(await card.locator('.card-meta').textContent(), /1 个来源/);
+      assert.equal(await card.locator('.card-meta').getAttribute('title'), '动作');
+      metadataProgress.stage = 2; await prevBrowse(p).click();
+      await until(() => card.locator('.card-date').textContent().then(text => text === '2025-08-03'), '上一页恢复该页已补全的信息');
+      assert.equal(await card.locator('.card-meta').getAttribute('title'), '喜剧 · 惊悚 · 悬疑');
+      assert.deepEqual(await titles(), ['聚合补全样例', '日期排序参照样例']);
+      console.log('PASS 同页渐进补全类型、首映日期及排序，独立翻页不混入其他页的来源');
     } finally { metadataProgress = null; await isolated?.value.close(); }
   }
 
@@ -4388,19 +4404,30 @@ try {
         await p.keyboard.press('ArrowUp');
         assert.ok(await p.locator('.category-tabs .selected').evaluate(el => el === document.activeElement));
         await toggle.focus(); await p.keyboard.press('Enter');
-        const genre = p.getByLabel('影片类型', { exact: true }); await genre.waitFor();
-        assert.ok(await genre.evaluate(el => el === document.activeElement));
+        const genre = homeFilter(p, '影片类型'), sort = homeFilter(p, '影片排序');
+        await genre.waitFor();
+        assert.ok(await sort.evaluate(group => group.contains(document.activeElement)), '遥控展开首页筛选后聚焦排序行');
         await p.keyboard.press('ArrowDown');
-        assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), '影片平台');
-        await p.keyboard.press('ArrowUp');
-        const previousGenre = await genre.elementHandle();
-        await p.keyboard.press('Enter'); await p.keyboard.press('ArrowDown'); await p.keyboard.press('Enter');
-        await until(() => previousGenre.evaluate(el => !el.isConnected), 'TV筛选路由完成重绘'); await previousGenre.dispose();
-        await until(() => genre.inputValue().then(value => value !== ''), 'TV遥控类型筛选');
-        try { await until(() => genre.evaluate(el => el === document.activeElement), '筛选刷新保留原控件焦点'); }
-        catch (error) { console.error('TV_FILTER_FOCUS', JSON.stringify(await p.evaluate(() => ({ width: innerWidth, hash: location.hash, active: document.activeElement.outerHTML.slice(0, 500) })))); throw error; }
-        await p.keyboard.press('ArrowRight'); assert.equal(await p.evaluate(() => document.activeElement.getAttribute('aria-label')), '上映年份', '选择器可用左右键离开，不困在选项里');
+        assert.ok(await genre.evaluate(group => group.contains(document.activeElement)), '向下进入类型行');
+        await p.keyboard.press('ArrowRight');
+        const genreName = await p.evaluate(() => document.activeElement.textContent);
+        assert.notEqual(genreName, '全部类型');
+        await p.keyboard.press('Enter');
+        await until(() => filterTag(genre, genreName).evaluate(el => el === document.activeElement && el.getAttribute('aria-pressed') === 'true'), 'TV遥控切换类型后保留标签焦点');
+        await p.keyboard.press('ArrowDown');
+        assert.ok(await homeFilter(p, '上映年份').evaluate(group => group.contains(document.activeElement)), '切换筛选后可继续下移到年份');
         await captureLayout(`tv-${viewport.width}-home-filters`);
+        const source = p.getByLabel('浏览影视源', { exact: true });
+        const lastRow = p.locator('.tv-filter-panel .quark-filter-group').last();
+        await lastRow.locator('[aria-pressed="true"]').focus();
+        await p.keyboard.press('ArrowDown');
+        assert.ok(await source.evaluate(el => el === document.activeElement), '标签行向下可选择影视源');
+        await p.keyboard.press('ArrowDown');
+        assert.ok(await p.locator('.tv-filter-done').evaluate(el => el === document.activeElement), '影视源向下到查看影片');
+        await p.keyboard.press('ArrowUp');
+        assert.ok(await source.evaluate(el => el === document.activeElement), '查看影片向上回到影视源');
+        await p.keyboard.press('ArrowUp');
+        assert.ok(await lastRow.evaluate(group => group.contains(document.activeElement)), '影视源向上回到最后一行标签');
         assert.equal(await p.evaluate(() => window.__vipTvBack()), true);
         assert.ok(await toggle.evaluate(el => el === document.activeElement && el.getAttribute('aria-expanded') === 'false'));
         assert.equal(await p.evaluate(() => window.__vipTvBack()), false, '首页返回交还应用菜单');
@@ -4482,7 +4509,7 @@ try {
     await home.waitFor();
     await p.getByRole('button', { name: '电视剧', exact: true }).click();
     await p.getByRole('button', { name: '电视剧', exact: true, pressed: true }).waitFor();
-    await p.getByLabel('影片平台', { exact: true }).selectOption('netflix');
+    await chooseHomeFilter(p, '影片平台', '奈飞（Netflix）');
     await progress.waitFor();
     assert.doesNotMatch(await home.innerText(), /已显示|没有符合条件的影片/, '等待剩余源时不宣称已有结果或全无匹配');
     assert.equal(await home.locator('.empty-state').count(), 0);
@@ -4553,13 +4580,118 @@ try {
     assert.deepEqual(requests, [1, 2, 3, 4, 4, 5, 6], '跨过100部的溢出影片不会丢失或重新请求');
   }
 
+  async function verifyHomePagination() {
+    await withCloudFixture(async open => {
+      const sources = ['first', 'second', 'third', 'fourth'].map(id => ({ id, name: id, api: 'https://api.example.com/' + id, enabled: true }));
+      app.store.setConfig({ ...app.store.config(), sources, showAdult: true });
+      const recent = prefix => Array.from({ length: 13 }, (_, index) => {
+        const title = prefix + (index + 1);
+        return { ...movie.items[0], poster: '', title, key: title, id: title, position: 2, duration: 30 };
+      });
+      for (const tv of [false, true]) {
+        const { page: p } = await open({ tv, hash: '#quark', viewport: { width: 1280, height: 720 } });
+        const pages = [];
+        const history = recent('最近'), favorites = recent('收藏');
+        history[8] = { ...movie.items[0], poster: '', position: 2, duration: 30 };
+        favorites[12] = moviePage2.items[0];
+        await p.route('**/api/state', route => route.fulfill({ json: { history, favorites } }));
+        await p.route('**/api/history*', route => route.fulfill({ json: { ok: true } }));
+        await p.route('**/api/browse?*', route => {
+          const query = new URL(route.request().url()).searchParams;
+          const category = query.get('category'), page = Number(query.get('page'));
+          assert.equal(query.get('snapshot'), '1', '前台只读后台快照');
+          assert.equal(query.get('progressive'), '1', '等待后台数据时支持渐进更新');
+          pages.push([category, page]);
+          const oversized = category === 'motion-comic';
+          const groups = Array.from({ length: oversized ? 101 : 24 }, (_, i) => {
+            const title = `${homeCategories[category]}第${i === 100 ? 2 : page}页影片${i % 100 + 1}`;
+            const item = { ...movie.items[0], poster: '', title, key: title, category, id: title };
+            return { ...item, items: [item] };
+          });
+          if (category === 'movie' && page === 2) groups[20] = moviePage2;
+          return route.fulfill({ json: { category, page, groups, failedSources: [], complete: true, hasMore: !oversized && page === 1, facets: fixtureFacets } });
+        });
+        const listing = p.locator('#browse-results');
+        const selected = listing.getByRole('button', { name: '播放 晴天笔记', exact: true });
+        const categoryTab = key => p.locator('.category-tabs').getByRole('button', { name: homeCategories[key], exact: true });
+        const showPage = async (category, page) => {
+          await listing.getByRole('button', { name: `播放 ${homeCategories[category]}第${page}页影片1`, exact: true }).waitFor();
+          const visible = category === 'motion-comic' ? (page === 1 ? 100 : 1) : 24;
+          assert.equal(await listing.locator('.media-card').count(), visible, '分类翻页后整页替换且最多显示100部');
+          assert.equal(await prevBrowse(p).isDisabled(), page === 1);
+          assert.equal(await nextBrowse(p).isDisabled(), page === 2);
+        };
+        await p.locator('nav a[href="#home"]').click();
+        await showPage('movie', 1);
+        if (tv) {
+          await listing.locator('.poster-link').last().focus(); await p.keyboard.press('ArrowDown');
+          assert.ok(await nextBrowse(p).evaluate(el => el === document.activeElement), '从最后一行海报下移到下一页');
+          await p.keyboard.press('Enter');
+        } else {
+          await p.getByRole('navigation', { name: '首页顶部分页', exact: true }).getByRole('button', { name: '下一页', exact: true }).click();
+        }
+        await showPage('movie', 2);
+        if (!tv) {
+          for (const key of ['tv', 'anime', 'variety', 'motion-comic', 'adult']) {
+            await categoryTab(key).click(); await showPage(key, 1);
+            await nextBrowse(p).click(); await showPage(key, 2);
+          }
+          assert.deepEqual(pages.filter(([key]) => key === 'motion-comic'), [['motion-comic', 1]], '101部片的同一份快照拆成100+1，不额外读取新源页');
+          await categoryTab('anime').click(); await showPage('anime', 2);
+          await prevBrowse(p).click(); await showPage('anime', 1);
+          await categoryTab('movie').click(); await showPage('movie', 2);
+          const collections = p.locator('.home-collections');
+          const change = name => collections.getByRole('navigation', { name, exact: true }).getByRole('button', { name: '下一页', exact: true }).click();
+          await collections.getByRole('button', { name: '继续观看 最近1', exact: true }).waitFor();
+          assert.equal(await collections.locator('.media-card').count(), 12);
+          await change('继续观看分页'); await change('我的收藏分页'); await change('我的收藏分页');
+          assert.deepEqual(await collections.locator('.card-title').allTextContents(), ['最近7', '最近8', '海风来信', '最近10', '最近11', '最近12', '晴天笔记']);
+          await showPage('movie', 2);
+        }
+        const before = pages.length;
+        const listUrl = p.url();
+        async function roundTrip(opener, heading, back) {
+          const offset = await opener.evaluate(el => {
+            el.scrollIntoView({ block: 'center' }); el.focus({ preventScroll: true });
+            return { top: el.getBoundingClientRect().top, y: scrollY };
+          });
+          if (heading !== '电视直播') assert.ok(offset.y > 200, '从翻页后滚动较深的位置进入影片详情');
+          if (tv) await p.keyboard.press('Enter'); else await opener.click();
+          await p.getByRole('heading', { name: heading, exact: true }).first().waitFor();
+          if (heading === '海风来信') history.unshift(...history.splice(8, 1));
+          if (back === 'remote') assert.equal(await p.evaluate(() => window.__vipTvBack()), true);
+          else if (back === 'browser') await p.goBack();
+          else await p.getByRole('button', { name: '返回首页列表', exact: true }).click();
+          await p.waitForURL(listUrl);
+          await showPage('movie', 2);
+          await until(() => opener.evaluate((el, top) => document.activeElement === el && Math.abs(el.getBoundingClientRect().top - top) <= 2, offset.top), '从' + heading + '返回恢复原焦点和视口偏移');
+          assert.equal(pages.length, before, '返回保留页面，不重新加载已浏览的快照');
+        }
+        for (const back of tv ? ['remote'] : ['button', 'browser']) await roundTrip(selected, '晴天笔记', back);
+        const live = p.locator('.category-tabs').getByRole('button', { name: '电视直播', exact: true });
+        await roundTrip(live, '电视直播', tv ? 'remote' : 'button');
+        if (!tv) {
+          const collections = p.locator('.home-collections');
+          await roundTrip(collections.getByRole('button', { name: '播放 晴天笔记', exact: true }), '晴天笔记', 'button');
+          await roundTrip(collections.getByRole('button', { name: '继续观看 海风来信', exact: true }), '海风来信', 'browser');
+          await p.setViewportSize({ width: 390, height: 844 });
+          assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), '手机端首页分页不撑破视口');
+        }
+      }
+      await verifyProgressiveMetadata();
+    });
+    console.log('PASS 首页分类分别记忆页码、快照101部拆成100+1、继续观看和收藏独立每页六部、详情按钮/浏览器后退/电视遥控返回定位，前台仅查快照');
+  }
+
   async function verifyCategoryRecovery() {
     await withCloudFixture(async open => {
       const source = id => ({ id, name: id, api: 'https://api.example.com/' + id, enabled: true });
       app.store.setConfig({ ...app.store.config(), sources: [source('first')], showAdult: true, liveSources: [] });
       const { page: p } = await open({ hash: '#quark', clock: true });
       await p.locator('.quark-filter-tags').waitFor();
-      const films = { movie, tv: { ...summary, items }, anime, variety, adult };
+      const comic = fixture('动态漫样例', 'series', 'comic', '动态漫');
+      comic.category = 'motion-comic'; comic.items.forEach(item => { item.category = comic.category; });
+      const films = { movie, tv: { ...summary, items }, anime, variety, 'motion-comic': comic, adult };
       const reads = new Map();
       let recovering = true;
       await p.route('**/api/browse?*', route => {
@@ -4584,7 +4716,7 @@ try {
       await listing.getByText('所有影视源暂不可用', { exact: true }).waitFor();
       assert.match(await listing.innerText(), /后台正在等待重试.*立即检测影视源/);
       assert.doesNotMatch(await listing.innerText(), /其他来源不受影响/);
-      for (const [category, label] of Object.entries({ movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺·栏目', adult: '三级' })) {
+      for (const [category, label] of Object.entries(homeCategories)) {
         if (category !== 'movie') await tab(label).click();
         await listing.locator('.empty-state').waitFor();
         await tab(label).click();
@@ -4619,7 +4751,7 @@ try {
       await p.getByRole('button', { name: '立即检测影视源', exact: true }).waitFor();
       assert.equal(await p.locator('.settings-section[open]').filter({ hasText: '影视源维护' }).count(), 1);
     });
-    console.log('PASS 首页五类空响应可直接重查，成功缓存复用，前台恢复更新点播和直播源且保留直播播放器');
+    console.log('PASS 首页六类空响应可直接重查，成功缓存复用，前台恢复更新点播和直播源且保留直播播放器');
   }
 
   async function verifyCatalogFilters() {
@@ -4629,26 +4761,29 @@ try {
       await withCloudFixture(async open => {
         app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map(id => ({ id, name: id, api: 'https://api.example.com/' + id, enabled: true })) });
         const { page: p } = await open({ hash: '#home' });
-        const year = p.getByLabel('上映年份', { exact: true }), country = p.getByLabel('制片国家/地区', { exact: true });
+        const year = homeFilter(p, '上映年份'), country = homeFilter(p, '制片国家/地区');
         await p.getByRole('button', { name: '播放 喜剧老片样例', exact: true }).waitFor();
-        assert.equal(await year.locator('option[value="2027"]').count(), 0);
-        assert.equal(await country.locator('option[value="韩国"]').count(), 0);
-        await p.getByRole('button', { name: '加载更多', exact: true }).click();
-        await country.selectOption('韩国');
+        assert.ok(await filterTag(year, '全部年份').isVisible());
+        assert.ok(await filterTag(country, '全部国家/地区').isVisible());
+        for (const sort of ['最热', '最新', '高分好评', '年份']) assert.ok(await filterTag(homeFilter(p, '影片排序'), sort).isVisible());
+        await nextBrowse(p).click();
+        await p.getByRole('button', { name: '播放 喜剧新片样例', exact: true }).waitFor();
+        await chooseHomeFilter(p, '制片国家/地区', '韩国');
         await until(() => p.locator('#browse-results .card-title').allTextContents().then(titles => titles.join() === '喜剧新片样例'), '新筛选第一页包含此前第二页发现的匹配影片');
-        await p.getByRole('button', { name: '加载更多', exact: true }).click();
-        await until(() => p.getByRole('button', { name: '加载更多', exact: true }).isHidden(), '正常读取筛选后的第二页');
+        await nextBrowse(p).click();
+        await until(async () => await prevBrowse(p).isEnabled() && await nextBrowse(p).isDisabled(), '正常读取筛选后的最后一页');
         assert.deepEqual(await p.locator('#browse-results .card-title').allTextContents(), ['喜剧新片样例'], '缓存和新页返回同一影片只显示一次');
-        await country.selectOption('美国'); await year.selectOption('2025');
-        await p.getByLabel('影片平台').selectOption('netflix');
+        await chooseHomeFilter(p, '制片国家/地区', '美国'); await chooseHomeFilter(p, '上映年份', '2025');
+        await chooseHomeFilter(p, '影片平台', '奈飞（Netflix）');
         await until(() => catalogRequests.at(-1)?.country === '美国' && catalogRequests.at(-1)?.platform === 'netflix' && catalogRequests.at(-1)?.year === '2025', '首页提交组合筛选');
-        await p.getByRole('button', { name: '加载更多', exact: true }).click();
+        await nextBrowse(p).click();
         await p.getByRole('button', { name: '播放 喜剧新片样例', exact: true }).waitFor();
         assert.equal(catalogRequests.at(-1).page, 2); assert.equal(catalogRequests.at(-1).platform, 'netflix');
         await p.getByLabel('浏览影视源').selectOption('second');
         await until(() => catalogRequests.at(-1)?.source === 'second' && catalogRequests.at(-1)?.country === '美国' && catalogRequests.at(-1)?.platform === 'netflix' && catalogRequests.at(-1)?.page === 1, '换源保留组合筛选并重置分页');
         await p.reload(); await p.getByRole('button', { name: '播放 喜剧春日样例', exact: true }).waitFor();
-        assert.equal(await p.getByLabel('影片平台').inputValue(), 'netflix'); assert.equal(await country.inputValue(), '美国');
+        assert.equal(await filterTag(homeFilter(p, '影片平台'), '奈飞（Netflix）').getAttribute('aria-pressed'), 'true');
+        assert.equal(await filterTag(country, '美国').getAttribute('aria-pressed'), 'true');
         assert.equal(await p.getByLabel('字幕语言', { exact: true }).count(), 0, '首页不显示夸克专用的字幕筛选');
 
         const quarkStart = quarkRequests.length;
@@ -4712,6 +4847,7 @@ try {
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
   if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
+  else if (process.argv.includes('--home-pagination-only')) await verifyHomePagination();
   else if (process.argv.includes('--category-recovery-only')) await verifyCategoryRecovery();
   else if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
   else if (process.argv.includes('--quark-library-only')) { await verifyQuarkPublicSearch(); await verifyQuarkCatalogStatus(); await verifyQuarkReturnState(); await verifyQuarkChronology(); await verifyQuarkIndexWait(); await verifyQuarkScopeExpansion(); await verifyQuarkMotionComics(); }
@@ -4811,23 +4947,29 @@ try {
   assert.equal(await page.locator('#browse-results .media-card').count(), 2);
   assert.match(await page.locator('#browse-results').textContent(), /剧情片/);
   assert.match(await page.locator('#browse-results').textContent(), /正片/);
-  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await nextBrowse(page).click();
   await page.getByRole('button', { name: '播放 晴天笔记', exact: true }).waitFor();
-  assert.equal(await page.locator('#browse-results .media-card').count(), 3, '分页应按片key去重');
+  assert.equal(await page.locator('#browse-results .media-card').count(), 2, '下一页整体替换前页影片');
+  assert.equal(await page.locator('#browse-results').getByRole('button', { name: '播放 详情重试', exact: true }).count(), 0);
   assert.equal(await page.getByLabel('浏览影视源', { exact: true }).locator('option[value="third"]').count(), 0, '尚无成功API结果的源不显示');
   assert.equal(await page.getByLabel('浏览影视源', { exact: true }).locator('option[value="fourth"]').count(), 0);
   await page.evaluate(() => { location.hash = '#home?category=movie&source=third'; });
   await page.getByRole('heading', { name: '本页暂无匹配影片', exact: true }).waitFor();
-  await page.getByRole('button', { name: '加载更多', exact: true }).click();
+  await nextBrowse(page).click();
   await page.getByRole('heading', { name: '这个分类暂时没有影片', exact: true }).waitFor();
   await page.evaluate(() => { location.hash = '#home?category=movie&source=fourth'; });
   await page.getByRole('heading', { name: '分类内容暂时不可用', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('浏览影视源', { exact: true }).inputValue(), 'fourth', '当前故障源仍可切回全部');
   await page.getByLabel('浏览影视源', { exact: true }).selectOption('second');
   await until(() => catalogRequests.some(row => row.kind === 'browse' && row.source === 'second'), '手动选择浏览源');
   await page.getByRole('button', { name: '播放 海风来信', exact: true }).click();
   await until(() => page.locator('video').evaluate(video => video.readyState >= 1).catch(() => false), '卡片自动选择直连播放');
   assert.equal(await page.locator('iframe').count(), 0, '有MP4线路时优先直连而非原始网页');
   await page.locator('nav a[href="#home"]').click();
+  const restoredSource = page.getByLabel('浏览影视源', { exact: true });
+  assert.equal(await restoredSource.inputValue(), 'second', '侧边首页返回时保留选择的影视源');
+  await restoredSource.selectOption('');
+  await page.waitForURL(/#home\?category=movie$/);
   await page.getByRole('button', { name: '动漫', exact: true }).click();
   await page.getByRole('button', { name: '播放 动画旅人', exact: true }).waitFor();
   assert.equal(await page.locator('#browse-results .media-card').count(), 1);
@@ -4901,6 +5043,7 @@ try {
   console.log('PASS HLS故障→签名代理→其他源，按集名换序并保留进度');
 
   await page.locator('nav a[href="#home"]').click();
+  await page.getByRole('button', { name: '电影', exact: true }).click();
   await page.locator('#browse-results').getByRole('button', { name: '播放 详情重试', exact: true }).click();
   await until(() => page.locator('video').evaluate(video => video.readyState >= 1 && video.currentSrc.includes('bad-detail-second')).catch(() => false), '详情失败自动尝试其他源');
   await page.locator('video').evaluate(video => video.pause());
@@ -4957,7 +5100,7 @@ try {
   await page.getByRole('button', { name: '电视剧', exact: true }).click();
   await page.locator('#browse-results').getByRole('button', { name: '播放 慢响应', exact: true }).click();
   await page.locator('nav a[href="#home"]').click();
-  await page.locator('#browse-results').getByRole('button', { name: '播放 海风来信', exact: true }).waitFor();
+  await page.locator('#browse-results').getByRole('button', { name: '播放 慢响应', exact: true }).waitFor();
   await page.waitForTimeout(500);
   assert.equal(await page.locator('video').count(), 0, '旧详情请求不能接管新的首页');
   assert.equal(await page.locator('#page-title').textContent(), '首页');
@@ -5085,13 +5228,14 @@ try {
   console.log('PASS 隐藏三级取消进行中的详情、清分类缓存、403显示设置同步');
 
   await page.locator('nav a[href="#home"]').click();
-  await page.getByRole('button', { name: '综艺·栏目', exact: true }).click();
+  await page.getByRole('button', { name: '综艺', exact: true }).click();
   await page.locator('#browse-results').getByRole('button', { name: '播放 周末栏目样例', exact: true }).click();
   await until(() => page.locator('video').evaluate(video => video.readyState >= 1 && video.currentSrc.includes('variety-first')).catch(() => false), '综艺栏目点播');
   await page.getByRole('link', { name: '在豆瓣查找 ↗', exact: true }).waitFor();
   assert.match(await page.locator('.film-ratings').textContent(), /暂无豆瓣评分/);
   assert.equal(new URL(await page.getByRole('link', { name: '在豆瓣查找 ↗', exact: true }).getAttribute('href')).hostname, 'search.douban.com');
   await page.locator('nav a[href="#home"]').click();
+  await page.getByRole('button', { name: '电影', exact: true }).click();
   assert.match(await page.locator('#browse-results .rating-badge').first().textContent(), /豆瓣 7.7/);
   holdMovieRatings = true;
   await page.locator('#browse-results').getByRole('button', { name: '播放 海风来信', exact: true }).click();
@@ -5286,7 +5430,7 @@ try {
   await page.evaluate(() => { window.scrollTo(0, 0); document.activeElement?.blur(); });
   await page.screenshot({ path: join(output, 'desktop-enhanced-player.png'), fullPage: true });
   await page.locator('nav a[href="#home"]').click();
-  await page.locator('#browse-results').getByRole('button', { name: '播放 海风来信', exact: true }).waitFor();
+  await page.locator('#browse-results').getByRole('button', { name: '播放 播放器样例', exact: true }).waitFor();
   const stoppedReads = danmakuRequests.length; await page.clock.fastForward(20000); assert.equal(danmakuRequests.length, stoppedReads, '离开播放器取消同步');
   await mobile.page.locator('nav a[href="#history"]').click();
   await mobile.page.locator('nav a[href="#home"]').click();
@@ -5527,33 +5671,34 @@ try {
   facetScenario = true;
   const facetsContext = await context({ width: 1440, height: 1000 }, true, false, '#home?category=movie&genre=%E5%96%9C%E5%89%A7'); const fp = facetsContext.page;
   await fp.getByRole('button', { name: '播放 喜剧春日样例', exact: true }).waitFor();
-  assert.equal(await fp.getByLabel('影片类型', { exact: true }).inputValue(), '喜剧');
-  assert.ok(await fp.getByLabel('上映年份', { exact: true }).locator('option[value="1960"]').count(), '可以主动选择早期影片年份');
-  await fp.getByLabel('影片排序', { exact: true }).selectOption('release');
+  assert.equal(await filterTag(homeFilter(fp, '影片类型'), '喜剧').getAttribute('aria-pressed'), 'true');
+  await chooseHomeFilter(fp, '影片排序', '最新');
   await fp.locator('.filter-note').waitFor();
   const facetTitles = () => fp.locator('#browse-results .card-title').allTextContents();
   await until(async () => (await facetTitles()).join('|') === '喜剧春日样例|喜剧老片样例|喜剧日期未知样例', '首批按真实上映日期排序，未知日期末尾');
-  await fp.getByRole('button', { name: '加载更多', exact: true }).click();
-  await until(async () => (await facetTitles()).join('|') === '喜剧新片样例|喜剧春日样例|喜剧老片样例|喜剧日期未知样例', '第二页合并后重新按日期排序');
-  await fp.getByLabel('上映年份', { exact: true }).selectOption('2025');
+  await nextBrowse(fp).click();
+  await until(async () => (await facetTitles()).join('|') === '喜剧新片样例', '第二页只显示本页匹配影片');
+  await chooseHomeFilter(fp, '上映年份', '2025');
   await until(async () => (await facetTitles()).join('|') === '喜剧春日样例', '更改年份重置分页');
   assert.equal(new URLSearchParams(new URL(fp.url()).hash.split('?')[1]).get('year'), '2025');
   for (const category of ['电视剧', '动漫']) {
     await fp.getByRole('button', { name: category, exact: true }).click();
     await fp.getByRole('button', { name: '播放 喜剧春日样例', exact: true }).waitFor();
-    assert.equal(await fp.getByLabel('影片类型', { exact: true }).inputValue(), '喜剧'); assert.equal(await fp.getByLabel('上映年份', { exact: true }).inputValue(), '2025'); assert.equal(await fp.getByLabel('影片排序', { exact: true }).inputValue(), 'release');
+    for (const [label, selected] of [['影片类型', '喜剧'], ['上映年份', '2025'], ['影片排序', '最新']]) {
+      assert.equal(await filterTag(homeFilter(fp, label), selected).getAttribute('aria-pressed'), 'true', '跨分类保留' + label);
+    }
   }
   await fp.getByLabel('浏览影视源', { exact: true }).selectOption('second');
   await until(() => fp.locator('#browse-results .card-meta').first().textContent().then(text => text.includes('1 个来源')), '换影视源保留筛选且缩至指定来源');
   assert.equal(catalogRequests.at(-1).page, 1); assert.equal(catalogRequests.at(-1).genre, '喜剧'); assert.equal(catalogRequests.at(-1).year, '2025'); assert.equal(catalogRequests.at(-1).sort, 'release');
-  await fp.getByLabel('上映年份', { exact: true }).selectOption(''); await fp.getByLabel('影片排序', { exact: true }).selectOption('year');
+  await chooseHomeFilter(fp, '上映年份', '全部年份'); await chooseHomeFilter(fp, '影片排序', '年份');
   await until(async () => (await facetTitles()).join('|') === '喜剧日期未知样例|喜剧春日样例|喜剧老片样例', '按年份降序且不依赖完整上映日期');
   for (const [genre, title] of [['惊悚', '惊悚旧片样例'], ['恐怖', '恐怖旧片样例']]) {
-    await fp.getByLabel('影片类型', { exact: true }).selectOption(genre);
+    await chooseHomeFilter(fp, '影片类型', genre);
     await until(async () => (await facetTitles()).join('|') === title, `${genre}类型筛选`);
-    assert.equal(await fp.getByRole('button', { name: '加载更多', exact: true }).isVisible(), false);
+    assert.ok(!await nextBrowse(fp).isVisible() || await nextBrowse(fp).isDisabled(), '没有更多影片时不能翻到下一页');
   }
-  await fp.getByLabel('影片类型', { exact: true }).selectOption('喜剧'); await fp.getByLabel('上映年份', { exact: true }).selectOption('1960');
+  await chooseHomeFilter(fp, '影片类型', '喜剧'); await chooseHomeFilter(fp, '上映年份', '1960');
   await fp.getByRole('button', { name: '电影', exact: true }).click(); await fp.getByRole('button', { name: '播放 喜剧老片样例', exact: true }).waitFor();
   await fp.screenshot({ path: join(output, 'desktop-catalog-filters.png'), fullPage: true });
   await fp.setViewportSize({ width: 390, height: 844 }); assert.ok(await fp.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, '手机筛选布局无横向溢出'); await fp.screenshot({ path: join(output, 'mobile-catalog-filters.png'), fullPage: true });
@@ -5566,10 +5711,10 @@ try {
   facetProgress = { reads: 0, complete: false };
   const progressiveFacets = await context({ width: 1440, height: 1000 }, true, false, '#home?category=movie&genre=%E5%96%9C%E5%89%A7&sort=release'); const pfp = progressiveFacets.page;
   await pfp.clock.install(); await pfp.getByRole('button', { name: '播放 喜剧春日样例', exact: true }).waitFor(); await pfp.locator('.resource-progress').waitFor();
-  await pfp.getByLabel('影片类型', { exact: true }).evaluate(input => { window.__genreOptions = [...input.options]; });
+  await homeFilter(pfp, '影片类型').evaluate(group => { window.__genreOptions = [...group.querySelectorAll('button')]; });
   facetProgress.complete = true; await pfp.clock.fastForward(1000); await pfp.getByRole('button', { name: '播放 喜剧新片样例', exact: true }).waitFor();
   assert.deepEqual(await pfp.locator('#browse-results .card-title').allTextContents(), ['喜剧新片样例', '喜剧春日样例', '喜剧日期未知样例'], '渐进后到的新片插入最前，重复组去重');
-  assert.equal(await pfp.getByLabel('影片类型', { exact: true }).evaluate(input => [...input.options].every((option, index) => option === window.__genreOptions[index])), true, '相同facets不重建正在使用的下拉选项');
+  assert.equal(await homeFilter(pfp, '影片类型').evaluate(group => window.__genreOptions.every((option, i) => option === group.querySelectorAll('button')[i])), true, '相同facets不重建正在使用的类型标签');
   await pfp.locator('.media-card').filter({ hasText: '喜剧日期未知样例' }).getByText('上映日期未知', { exact: true }).waitFor();
   assert.equal(await pfp.locator('.resource-progress').count(), 0);
   await progressiveFacets.value.close(); facetProgress = null; facetScenario = false;
@@ -5705,7 +5850,7 @@ try {
   console.log('PASS 卫视/地方/央视入口、manifest/bitstream可信质量标记、HD名称不冒充质量、最高质量raw选线和故障720p备用、派生URL及Hls起始层、手机桌面');
   await verifyLibraryInteractions();
   await verifyBitstreamInitialLevel();
-  await verifyProgressiveMetadata();
+  await verifyHomePagination();
   await verifyAdSkipping();
   await verifyQuarantineStatus();
   await verifyQuarkAutomaticTransfer();
