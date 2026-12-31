@@ -77,6 +77,7 @@ function tvAim(element) {
 }
 function tvFocusRoute(final = false) {
   if (!tvMode || tvQuarkPicker || tvNumberEdit || $('#app-view').hidden) return;
+  if (liveRemote && !document.fullscreenElement && document.activeElement?.matches('nav a[href="#live"]') && liveRemote.focusList()) return;
   const controls = tvControls(content), saved = tvFocusHistory.get(location.hash);
   if (!controls.length && !final) return;
   let target = saved && controls.find(element => tvFocusKey(element) === saved.key);
@@ -252,7 +253,10 @@ function moveTvFocus(key, current) {
   const step = key === 'ArrowDown' || key === 'ArrowRight' ? 1 : -1;
   const nav = $('nav a.active') || $('nav a');
   if (current.matches('.sidebar nav a')) {
-    if (key === 'ArrowRight') tvFocusRoute(true);
+    if (key === 'ArrowRight') {
+      if (current.hash === '#live' && !liveRemote) current.click();
+      else tvFocusRoute(true);
+    }
     else if (!horizontal) {
       const links = tvControls(current.closest('nav'));
       tvAim(links[links.indexOf(current) + step]);
@@ -1031,11 +1035,10 @@ function sortBrowseGroups(groups, sort) {
 
 function categoryTabs(category, selectedSource = '', filters = {}) {
   const tabs = node('div', undefined, 'category-tabs'); tabs.setAttribute('aria-label', '影视分类');
-  const categories = { ...quarkCategories, live: '电视直播', ...(config.showAdult === true ? { adult: '三级' } : {}) };
+  const categories = { ...quarkCategories, ...(config.showAdult === true ? { adult: '三级' } : {}) };
   for (const [id, name] of Object.entries(categories)) {
     const tab = button(name, () => {
-      if (id === 'live') { rememberHome(tab, 'live'); goto('live'); }
-      else goto('home', browseParams(id, selectedSource, filters));
+      goto('home', browseParams(id, selectedSource, filters));
     }, `button${id === category ? ' selected' : ''}`);
     tab.setAttribute('aria-pressed', String(id === category)); tabs.append(tab);
   }
@@ -2326,34 +2329,67 @@ async function switchSource(oldDetail, candidate, flow = { tried: new Set(), qua
   }
 }
 
+const galaPattern = /跨年|春晚|春节(?:联欢)?晚会|元宵(?:节)?晚会|新年音乐会|迎新晚会|中秋晚会|元旦晚会|春节联欢|除夕晚会|新春晚会|春節聯歡|元宵晚會|跨越新年|new year.s? eve/i;
+const galaMainChannels = /^(?:CCTV[-\s]?(?:1|3|4|8|13|15)(?!\d)|央视(?:综合|综艺|中文国际|音乐))/i;
+
+function isGala(channel) {
+  return galaPattern.test(channel.name) || galaPattern.test(channel.group) ||
+    channel.streams.some(stream => stream.status === 'ok' && galaPattern.test(stream.name));
+}
+
+function galaChannels(channels) {
+  const special = [], candidates = [], seen = new Set();
+  for (const channel of channels) {
+    if (seen.has(channel.id)) continue;
+    seen.add(channel.id);
+    if (isGala(channel)) special.push(channel);
+    else if (galaMainChannels.test(channel.name) || channel.category === '卫视' || /卫视$/.test(channel.name)) candidates.push(channel);
+  }
+  const height = channel => liveQuality(channel.streams[preferredLiveLine(channel)])?.height || 0;
+  special.sort((a, b) => height(b) - height(a));
+  candidates.sort((a, b) => Number(galaMainChannels.test(b.name)) - Number(galaMainChannels.test(a.name)) || height(b) - height(a));
+  return special.concat(candidates);
+}
+
+function galaLabel(channel) {
+  return isGala(channel) ? '晚会专线' : '常规频道 · 节目以实际播出为准';
+}
+
 async function renderLive(params, stamp) {
-  const page = section('电视直播', '选择频道，即刻播放', homePage?.returnFrom === 'live' ? button('返回首页列表', returnHome, 'button subtle') : undefined);
-  const controls = node('div', undefined, 'browse-controls'); controls.append(categoryTabs('live'));
+  const page = section('电视直播');
+  page.classList.add('live-page');
+  const controls = node('div', undefined, 'browse-controls');
   const refresh = button('刷新频道', () => void loadChannels(true), 'button small'); controls.append(refresh); page.append(controls);
-  const feedback = node('div'); page.append(feedback);
+  const feedback = node('div', undefined, 'live-feedback'); page.append(feedback);
   const layout = node('div', undefined, 'watch-layout live-layout');
-  const watch = node('div');
+  const watch = node('div', undefined, 'live-watch');
   const host = node('div', undefined, 'player-host'); host.id = 'player-host';
-  host.append(empty('选择一个频道', '支持在播放时手动切换频道线路。'));
+  host.append(empty('选择频道开始播放', tvMode ? '上下选台，按确定播放。播放时按右键切换线路或进入全屏。' : '选择频道后可以切换线路，或单独重新检测本台。'));
   const lines = node('div', undefined, 'source-row'); lines.id = 'live-lines'; watch.append(host, lines);
-  const panel = node('aside', undefined, 'episode-panel channel-panel'); panel.append(node('h3', '频道'));
-  const categoryChoices = ['', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
+  const panel = node('aside', undefined, 'episode-panel channel-panel');
+  const heading = node('h3', '频道'); panel.append(heading);
+  const categoryChoices = ['', '晚会直播', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
   let liveCategory = categoryChoices.includes(params.get('category')) ? params.get('category') : '';
   const categories = node('div', undefined, 'live-category-tabs'); categories.setAttribute('aria-label', '直播频道分类');
   for (const category of categoryChoices) {
     const tab = button(category || '全部', () => {
       liveCategory = category; group.value = ''; updateCategories(); drawChannels();
       const query = new URLSearchParams(location.hash.split('?')[1] || ''); if (category) query.set('category', category); else query.delete('category');
-      history.replaceState(null, '', `#live${query.size ? `?${query}` : ''}`);
+      history.replaceState(null, '', `#live${query.toString() ? `?${query}` : ''}`);
     }, 'button small'); tab.dataset.category = category; categories.append(tab);
   }
   function updateCategories() { for (const tab of categories.children) { const selected = tab.dataset.category === liveCategory; tab.classList.toggle('selected', selected); tab.setAttribute('aria-pressed', String(selected)); } }
   updateCategories();
   const group = node('select'); group.setAttribute('aria-label', '频道分组');
   const list = node('div', undefined, 'channel-list'); list.setAttribute('aria-label', '可播放直播频道'); panel.append(categories, group, list); layout.append(watch, panel); page.append(layout); content.replaceChildren(page);
+  let firstList = true;
   let channels = [], loadingVersion = 0;
   let renderedCards = '', restoredChannel = false;
-  const visibleChannels = () => channels.filter(item => item.streams.some(stream => stream.status === 'ok') && (!group.value || item.group === group.value) && (!liveCategory || item.category === liveCategory || liveCategory === '央视' && /^CCTV\s*\d/i.test(item.name)));
+  const visibleChannels = () => {
+    const available = channels.filter(item => item.streams.some(stream => stream.status === 'ok') && (!group.value || item.group === group.value));
+    if (liveCategory === '晚会直播') return galaChannels(available);
+    return available.filter(item => !liveCategory || item.category === liveCategory || liveCategory === '央视' && /^CCTV[-\s]*\d/i.test(item.name));
+  };
   const numbers = new Map();
   const selectCategory = value => {
     categories.querySelectorAll('button').forEach(item => { if (item.dataset.category === value) item.click(); });
@@ -2382,14 +2418,21 @@ async function renderLive(params, stamp) {
   }
   function drawChannels() {
     const visible = visibleChannels();
-    const signature = JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveQualityLabel(item.streams[preferredLiveLine(item)])]));
+    heading.textContent = '频道 · ' + visible.length;
+    const signature = liveCategory + JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveCategory === '晚会直播' && isGala(item), liveQualityLabel(item.streams[preferredLiveLine(item)])]));
     if (signature === renderedCards && list.childElementCount) return;
     renderedCards = signature;
     const focused = document.activeElement?.closest('.channel-card')?.dataset.channel;
+    const focusIndex = focused ? [...list.querySelectorAll('.channel-card')].indexOf(document.activeElement) : -1;
     const scrollTop = list.scrollTop;
     const existing = new Map([...list.querySelectorAll('.channel-card')].map(item => [item.dataset.channel, item]));
     const ordered = [];
+    let lastSection;
     for (const channel of visible) {
+      if (liveCategory === '晚会直播' && lastSection !== galaLabel(channel)) {
+        lastSection = galaLabel(channel);
+        ordered.push(node('div', lastSection, 'live-gala-label'));
+      }
       const selectedChannel = player?.live && player.channel.id === channel.id;
       const appearance = JSON.stringify([channel.name, channel.group, channel.logo]);
       let item = existing.get(channel.id);
@@ -2414,7 +2457,17 @@ async function renderLive(params, stamp) {
     const retained = new Set(ordered); for (const item of [...list.children]) if (!retained.has(item)) item.remove();
     if (!list.childElementCount) list.append(node('p', liveCategory ? `“${liveCategory}”暂无已验证可播放频道，后台会继续探测。` : '没有可用频道。', 'muted'));
     list.scrollTop = scrollTop;
-    if (focused) [...list.querySelectorAll('.channel-card')].find(item => item.dataset.channel === focused)?.focus({ preventScroll: true });
+    if (focused) {
+      const cards = ordered.filter(item => item.dataset.channel);
+      const target = cards.find(item => item.dataset.channel === focused) || cards[Math.min(focusIndex, cards.length - 1)];
+      if (target) target.focus({ preventScroll: true });
+      else if (tvMode) tvAim($('.selected', categories));
+    }
+    if (firstList && ordered.length) {
+      firstList = false;
+      if (tvMode && !player && (document.activeElement === refresh || document.activeElement === document.body ||
+          document.activeElement === $('nav a[href="#live"]') || tvRoutePending)) tvAim($('.channel-card', list));
+    }
   }
   group.addEventListener('change', drawChannels);
   async function loadChannels(force = false) {
@@ -2497,7 +2550,50 @@ async function renderLive(params, stamp) {
 
 function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, categoryChoices, getCategory, selectCategory, retry }) {
   let menu, toast, hideTimer, messageTimer, numberTimer, digits = '';
+  let listFocus;
   const frame = () => player?.liveFrame;
+  const liveAnchor = () => $('nav a[href="#live"]');
+  function focusList() {
+    const cards = [...document.querySelectorAll('.channel-list .channel-card')];
+    const card = cards.find(item => item.dataset.channel === listFocus) || $('.channel-card.selected') || cards[0];
+    if (!card) return false;
+    tvAim(card);
+    return true;
+  }
+  function moveInList(key, target) {
+    const down = key === 'ArrowDown', up = key === 'ArrowUp', left = key === 'ArrowLeft';
+    const group = $('.channel-panel select'), category = $('.live-category-tabs .selected');
+    const refresh = $('.live-page .browse-controls button');
+    const active = player?.video || frame();
+    if (target.matches('.channel-card')) {
+      listFocus = target.dataset.channel;
+      const adjacent = up ? target.previousElementSibling : target.nextElementSibling;
+      const next = adjacent?.matches('.live-gala-label') ? (up ? adjacent.previousElementSibling : adjacent.nextElementSibling) : adjacent;
+      if (left) tvAim(liveAnchor());
+      else if (up) tvAim(next || group);
+      else if (down) tvAim(next);
+      else if (active) tvAim(active);
+      else target.click();
+    } else if (target.closest('.live-category-tabs')) {
+      const tabs = [...target.parentElement.children], index = tabs.indexOf(target);
+      const columns = tabs.filter(item => item.offsetTop === tabs[0].offsetTop).length;
+      if (up) tvAim(tabs[index - columns] || refresh);
+      else if (down) tvAim(tabs[index + columns] || group);
+      else tvAim(tabs[index + (left ? -1 : 1)] || (left ? liveAnchor() : active || group));
+    } else if (target === group) {
+      if (up) tvAim(category);
+      else if (down) { if (!focusList()) tvAim(category); }
+      else tvAim(left ? liveAnchor() : active || category);
+    } else if (target === refresh) {
+      tvAim(left ? liveAnchor() : up ? $('#logout') : category);
+    } else if (target.closest('#live-lines')) {
+      const items = tvControls($('#live-lines'));
+      if (up) tvAim(active);
+      else if (left && items[0] === target) focusList();
+      else if (!down) tvAim(items[items.indexOf(target) + (left ? -1 : 1)]);
+    } else return false;
+    return true;
+  }
   const focusPicture = () => (player?.video || frame())?.focus({ preventScroll: true });
   function close(focus = true) {
     clearTimeout(hideTimer);
@@ -2545,7 +2641,12 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         add(value || '全部频道', () => { selectCategory(value); open('channels'); }, getCategory() === value);
       }
     } else if (kind === 'channels') {
+      let lastSection;
       for (const channel of visibleChannels()) {
+        if (getCategory() === '晚会直播' && lastSection !== galaLabel(channel)) {
+          lastSection = galaLabel(channel);
+          list.append(node('div', lastSection, 'live-gala-label'));
+        }
         add(numbers.get(channel.id) + '　' + channel.name, () => tune(channel.id), current.channel.id === channel.id);
       }
       if (!list.childElementCount) add('暂无频道，选择其他分类', () => open('categories'));
@@ -2565,7 +2666,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     menu.addEventListener('pointermove', armMenu);
     menu.addEventListener('focusin', armMenu);
     frame().append(menu);
-    tvAim($('.selected', list) || list.firstElementChild);
+    tvAim($('.selected', list) || $('button', list));
     armMenu();
   }
   function confirmNumber() {
@@ -2587,9 +2688,11 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
   function keydown(event) {
     const { key, target } = event;
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing ||
-        !(target instanceof Element) || target.matches('input,textarea,select') || target.isContentEditable) return false;
+        !(target instanceof Element) || target.matches('input,textarea') || target.isContentEditable) return false;
     const confirm = ['Enter', 'Select', ' '].includes(key);
     const consume = () => { event.preventDefault(); event.stopPropagation(); return true; };
+    if (!menu && /^Arrow/.test(key) && target.closest('.live-page') && !document.fullscreenElement && moveInList(key, target)) return consume();
+    if (target.matches('select')) return false;
     if (['Escape', 'BrowserBack', 'GoBack', 'Backspace'].includes(key) && back()) return consume();
     if (/^\d$/.test(key)) {
       if (!event.repeat) {
@@ -2609,7 +2712,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         const mode = menu.dataset.kind;
         open(key === 'ArrowLeft' ? (mode === 'lines' ? 'channels' : 'categories') : (mode === 'categories' ? 'channels' : 'lines'));
       } else {
-        const items = $('.live-menu-list', menu).children;
+        const items = menu.querySelectorAll('.live-menu-list button');
         const index = Array.prototype.indexOf.call(items, target);
         tvAim(items[(index + (key === 'ArrowUp' ? -1 : 1) + items.length) % items.length]);
       }
@@ -2631,7 +2734,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     }
     return false;
   }
-  return { open, message, back, keydown, clear, retry };
+  return { open, message, back, keydown, clear, retry, focusList, getCategory };
 }
 
 function liveQuality(stream) {
@@ -2662,9 +2765,13 @@ function hlsInitialLevel(levels, quality) {
 
 function preferredLiveLine(channel, tried = new Set()) {
   const allowed = index => Number.isInteger(index) && channel.streams[index]?.status === 'ok' && !tried.has(index);
-  if (allowed(channel.preferredLine)) return channel.preferredLine;
+  const gala = liveRemote?.getCategory() === '晚会直播' && isGala(channel);
+  if (!gala && allowed(channel.preferredLine)) return channel.preferredLine;
   const choices = channel.streams.map((stream, index) => ({ index, quality: liveQuality(stream) })).filter(value => allowed(value.index));
-  const penalty = item => channel.streams[item.index].metrics?.unstable ? 1 : 0;
+  const penalty = item => {
+    const stream = channel.streams[item.index];
+    return (gala && !galaPattern.test(stream.name) ? 2 : 0) + (stream.metrics?.unstable ? 1 : 0);
+  };
   choices.sort((first, second) => penalty(first) - penalty(second) || (second.quality?.width * second.quality?.height || 0) - (first.quality?.width * first.quality?.height || 0) || (second.quality?.bandwidth || 0) - (first.quality?.bandwidth || 0));
   return choices[0]?.index ?? -1;
 }
@@ -5409,7 +5516,7 @@ async function renderRoute() {
       if (categoryCount.textContent !== label) categoryCount.textContent = label;
     });
   }
-  document.querySelectorAll('nav a').forEach(link => { const active = link.dataset.view === (selectedView === 'live' ? 'home' : selectedView === 'quark-detail' ? 'quark' : selectedView); link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); });
+  document.querySelectorAll('nav a').forEach(link => { const active = link.dataset.view === (selectedView === 'quark-detail' ? 'quark' : selectedView); link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); });
   content.setAttribute('aria-busy', 'true');
   content.replaceChildren(node('div', '正在加载…', 'loading'));
   try {
@@ -5589,6 +5696,18 @@ $('#login-form').addEventListener('submit', async event => {
 $('#logout').addEventListener('click', async () => {
   try { await stopPlayer(); await api('/api/auth/logout', { method: 'POST', body: {} }); library = { favorites: [], history: [] }; showLogin(); }
   catch (error) { notify(error.message, true); }
+});
+$('nav a[href="#live"]').addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  if (liveRemote && location.hash.split('?')[0] === '#live') {
+    event.preventDefault();
+    if (tvMode) liveRemote.focusList();
+    return;
+  }
+  if (homePage?.page.isConnected) {
+    const origin = homePage.page.querySelector('.category-tabs .selected') || homePage.page.querySelector('button');
+    if (origin) rememberHome(origin, 'live');
+  }
 });
 $('nav a[href="#home"]').addEventListener('click', event => {
   if (homePage?.returnFrom && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {

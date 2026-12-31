@@ -174,16 +174,94 @@ html[data-tv="true"] .sidebar nav a:focus span { color:inherit; }
 @supports not (aspect-ratio:1/1) {
   html[data-tv="true"] .poster-link { height:0; padding-top:150%; }
   html[data-tv="true"] .detail-poster { height:158px; }
-  html[data-tv="true"] .channel-cover { height:0; padding-top:68.75%; }
   html[data-tv="true"] .player-surface { height:0; padding-top:56.25%; }
-  html[data-tv="true"] .poster-link img,html[data-tv="true"] .channel-cover img,
+  html[data-tv="true"] .poster-link img,
   html[data-tv="true"] .player-surface video,html[data-tv="true"] .player-surface iframe {
     position:absolute; top:0; left:0;
   }
-  html[data-tv="true"] .poster-fallback,html[data-tv="true"] .channel-fallback,
+  html[data-tv="true"] .poster-fallback,
   html[data-tv="true"] .danmaku-overlay { top:0; right:0; bottom:0; left:0; }
   html[data-tv="true"] .player-placeholder { position:absolute; top:50%; transform:translateY(-50%); }
   html[data-tv="true"] .player-frame:fullscreen > .player-surface { height:100%; padding:0; }
   html[data-tv="true"] .player-frame:-webkit-full-screen { width:100%; height:100%; background:#000; }
   html[data-tv="true"] .player-frame:-webkit-full-screen > .player-surface { width:100%; height:100%; padding:0; border:0; border-radius:0; }
+}
+
+/* Keep all seven navigation targets visible on 720p TV WebViews. */
+@media(max-height:780px) {
+  html[data-tv="true"] .sidebar { padding-top:2.8vh; padding-bottom:2.8vh; }
+  html[data-tv="true"] .sidebar .brand { margin-bottom:3vh; }
+  html[data-tv="true"] .sidebar nav { gap:7px; }
+  html[data-tv="true"] .sidebar nav a { min-height:50px; font-size:19px; }
+  html[data-tv="true"] .tv-key-help { padding-top:14px; font-size:16px; }
+}
+
+/* The TV top bar occupies 9vh (110px on older WebViews) plus its margin.
+   Keep the remaining two panes fixed in place while the list scrolls. */
+html[data-tv="true"] .live-page {
+  height:calc(95vh - 110px); height:calc(95vh - clamp(76px,9vh,112px));
+  grid-template-rows:auto minmax(0,1fr); grid-gap:12px; margin:0;
+}
+html[data-tv="true"] .live-page > .browse-controls .button { min-height:42px; padding:4px 16px; font-size:var(--tv-text); }
+html[data-tv="true"] .live-feedback .failure-list,html[data-tv="true"] .live-feedback .empty-state p { display:none; }
+html[data-tv="true"] .live-feedback > p { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin:0; }
+html[data-tv="true"] .live-feedback .empty-state { display:flex; align-items:center; padding:0; border:none; }
+html[data-tv="true"] .live-feedback .empty-state h3 { margin:0 12px 0 0; font-size:var(--tv-text); }
+html[data-tv="true"] .live-feedback .empty-state .button { margin:0; }
+html[data-tv="true"] .live-page .live-layout {
+  grid-template-columns:25vw minmax(0,1fr); grid-template-columns:clamp(296px,25vw,456px) minmax(0,1fr);
+  grid-template-rows:minmax(0,1fr); grid-gap:1.55vw; align-self:stretch; align-items:stretch; min-height:0;
+}
+html[data-tv="true"] .live-page .channel-panel {
+  grid-row:1; grid-column:1; align-self:stretch; height:auto; min-height:0; max-height:none; padding:1vw;
+}
+html[data-tv="true"] .channel-panel h3 { font-size:var(--tv-text); line-height:1.25; margin:0 0 1.2vh; }
+html[data-tv="true"] .live-category-tabs { grid-gap:.86vh; margin-bottom:1.3vh; }
+html[data-tv="true"] .live-category-tabs .button.small {
+  min-height:5vh; padding:4px 0; font-size:16px; font-size:clamp(16px,1.14vw,24px); line-height:1.3;
+}
+html[data-tv="true"] .channel-list .live-gala-label { font-size:15px; font-size:clamp(14px,1.05vw,22px); }
+html[data-tv="true"] .live-menu-list .live-gala-label { font-size:18px; }
+html[data-tv="true"] .channel-panel select { min-height:5.8vh; padding:4px 8px; margin-bottom:1vh; font-size:var(--tv-text); }
+html[data-tv="true"] .channel-panel .channel-list {
+  grid-template-columns:minmax(0,1fr); grid-gap:1vh; flex:1 1 0; max-height:none; padding:6px; margin:0 -6px -6px;
+}
+html[data-tv="true"] .channel-card { min-height:7.6vh; padding:5px .6vw; }
+html[data-tv="true"] .channel-cover { flex-basis:3.75vw; height:5vh; background:#111c2a; }
+html[data-tv="true"] .channel-cover img,html[data-tv="true"] .channel-cover .channel-fallback { display:none; }
+html[data-tv="true"] .channel-cover .live-number {
+  position:static; padding:0; background:transparent; color:#d5e0f0; font-size:17px; font-size:clamp(16px,1.15vw,24px); font-weight:600;
+}
+html[data-tv="true"] .channel-caption { padding-left:.75vw; padding-right:4.85vw; }
+html[data-tv="true"] .channel-caption strong { font-size:19px; font-size:clamp(18px,1.34vw,30px); }
+html[data-tv="true"] .channel-caption small { display:none; }
+html[data-tv="true"] .channel-badge { font-size:14px; font-size:clamp(13px,1vw,21px); right:.6vw; }
+html[data-tv="true"] .live-page .channel-card:focus,html[data-tv="true"] .live-page .live-category-tabs .button:focus,
+html[data-tv="true"] .live-page .browse-controls .button:focus,html[data-tv="true"] .live-page #live-lines .button:focus,
+html[data-tv="true"] .live-page .player-host > .player-toolbar .button:focus {
+  color:#071617; background:var(--accent); border-color:var(--accent); outline:3px solid white; outline-offset:0; box-shadow:none;
+}
+html[data-tv="true"] .live-page .channel-card.selected:focus { box-shadow:inset 4px 0 #113c3a; }
+html[data-tv="true"] .live-watch { grid-column:2; grid-row:1; display:flex; flex-direction:column; min-height:0; }
+html[data-tv="true"] .live-watch .player-host { display:flex; flex-direction:column; flex:1 1 0; min-height:0; }
+html[data-tv="true"] .live-watch .live-frame,html[data-tv="true"] .live-watch .player-host > .empty-state {
+  flex:1 1 0; min-height:0; aspect-ratio:auto; border-radius:10px;
+}
+html[data-tv="true"] .live-watch .live-frame > .player-surface {
+  position:absolute; top:0; left:0; width:100%; height:100%; padding:0; aspect-ratio:auto;
+}
+html[data-tv="true"] .live-watch .live-frame > .loading { height:100%; padding:0; }
+html[data-tv="true"] .live-watch .player-host > .player-note { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:0; }
+html[data-tv="true"] .live-watch .player-host > .player-note:empty { display:none; }
+html[data-tv="true"] .live-watch .player-host > .player-toolbar,html[data-tv="true"] .live-watch #live-lines {
+  flex:none; flex-wrap:nowrap; overflow-x:auto; padding:7px 5px; margin:0 -5px; scroll-padding:6px; scrollbar-width:none;
+}
+html[data-tv="true"] .live-watch .player-host > .player-toolbar::-webkit-scrollbar,html[data-tv="true"] #live-lines::-webkit-scrollbar { display:none; }
+html[data-tv="true"] .live-watch .player-host > .player-toolbar > *,html[data-tv="true"] .live-watch #live-lines > * { flex:none; white-space:nowrap; }
+html[data-tv="true"] .live-watch .player-host > .player-toolbar .button,html[data-tv="true"] .live-watch #live-lines .button {
+  min-height:5.8vh; padding:4px .9vw; font-size:var(--tv-text);
+}
+html[data-tv="true"] .live-watch #live-lines .meta { font-size:var(--tv-text); }
+@supports not (width:clamp(1px,2vw,3px)) {
+  html[data-tv="true"] .live-watch .player-host > .player-toolbar > *,html[data-tv="true"] .live-watch #live-lines > * { margin:0 10px 0 0; }
 }
