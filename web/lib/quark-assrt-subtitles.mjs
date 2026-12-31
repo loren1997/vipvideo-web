@@ -160,7 +160,7 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     } };
   }
 
-  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false } = {}) {
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false, refresh = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9]{32}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -174,7 +174,7 @@ export function createAssrtSubtitleLookup({ request = networkRequest, now = Date
     const lookup = { titles, years, series, season, episode, release, duration, localTitle: names.some(name => /\p{Script=Han}/u.test(name)) };
     const cacheKey = JSON.stringify([createHash('sha256').update(key).digest('hex'), names, [...years], series, season, episode, release.key, duration, includeCandidates, preferCompatible]);
     const stored = cache.get(cacheKey);
-    if (stored && stored.until > now()) return structuredClone(stored.result);
+    if (stored && stored.until > now() && (!refresh || stored.result.status === 'found')) return structuredClone(stored.result);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
     const timeout = AbortSignal.timeout(10000), requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     active++;

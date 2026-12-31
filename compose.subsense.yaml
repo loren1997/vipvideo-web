@@ -1,0 +1,104 @@
+# Optional overlay for compose.yaml. Only web and SubSense share the API network.
+x-subsense-env: &subsense-env
+  REDIS_URL: redis://subsense-redis:6379
+  LOG_LEVEL: warn
+  STATS_ENABLED: "false"
+  L2_TTL_DAYS: "3"
+
+x-subsense: &subsense
+  # nepiraw/stremio-subsense 2.4.3
+  image: nepiraw/stremio-subsense@sha256:f45b4f68052759784ffc8b56fae32be87c3d0c9f96041edbac54238d9318b653
+  restart: unless-stopped
+  init: true
+  volumes:
+    - subsense_data:/app/data
+  read_only: true
+  tmpfs:
+    - /tmp:size=32m,mode=1777
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpu_shares: 128
+  pids_limit: 128
+  depends_on:
+    subsense-redis:
+      condition: service_healthy
+
+services:
+  web:
+    environment:
+      SUBSENSE_ENABLED: "true"
+      QUARK_EXTENDED_SUBTITLES: "true"
+    networks:
+      - default
+      - subsense_access
+
+  subsense:
+    <<: *subsense
+    networks: [subsense_access, subsense_backend]
+    # No provider credentials or encrypted manifests are used. Generate an
+    # ephemeral key inside the API container, never in Compose configuration.
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        SUBSENSE_ENCRYPTION_KEY=$$(node -p 'require("node:crypto").randomBytes(32).toString("hex")')
+        export SUBSENSE_ENCRYPTION_KEY
+        exec node server.js
+    environment:
+      <<: *subsense-env
+      PORT: "3100"
+      HOST: 0.0.0.0
+      SUBSENSE_BASE_URL: http://subsense:3100
+      SUBTITLE_SOURCES: yify,tvsubtitles,animetosho,opensubtitles
+      WEB_CONCURRENCY: "1"
+      NODE_OPTIONS: --max-old-space-size=192
+      PROXY_CACHE_MAX_BYTES: "16777216"
+    cpus: 0.5
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3100/health',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  subsense-worker:
+    <<: *subsense
+    networks: [subsense_backend]
+    command: ["node", "worker.js"]
+    environment:
+      <<: *subsense-env
+      NODE_OPTIONS: --max-old-space-size=96
+    cpus: 0.25
+    mem_limit: 192m
+    healthcheck:
+      disable: true
+
+  subsense-redis:
+    # redis 7.2-alpine. The API and maintenance worker share the SQLite volume.
+    image: redis@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+    restart: unless-stopped
+    networks: [subsense_backend]
+    command: ["redis-server", "--maxmemory", "32mb", "--maxmemory-policy", "volatile-lru", "--save", "", "--appendonly", "no"]
+    user: "999:999"
+    read_only: true
+    tmpfs:
+      - /data:size=8m,uid=999,gid=999,mode=0700
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.25
+    mem_limit: 96m
+    pids_limit: 32
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+networks:
+  subsense_access: {}
+  subsense_backend:
+    internal: true
+
+volumes:
+  subsense_data:

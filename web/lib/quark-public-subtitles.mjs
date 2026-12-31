@@ -97,21 +97,22 @@ export function createPublicSubtitleLookup({ request = requestPublicSubtitle, no
     catch { return { status: 'unavailable' }; }
     finally { active--; }
   } });
-  return async function lookup(info, { signal, includeCandidates = false, preferCompatible = false } = {}) {
+  const titleList = info => [...new Set([info.catalogTitle, ...(Array.isArray(info.catalogAliases) ? info.catalogAliases.slice(0, 6) : [])]
+    .map(text).filter(name => name.length <= 160 && subtitleTitleKey(name)))];
+  async function lookup(info, { signal, includeCandidates = false, preferCompatible = false, refresh = false } = {}) {
     if (!info || active >= 2 || signal?.aborted) return { status: 'unavailable' };
     const type = info.series ? 'series' : 'movie';
     const season = info.series ? Number(info.season) : 0, episode = info.series ? Number(info.episode) : 0;
     if (info.series && (!Number.isInteger(season) || season < 1 || season > 99 || !Number.isInteger(episode) || episode < 1 || episode > 999)) return { status: 'ambiguous' };
     const position = episodeForSeason(info.releaseName, season);
     if (position === null || position && (position.season !== season || position.episode !== episode)) return { status: 'ambiguous' };
-    const titles = [...new Set([info.catalogTitle, ...(Array.isArray(info.catalogAliases) ? info.catalogAliases.slice(0, 6) : [])]
-      .map(text).filter(name => name.length <= 160 && subtitleTitleKey(name)))];
+    const titles = titleList(info);
     const timeout = AbortSignal.timeout(10500);
     const guard = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const cacheKey = JSON.stringify([info.imdbId, type, season, episode, titles, info.year, info.years, releaseOf(info.releaseName).key, preferCompatible]);
     const cached = cache.get(cacheKey);
     const result = (found, files) => ({ ...found, ...(includeCandidates && files.length ? { candidates: files.map(choice) } : {}) });
-    if (cached?.until > now()) return result(cached.found, cached.files);
+    if (cached?.until > now() && (!refresh || cached.found.status === 'found')) return result(cached.found, cached.files);
     active++;
     try {
       const id = await resolve(info, type, titles, guard);
@@ -138,5 +139,8 @@ export function createPublicSubtitleLookup({ request = requestPublicSubtitle, no
       return result(found, others);
     } catch { return { status: 'unavailable' }; }
     finally { active--; }
-  };
+  }
+  // A second Stremio service can reuse the same strict catalogue identity check.
+  lookup.resolveId = (info, signal) => resolve(info, info.series ? 'series' : 'movie', titleList(info), signal);
+  return lookup;
 }

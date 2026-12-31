@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { createOnlineSubtitleLookup } from '../lib/quark-online-subtitles.mjs';
+import { createOnlineSubtitleLookup, decodeSubtitle } from '../lib/quark-online-subtitles.mjs';
 
 const KEY = 'test-subdl-key';
+
+test('Chinese must occur in timed dialogue, including in a bilingual cue, not just headers or credits', () => {
+  const cue = line => '1\n00:00:01,000 --> 00:00:03,000\n' + line + '\n\n';
+  for (const value of ['这是简体', '這是繁體', 'Hello\n你好', 'これは日本語です\n这是中文翻译']) {
+    assert.equal(decodeSubtitle(Buffer.from(cue(value)), 'srt'), cue(value));
+  }
+  for (const text of ['中文片名\n' + cue('English only'), cue('今日は良い天気ですね'), cue('漢字입니다'),
+    cue('字幕组') + cue('Hello.').repeat(10), cue('<i title="中文">Hello</i>')]) {
+    assert.throws(() => decodeSubtitle(Buffer.from(text), 'srt'));
+  }
+  const ass = '[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.00,0:00:02.00,中文,';
+  assert.throws(() => decodeSubtitle(Buffer.from(ass + 'English only'), 'ass'));
+  assert.ok(decodeSubtitle(Buffer.from(ass + 'Hello\\N你好'), 'ass'));
+});
 const START = Date.UTC(2026, 11, 4);
 const SRT = '1\n00:00:01,000 --> 00:00:03,000\n中文字幕\n';
 const TITLE = { name: 'Dune', original_name: 'Dune', type: 'movie', tmdb_id: 438631, imdb_id: 'tt1160419', year: 2021 };

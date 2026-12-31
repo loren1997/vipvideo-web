@@ -126,7 +126,7 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     } };
   }
 
-  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false } = {}) {
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false, refresh = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -148,7 +148,7 @@ export function createOpenSubtitlesLookup({ request = networkRequest, now = Date
     // URLs, while replaying the automatic result doesn't spend another credit.
     const deliver = ({ result, choices }) => ({ ...structuredClone(result),
       ...(includeCandidates && choices?.length ? { candidates: choices.map(candidate) } : {}) });
-    if (cached?.until > now()) return deliver(cached);
+    if (cached?.until > now() && (!refresh || cached.result.status === 'found')) return deliver(cached);
     if (active || blockedUntil > now() || quotaUntil > now()) return { status: 'unavailable' };
 
     const requests = Object.entries(ids).map(([field, id]) => ({ field, params: { [series ? 'parent_' + field : field]: id } }));

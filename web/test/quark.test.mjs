@@ -76,7 +76,7 @@ test('saved inventory finds a registered 21.4 GiB film when its catalogue title 
 test('subtitle coverage uses explicit evidence on active ready editions without requests or writes', async t => {
   const { service, options, state, metadata, connect, save } = await fixture(t); await connect();
   const film = { ...detail, source: 'quark-library', id: '12345', type: 'movie' };
-  state.source.push(sourceSubtitle('chinese', '影片.2026.zh-Hans.forced.srt'), sourceSubtitle('english', '影片.2026.eng.srt'));
+  state.source.push(sourceSubtitle('chinese', '影片.2026.zh-Hans.srt'), sourceSubtitle('english', '影片.2026.eng.srt'));
   const saved = await save(film);
   assert.equal(saved.status, 'ready');
   assert.deepEqual(service.subtitleCoverage(), new Map([['12345', 'zh']]));
@@ -546,6 +546,116 @@ test('matched Chinese sidecars do not use online lookup quota when auto download
   assert.equal(files[0].subtitles[0].available, true);
   await service.stop();
   assert.equal(calls, 0);
+});
+
+test('forced-only Chinese still schedules full subtitles and foreground users share the pending lookup with isolated choices', { timeout: 5000 }, async t => {
+  const movie = { ...detail, source: 'quark-library', id: '1234567', type: 'movie' };
+  const owner = '4'.repeat(64), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0;
+  const links = [{ label: '中文字幕', sourceUrl: 'https://zimuku.org/detail/1234.html' }];
+  const { service, state, connect, save } = await fixture(t, {
+    extendedSubtitles: { chinese: async (info, access) => {
+      calls++; entered.resolve(access.includeCandidates); await release.promise;
+      return { status: 'ambiguous', links, candidates: [{ language: 'zh', label: '中文', load: async () =>
+        ({ status: 'found', subtitle: { name: '中文.srt', type: 'srt', content: SRT.replace('中文字幕', 'English only') } }) }] };
+    } },
+  });
+  await connect({ autoDownloadSubtitles: true });
+  state.source.push(sourceSubtitle('chinese', '影片.2026.zh-Hans.forced.srt'));
+  const { assetId } = await save(movie);
+  assert.equal(service.subtitleCoverage().has(movie.id), false);
+  assert.equal(await entered.promise, true);
+  const playing = service.onlineSubtitle(assetId, { owner });
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  const result = await playing;
+  assert.equal(calls, 1);
+  assert.deepEqual(result.links, links);
+  const candidate = result.candidates[0];
+  assert.equal((await service.chooseOnlineSubtitle(assetId, candidate.id, { owner: '5'.repeat(64) })).status, 'expired');
+  assert.equal((await service.chooseOnlineSubtitle(assetId, candidate.id, { owner })).status, 'unavailable');
+});
+
+test('enhanced subtitle search validates exact Quark ranges, favours fingerprints and caches only the selected Chinese text', async t => {
+  const owner = '4'.repeat(64), movie = { ...detail, source: 'quark-library', id: '1234567', type: 'movie' };
+  const hit = name => ({ status: 'found', subtitle: { name, type: 'srt', content: SRT } });
+  const automatic = hit('射手.srt'), ranges = [], calls = [];
+  const { service, state, metadata, connect, save } = await fixture(t, {
+    subtitleMetadata: async () => ({ ...movie, imdbId: 'tt1234567', englishTitle: 'Demo' }),
+    rangeRequest: async (url, options) => {
+      ranges.push({ url, options });
+      return Object.assign(textReply('test'), { statusCode: 206, headers: { 'content-range': 'bytes 0-3/' + state.source[0].size } });
+    },
+    extendedSubtitles: {
+      fingerprint: async (info, { readRange }) => {
+        calls.push('fingerprint');
+        const parts = await Promise.all([readRange(0, 3), readRange(0, 3)]);
+        if (parts.every(bytes => bytes.toString() === 'test')) return automatic;
+      },
+      chinese: async ({ title, aliases }, access) => {
+        calls.push([title, aliases.includes('Demo'), access.apiKey, access.readRange]);
+        return { status: 'missing' };
+      },
+      subsense: async ({ imdbId }) => {
+        calls.push(imdbId);
+        return { ...hit('备用.srt'), selected: { label: '1080p', language: 'zh-Hans', load: async () => hit('备用.srt') } };
+      },
+    },
+  });
+  await connect();
+  const { assetId } = await save(movie);
+  assert.deepEqual(await service.onlineSubtitle(assetId), { status: 'unconfigured' });
+  assert.equal(calls.length, 0);
+  await service.configure({ autoDownloadSubtitles: true });
+  const result = await service.onlineSubtitle(assetId, { owner });
+  assert.deepEqual(result.subtitle, automatic.subtitle);
+  assert.deepEqual(calls, ['fingerprint', [movie.title, true, undefined, undefined], 'tt1234567']);
+  assert.equal(ranges.length, 2);
+  assert.equal(state.calls.filter(call => call.path === '/file/download').length, 1);
+  assert.equal(ranges[0].options.headers.range, 'bytes=0-3');
+  assert.equal(ranges[0].options.followRedirects, false);
+  assert.deepEqual((await service.settings()).subtitleServices.map(item => item.state), ['found', 'missing', 'found']);
+  const candidate = result.candidates[0];
+  assert.equal(candidate.provider, 'subsense');
+  assert.equal((await service.chooseOnlineSubtitle(assetId, candidate.id, { owner: '0'.repeat(64) })).status, 'expired');
+  assert.equal((await service.chooseOnlineSubtitle(assetId, candidate.id, { owner })).subtitle.name, '备用.srt');
+  const cached = await service.onlineSubtitle(assetId);
+  assert.equal(cached.cached, true);
+  assert.equal(cached.subtitle.name, '备用.srt');
+  assert.ok(!JSON.stringify([...metadata]).includes('中文字幕'));
+  assert.equal(calls.length, 3);
+});
+
+test('invalid or untrusted range sources fail closed and machine translation ranks after existing Chinese providers', async t => {
+  const movie = { ...detail, source: 'quark-library', id: '1234567', type: 'movie' };
+  let mode, requests = 0, downloaded = 0;
+  const { service, state, connect, save } = await fixture(t, {
+    subtitleMetadata: async () => movie,
+    rangeRequest: async () => {
+      requests++;
+      return Object.assign(textReply(mode === 'partial' ? 'bad' : 'test'), {
+        statusCode: mode === 'full' ? 200 : 206, headers: { 'content-range': 'bytes 0-3/' + (state.source[0].size + (mode === 'size' ? 1 : 0)) } });
+    },
+    extendedSubtitles: {
+      fingerprint: async (_, { readRange }) => {
+        await readRange(0, mode === 'limit' ? 102400 : 3);
+        downloaded++;
+      },
+      chinese: async () => ({ status: 'found', possibleMachineTranslation: true, subtitle: { name: '机翻.srt', type: 'srt', content: SRT } }),
+    },
+    publicSubtitleLookup: async () => mode === 'external' ? { status: 'missing' }
+      : { status: 'found', subtitle: { name: '匹配.srt', type: 'srt', content: SRT } },
+  });
+  await connect();
+  const { assetId } = await save(movie);
+  await service.configure({ autoDownloadSubtitles: true });
+  for (mode of ['full', 'partial', 'size', 'limit', 'external']) {
+    if (mode === 'external') state.downloadUrl = 'https://foreign.example.com/video';
+    const result = await service.onlineSubtitle(assetId, { refresh: true });
+    assert.equal(result.subtitle?.name, mode === 'external' ? '机翻.srt' : '匹配.srt');
+  }
+  assert.equal(requests, 3);
+  assert.equal(downloaded, 0);
 });
 
 test('verified subtitle choices are bound to the current session, registered asset and expiry', async t => {

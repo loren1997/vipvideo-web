@@ -203,6 +203,10 @@ test('online subtitles accept only a registered asset request and return bounded
   const quark = { onlineSubtitle: async (id, { valid, visible, signal, refresh }) => {
     valid(); visible(id === 'hidden' ? 'adult' : 'movie');
     assert.equal(signal.aborted, false); calls.push(id);
+    if (id === 'manualLinks') return { status: 'ambiguous', candidates: [{ ...alternate, provider: 'subsense' }],
+      links: [{ label: '中文', sourceUrl: 'https://www.subhd.cc/a/ABC123', secret: 'private' },
+        { label: '中文', sourceUrl: 'https://zimuku.org/detail/123.html?next=unsafe' },
+        { label: '中文', sourceUrl: 'https://www.subhd.cc.other.example/a/XYZ' }] };
     if (id === 'cached') return { status: 'found', cached: !refresh, subtitle: { name: '中文.srt', type: 'srt', content } };
     if (id === 'missing') return { status: 'missing', message: 'private upstream detail' };
     if (id === 'public') return { status: 'found', subtitle: { name: 'zh.srt', type: 'srt', content },
@@ -226,6 +230,9 @@ test('online subtitles accept only a registered asset request and return bounded
   assert.deepEqual(await (await call(path, { assetId: 'public' }, cookie)).json(),
     { status: 'found', subtitle: { name: 'zh.srt', type: 'srt', content }, candidates: [alternate] });
   assert.deepEqual(calls, ['asset', 'missing', 'big', 'public']);
+  assert.deepEqual(await (await call(path, { assetId: 'manualLinks' }, cookie)).json(), {
+    status: 'ambiguous', candidates: [{ ...alternate, provider: 'subsense' }], links: [{ label: '中文', sourceUrl: 'https://www.subhd.cc/a/ABC123' }],
+  });
   assert.equal((await (await call(path, { assetId: 'cached' }, cookie)).json()).cached, true);
   assert.equal((await (await call(path, { assetId: 'cached', refresh: true }, cookie)).json()).cached, undefined);
   assert.equal((await call(path, { assetId: 'cached', refresh: 'true' }, cookie)).status, 400);

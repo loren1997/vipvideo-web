@@ -236,6 +236,8 @@ const QUARK_DRIVE_HOSTS = new Set(['drive.quark.cn', 'drive-h.quark.cn']);
 const QUARK_SUBTITLE_HOSTS = new Set([
   'api.subdl.com', 'dl.subdl.com', 'api.assrt.net', 'file0.assrt.net',
   'api.opensubtitles.com', 'www.opensubtitles.com',
+  'www.shooter.cn', 'api-shoulei-ssl.xunlei.com', 'subtitle.v.geilijiasu.com',
+  'www.subhd.cc', 'zimuku.org', 'subtitles.website', 'www.subtitlecat.com',
 ]);
 // Anonymous sources never share the hosts or credentials of the keyed APIs.
 const PUBLIC_SUBTITLE_ACCEPT = new Map([

@@ -42,6 +42,7 @@ export function createSubtitleCache({ store, encrypt, decrypt }) {
       if (raw?.length !== row.bytes) throw new Error('incomplete');
       const subtitle = JSON.parse(await decrypt(JSON.parse(raw), aad(row.key)));
       if (subtitle.type !== row.type || typeof subtitle.name !== 'string' || typeof subtitle.content !== 'string') throw new Error('invalid');
+      decodeSubtitle(Buffer.from(subtitle.content), subtitle.type);
       if (row === find(asset)) return subtitle;
     } catch { remove(row); }
   }

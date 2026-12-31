@@ -25,6 +25,9 @@ import { createOnlineSubtitleLookup } from './lib/quark-online-subtitles.mjs';
 import { createAssrtSubtitleLookup } from './lib/quark-assrt-subtitles.mjs';
 import { createOpenSubtitlesLookup } from './lib/quark-opensubtitles.mjs';
 import { createPublicSubtitleLookup } from './lib/quark-public-subtitles.mjs';
+import { createFingerprintSubtitleLookup } from './lib/quark-fingerprint-subtitles.mjs';
+import { createChineseSubtitleLookup } from './lib/quark-chinese-subtitles.mjs';
+import { createSubSenseLookup } from './lib/quark-subsense.mjs';
 import { createQuarkCatalog, validQuarkTitleId } from './lib/quark-catalog.mjs';
 import { createNetflixCatalog, normalizeExpandedTmdbMovie } from './lib/netflix-catalog.mjs';
 import { createQuarkExpandedStore } from './lib/quark-expanded-store.mjs';
@@ -139,6 +142,12 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const quarkService = quark ?? createQuark({ store, dataDir, searchRequest: searchPool.request, defaultSearchApi: process.env.QUARK_SEARCH_API || '',
     onlineSubtitleLookup: createOnlineSubtitleLookup(), assrtSubtitleLookup: createAssrtSubtitleLookup(), openSubtitlesLookup: createOpenSubtitlesLookup(),
     publicSubtitleLookup: createPublicSubtitleLookup(),
+    extendedSubtitles: {
+      ...(process.env.SUBSENSE_ENABLED === 'true' ? { subsense: createSubSenseLookup() } : {}),
+      ...(process.env.QUARK_EXTENDED_SUBTITLES === 'true' ? {
+        fingerprint: createFingerprintSubtitleLookup(), chinese: createChineseSubtitleLookup(),
+      } : {}),
+    },
     cachedSubtitleMetadata: id => cloudCatalog.cachedTitle?.(id),
     subtitleMetadata: async id => {
       if (id.startsWith('tmdb:') && tmdbCatalog) {
@@ -410,16 +419,21 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
             let candidates = [];
             if (!choosing && ['ambiguous', 'found'].includes(result?.status) && Array.isArray(result.candidates)) {
               candidates = result.candidates.slice(0, 8).filter(row => typeof row?.id === 'string' && /^[a-f0-9]{32}$/.test(row.id)
-                && typeof row.label === 'string' && !!row.label && row.label.length <= 180 && ['assrt', 'subdl', 'opensubtitles', 'stremio'].includes(row.provider)
+                && typeof row.label === 'string' && !!row.label && row.label.length <= 180 && ['assrt', 'subdl', 'opensubtitles', 'stremio', 'subsense', 'chinese', 'fingerprint'].includes(row.provider)
                 && ['zh-Hans', 'zh-Hant', 'zh'].includes(row.language)).map(({ id, label, provider, language }) => ({ id, label, provider, language }));
             }
-            if (!choosing && result?.status === 'ambiguous') return json(res, 200, { status: 'ambiguous', ...(candidates.length ? { candidates } : {}) });
+            const links = !choosing && Array.isArray(result?.links) ? result.links.slice(0, 3)
+              .filter(row => typeof row?.sourceUrl === 'string' && /^https:\/\/(?:www\.subhd\.cc\/a\/[a-zA-Z0-9_-]{1,64}|zimuku\.org\/detail\/\d{1,16}\.html)$/.test(row.sourceUrl)
+                && typeof row.label === 'string' && row.label.trim() && row.label.length <= 180)
+              .map(({ label, sourceUrl }) => ({ label, sourceUrl })) : [];
+            const alternatives = { ...(candidates.length ? { candidates } : {}), ...(links.length ? { links } : {}) };
+            if (!choosing && result?.status === 'ambiguous') return json(res, 200, { status: 'ambiguous', ...alternatives });
             if (choosing && result?.status === 'expired') return json(res, 200, { status: 'expired' });
             if (['unconfigured', 'missing', 'ambiguous', 'unavailable'].includes(result?.status)) return json(res, 200, { status: choosing && result.status !== 'missing' ? 'unavailable' : result.status });
             const { name, type, content } = result?.subtitle || {};
             if (result?.status !== 'found' || typeof name !== 'string' || !['srt', 'vtt', 'ass'].includes(type) || typeof content !== 'string'
               || !content.length || Buffer.byteLength(content) > 2 * 1024 * 1024) return json(res, 200, { status: 'unavailable' });
-            return json(res, 200, { status: 'found', subtitle: { name, type, content }, ...(result.cached === true ? { cached: true } : {}), ...(candidates.length ? { candidates } : {}) });
+            return json(res, 200, { status: 'found', subtitle: { name, type, content }, ...(result.cached === true ? { cached: true } : {}), ...alternatives });
           } catch (error) {
             if (!res.destroyed) throw error;
           } finally { res.removeListener('close', cancel); }

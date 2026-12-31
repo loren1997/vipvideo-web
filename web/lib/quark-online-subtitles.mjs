@@ -100,6 +100,40 @@ function downloadUrl(file, subtitle) {
   } catch { return ''; }
 }
 
+// Inspect spoken lines, not Han characters in names, style declarations or credits.
+// A bilingual cue may have the translation on a separate line.
+export function hasChineseDialogue(content, type) {
+  let dialogues = 0, chinese = 0, fields = 0, events = false, reading = false, matched = false;
+  const finish = () => {
+    if (reading) { dialogues++; if (matched) chinese++; }
+    reading = false; matched = false;
+  };
+  const checkLine = line => {
+    const clean = line.replace(/<[^<>\n]*>|\{[^{}\n]*\}/g, '');
+    if (!/[\p{L}]/u.test(clean)) return;
+    reading = true;
+    if (/\p{Script=Han}/u.test(clean) && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(clean)) matched = true;
+  };
+  let timed = false;
+  for (const line of content.split(/\r\n?|\n/)) {
+    if (type === 'ass') {
+      if (line.startsWith('[')) { events = /^\[Events\]\s*$/i.test(line); fields = 0; }
+      if (!events) continue;
+      if (/^Format:/i.test(line)) fields = /,\s*Text\s*$/i.test(line) ? line.split(',').length : 0;
+      if (!/^Dialogue:/i.test(line) || !fields) continue;
+      const body = line.split(',').slice(fields - 1).join(',');
+      for (const part of body.split(/\\[nN]/)) checkLine(part);
+      finish();
+    } else if (/^\s*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}\s+-->/.test(line)) {
+      finish(); timed = true;
+    } else if (!line.trim()) {
+      finish(); timed = false;
+    } else if (timed) checkLine(line);
+  }
+  finish();
+  return chinese > 0 && chinese * 4 >= dialogues && (dialogues < 3 || chinese > 1);
+}
+
 export function decodeSubtitle(bytes, type, encoding = '') {
   const bom = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' : bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : '';
   let content;
@@ -112,7 +146,7 @@ export function decodeSubtitle(bytes, type, encoding = '') {
   const timed = /^\s*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}[ \t]*-->[ \t]*\d{1,2}:\d{2}(?::\d{2})?[,.]\d{3}/m.test(content);
   const valid = type === 'ass' ? /^\[Events\][ \t]*\r?$/mi.test(content) && /^Dialogue:[^\r\n]*\d{1,2}:\d{2}:\d{2}\.\d{2}/mi.test(content)
     : timed && (type === 'srt' || /^WEBVTT(?:[ \t]|\r?\n)/.test(content));
-  if (!valid || !/\p{Script=Han}/u.test(content)) throw new Error('Invalid Chinese subtitle format');
+  if (!valid || !hasChineseDialogue(content, type)) throw new Error('Invalid Chinese subtitle format');
   return content;
 }
 
@@ -215,7 +249,7 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     } };
   }
 
-  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false } = {}) {
+  return async function lookup(info = {}, { apiKey, signal, includeCandidates = false, preferCompatible = false, refresh = false } = {}) {
     const key = typeof apiKey === 'string' ? apiKey.trim() : '';
     if (!/^[A-Za-z0-9._~-]{1,256}$/.test(key)) return { status: 'unconfigured' };
     if (signal?.aborted) return { status: 'unavailable' };
@@ -234,7 +268,7 @@ export function createOnlineSubtitleLookup({ request = networkRequest, now = Dat
     const stored = cache.get(cacheKey);
     const deliver = ({ result, choices }) => ({ ...structuredClone(result),
       ...(includeCandidates && choices?.length ? { candidates: choices.map(candidate) } : {}) });
-    if (stored && stored.until > now()) return deliver(stored);
+    if (stored && stored.until > now() && (!refresh || stored.result.status === 'found')) return deliver(stored);
     if (active >= 2 || blockedUntil > now()) return { status: 'unavailable' };
     const calls = [];
     const consistent = row => row && String(row.type).toLowerCase() === type &&

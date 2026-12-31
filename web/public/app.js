@@ -2623,6 +2623,17 @@ function clearSubtitleTrack(current) {
   if (current.subtitleBlob) URL.revokeObjectURL(current.subtitleBlob); delete current.subtitleBlob;
 }
 
+// Auto-selection requires Chinese dialogue even for unnamed or mislabeled tracks.
+function hasChineseCues(cues) {
+  let spoken = 0, chinese = 0;
+  for (const { text } of cues) {
+    if (!/[a-zA-Z\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(text)) continue;
+    spoken++;
+    if (text.split('\n').some(line => /[\u3400-\u9fff]/.test(line) && !/[\u3040-\u30ff\uac00-\ud7af]/.test(line))) chinese++;
+  }
+  return chinese > 0 && chinese * 4 >= spoken && (spoken < 3 || chinese > 1);
+}
+
 function applySubtitleTrack(current) {
   clearSubtitleTrack(current);
   const state = current.subtitleState, entry = state?.documents.get(state.selected);
@@ -2647,7 +2658,8 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
   state.bitmapTracks ??= [];
   state.textTracks ??= [];
   if (state.selected.startsWith('bitmap:') && current.bitmapSubtitle === undefined) state.selected = '';
-  const providers = { assrt: 'ASSRT', subdl: 'SubDL', opensubtitles: 'OpenSubtitles', stremio: 'OpenSubtitles（公开）' };
+  const providers = { assrt: 'ASSRT', subdl: 'SubDL', opensubtitles: 'OpenSubtitles', stremio: 'OpenSubtitles（公开）',
+    fingerprint: '原片指纹', chinese: '中文字幕', subsense: 'SubSense' };
   const languages = { 'zh-Hans': '简体', 'zh-Hant': '繁体', zh: '中文' };
   current.subtitleState = state; if (current.quarkState && assetId) current.quarkState.subtitle = state;
   const panel = node(transport ? 'section' : 'details', undefined, 'player-subtitles'); current.subtitlePanel = panel;
@@ -2774,6 +2786,11 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       }
       choices.append(results);
     }
+    if (state.links?.length) {
+      const manual = group('需在字幕网站确认');
+      for (const link of state.links) manual.append(externalLink(link.label + ' ↗', link.sourceUrl, 'button small'));
+      choices.append(manual);
+    }
     const local = state.documents.get('manual');
     if (local) {
       const uploaded = group('本机字幕'); uploaded.append(row('manual', local.name)); choices.append(uploaded);
@@ -2818,6 +2835,8 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       .map(item => [item.id, { id: item.id, label: item.label.trim().slice(0, 240), provider: providers[item.provider], language: languages[item.language] }])).values()] : [];
   const replaceCandidates = result => {
     state.candidates = onlineCandidates(result);
+    state.links = Array.isArray(result.links) ? result.links.slice(0, 3).filter(link => link?.label &&
+      /^https:\/\/(?:www\.subhd\.cc\/a\/[a-zA-Z0-9_-]{1,64}|zimuku\.org\/detail\/\d{1,16}\.html)$/.test(link.sourceUrl)) : [];
     const visibleIds = new Set(state.candidates.map(item => `online:${item.id}`));
     for (const id of state.documents.keys()) if (id.startsWith('online:') && id !== state.selected && !visibleIds.has(id)) state.documents.delete(id);
   };
@@ -2872,6 +2891,11 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
     const valid = () => active() && !controller.signal.aborted && state.documents.get(state.selected) === entry;
     void embeddedSegment(entry.index, need, { signal: controller.signal }).then(part => {
       if (!valid()) return;
+      if (entry.autoChinese && part.cues.length && !hasChineseCues(part.cues)) {
+        entry.failed = need;
+        status.textContent = '此片段未识别到中文，请重新匹配字幕。';
+        return;
+      }
       const start = segmentPosition();
       if (need !== start && need !== start + segmentSeconds) return;
       entry.parts = [...entry.parts, part].filter(item => item.position === start || item.position === start + segmentSeconds);
@@ -2991,6 +3015,8 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
     drawAutomatic(); status.textContent = '正在自动匹配字幕…';
     const apply = (id, entry) => {
       if (!stillMatching()) return false;
+      if (!hasChineseCues(entry.cues)) return false;
+      if (entry.parts) entry.autoChinese = true;
       stopEmbeddedRead();
       state.documents.set(id, entry); state.selected = id;
       draw(); applySubtitleTrack(current); syncEmbedded();
@@ -3037,7 +3063,7 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
           result = await search();
         }
         if (!stillMatching()) return;
-        if (['found', 'ambiguous'].includes(result?.status)) { replaceCandidates(result); draw(); }
+        if (result?.status) { replaceCandidates(result); draw(); }
         if (result?.status === 'found') {
           const entry = onlineDocument(result.subtitle);
           if (apply('online', { ...entry, cached: result.cached })) return;
@@ -3055,7 +3081,8 @@ function mountSubtitles(current, host, assetId = current.quarkAsset, transport) 
       switch (result?.status) {
         case 'unconfigured': state.autoStatus = '可在资源设置配置在线字幕源。'; break;
         case 'missing': state.autoStatus = '未找到匹配的在线字幕。'; break;
-        case 'ambiguous': state.autoStatus = state.candidates.length ? '找到可选的在线字幕，请从「在线字幕」选择。' : '未能确认适配当前视频的在线字幕。'; break;
+        case 'ambiguous': state.autoStatus = state.candidates.length ? '找到可选的在线字幕，请从「在线字幕」选择。'
+          : state.links?.length ? '部分字幕需在原站确认，下载后可添加本机文件。' : '未能确认适配当前视频的在线字幕。'; break;
         default: state.autoStatus = '在线字幕暂时无法读取，可重试自动匹配，或添加本机字幕。';
       }
       status.textContent = state.autoStatus + (previous ? ' 已保留当前字幕。' : '');
@@ -4726,7 +4753,9 @@ function quarkSettingsPanel(stamp) {
     return { field, configured, input, clear, clearLabel };
   });
   panel.append(fields, node('p', '首次连接时，复制夸克官方网页文件列表请求 Request Headers 的 Cookie 完整值，支持 Cookie: 前缀。保存后清空此输入，账号凭证不会回填或包含在配置导出中。', 'muted'));
-  panel.append(subtitleHelp);
+  const subtitleServices = node('div', undefined, 'muted');
+  subtitleServices.hidden = true;
+  panel.append(subtitleServices, subtitleHelp);
   const actions = node('div', undefined, 'settings-actions'); panel.append(actions);
   const cleanupStatus = node('p', undefined, 'muted'); cleanupStatus.setAttribute('aria-live', 'polite'); panel.append(cleanupStatus);
   const settingsInputs = [...Object.values(inputs), retention, dailyTransfers, search, cookie, ...subtitleFields.flatMap(({ input, clear }) => [input, clear])];
@@ -4745,6 +4774,15 @@ function quarkSettingsPanel(stamp) {
     status.textContent = `${next.account?.connected ? `已连接 · ${next.account.label || '夸克账号'}` : '尚未连接夸克账号'}${count !== null ? ` · 管理 ${count} 个文件` : ''} · 最近清理：${formatDate(next.lastCleanup)}${next.lastError ? ` · ${next.lastError}` : ''}`;
     searchStatus.hidden = !next.searchPool; searchStatus.textContent = next.searchPool ? `自动备用搜索接口：可用 ${next.searchPool.healthy} 个 / 待验证 ${next.searchPool.pending} 个 / 暂不可用 ${next.searchPool.suspended} 个` : '';
     const saver = next.searchPool?.cloudSaver;
+    const serviceNames = { fingerprint: '原片指纹（射手、迅雷）', chinese: '中文字幕专项搜索', subsense: 'SubSense' };
+    const serviceStates = { ready: '已配置，尚未查询', found: '已匹配', ambiguous: '需手动选择', unavailable: '暂不可用',
+      missing: '未找到匹配', noMetadata: '缺少影片资料', disabled: '未启用自动下载' };
+    const services = (next.subtitleServices || []).filter(row => Object.hasOwn(serviceNames, row.id));
+    subtitleServices.hidden = !services.length;
+    subtitleServices.replaceChildren(node('h3', '字幕服务 · 最近查询'), ...services.map(row =>
+      node('p', serviceNames[row.id] + ' · ' + (serviceStates[row.state] || '未知'))));
+    if (services.some(row => row.id === 'fingerprint')) subtitleServices.append(node('p',
+      '开启自动下载后，服务器会分段读取少量原片数据，仅向指纹服务发送文件特征。其他字幕源按公开片名、编号和季集匹配。'));
     if (saver) searchStatus.textContent += ' · CloudSaver ' + (saver.state === 'ok' ? '上次查询成功' : saver.state === 'unavailable' ? '暂不可用' : '已配置');
     const dailyBytes = next.maxDailyBytes ?? 3_000_000_000_000;
     limit.textContent = `每日转存上限：${next.maxDailyTransfers ?? 100} 次 / ${dailyBytes >= 1e12 ? `${(dailyBytes / 1e12).toFixed(1)} TB` : fileSize(dailyBytes)}。转存保留源文件画质，不会自动提升分辨率。`;
