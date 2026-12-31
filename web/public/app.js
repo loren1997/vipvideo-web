@@ -15,6 +15,9 @@ function clearHome() {
 }
 let quarkLibraryHash = '#quark';
 let quarkLibraryPage;
+const tabLabels = { home: '返回首页列表', quark: '返回夸克影院', search: '返回搜索结果', favorites: '返回收藏列表', history: '返回观看记录' };
+const tabMemory = new Map();
+let activeTab, lastContentFocus;
 let quarkCatalogWatch;
 const quarkCategories = { movie: '电影', tv: '电视剧', anime: '动漫', variety: '综艺', 'motion-comic': '动态漫 / AI 漫剧' };
 let openingItem = null;
@@ -47,7 +50,51 @@ let verificationActive = 0;
 const verificationQueue = [];
 const resourceSnapshots = new Map();
 const resourceRequests = new Map();
-let liveSnapshot, reloadLiveList, liveRemote;
+let liveSnapshot, livePosition, reloadLiveList, liveRemote;
+const liveDirectoryKey = 'vipvideo-live-directory-v1';
+function clearLiveDirectory() {
+  liveSnapshot = livePosition = undefined;
+  try { sessionStorage.removeItem(liveDirectoryKey); } catch {}
+}
+
+// Use a cache tag so the session never stores the playlist or streaming URLs.
+function liveSourceTag(sources) {
+  let tag = 0;
+  for (let i = 0; i < sources.length; i++) tag = Math.imul(tag, 31) + sources.charCodeAt(i) | 0;
+  return tag;
+}
+
+function loadLiveDirectory(sources) {
+  if (liveSnapshot?.sources === sources) return liveSnapshot.data;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(liveDirectoryKey));
+    if (!saved || saved.tag !== liveSourceTag(sources) || Date.now() - saved.at > 86400000 ||
+        !Array.isArray(saved.channels) || !saved.channels.every(c => typeof c?.id === 'string' && Array.isArray(c.streams) &&
+          c.streams.every(s => typeof s?.id === 'string' && !s.url && !s.playbackUrl))) return;
+    if (Date.now() - saved.at > 6 * 3600000) {
+      for (const channel of saved.channels) for (const stream of channel.streams) stream.status = 'unknown';
+    }
+    return { channels: saved.channels };
+  } catch { return; }
+}
+
+function saveLiveDirectory(sources, data) {
+  const previous = liveSnapshot;
+  liveSnapshot = { sources, data, at: Date.now() };
+  if (previous?.sources === sources && previous.savedAt && Date.now() - previous.savedAt < 5000) {
+    liveSnapshot.savedAt = previous.savedAt;
+    return;
+  }
+  try {
+    const channels = data.channels.map(({ id, name, category, group, preferredLine, streams }) => ({
+      id, name, category, group, preferredLine,
+      streams: streams.map(({ id, name, channelName, group, type, status, quality, metrics }) =>
+        ({ id, name, channelName, group, type, status, quality, metrics })),
+    }));
+    sessionStorage.setItem(liveDirectoryKey, JSON.stringify({ tag: liveSourceTag(sources), at: liveSnapshot.at, channels }));
+    liveSnapshot.savedAt = liveSnapshot.at;
+  } catch { /* The in-memory directory still works when storage is disabled or full. */ }
+}
 let resourceVersion = 0;
 const haquProjector = /\bVIPVideoHaQuK2Pro\b/.test(navigator.userAgent);
 const automaticTv = /VIPVideoWebTV|Android TV|GoogleTV|SMART-TV|SmartTV|HbbTV|NetCast/i.test(navigator.userAgent) || document.documentElement.dataset.tv === 'true';
@@ -90,7 +137,9 @@ function tvFocusRoute(final = false) {
   tvAim(target);
 }
 document.addEventListener('focusin', event => {
-  if (!tvMode || !content.contains(event.target)) return;
+  if (!content.contains(event.target)) return;
+  lastContentFocus = event.target;
+  if (!tvMode) return;
   const controls = tvControls(content); if (!controls.includes(event.target)) return;
   tvFocusHistory.set(location.hash, { key: tvFocusKey(event.target), index: controls.indexOf(event.target) });
   if (tvFocusHistory.size > 24) tvFocusHistory.delete(tvFocusHistory.keys().next().value);
@@ -643,8 +692,8 @@ function leaveAdultScreen() {
 function applyConfig(next) {
   const changed = Boolean(config.showAdult) !== Boolean(next.showAdult);
   const sourcesChanged = JSON.stringify(config.sources) !== JSON.stringify(next.sources);
-  if (sourcesChanged || changed) { clearHome(); resourceVersion++; sourceSuccess.clear(); playabilityCache.clear(); resourceSnapshots.clear(); }
-  if (JSON.stringify(config.liveSources) !== JSON.stringify(next.liveSources)) liveSnapshot = null;
+  if (sourcesChanged || changed) { clearTabMemory(); resourceVersion++; sourceSuccess.clear(); playabilityCache.clear(); resourceSnapshots.clear(); }
+  if ((liveSnapshot || livePosition) && JSON.stringify(config.liveSources) !== JSON.stringify(next.liveSources)) clearLiveDirectory();
   const adultScreen = detail?.category === 'adult' || detailTarget?.category === 'adult' || openingItem?.category === 'adult' || location.hash.startsWith('#home?') && new URLSearchParams(location.hash.split('?')[1]).get('category') === 'adult';
   config = next;
   if (changed) {
@@ -661,31 +710,63 @@ function acceptImport(next) {
   applyConfig(accepted);
 }
 
-function rememberHome(opener, view) {
-  if (homePage?.page.isConnected && homePage.page.contains(opener)) {
-    homePage.returnFrom = view;
-    homePage.focus = opener;
-    homePage.offset = opener.getBoundingClientRect().top;
-    homePage.scroll = [window.scrollX, window.scrollY];
+function clearTabMemory() {
+  clearHome();
+  quarkLibraryPage = undefined;
+  quarkLibraryHash = '#quark';
+  tabMemory.clear();
+  tvFocusHistory.clear();
+  activeTab = lastContentFocus = undefined;
+}
+
+// Keep one list and its last detail per navigation entry, in this login only.
+// Never keep a player, playback URL or pending transfer in a tab snapshot.
+function rememberTab() {
+  if (!activeTab || !content.children.length || content.firstElementChild.matches('.loading')) return;
+  const entry = activeTab.detail || activeTab.list;
+  const focus = content.contains(lastContentFocus) ? lastContentFocus : null;
+  entry.scroll = [window.scrollX, window.scrollY];
+  entry.key = focus && tvFocusKey(focus);
+  entry.offset = focus?.getBoundingClientRect().top;
+  if (activeTab.detail) {
+    entry.episode = detail?.selectedEpisode;
+    entry.expanded = [...content.querySelectorAll('.detail-summary details')].map(item => item.open);
+  } else {
+    entry.input = $('input[type="search"]', content)?.value;
+    const cache = activeTab.name === 'home' ? homePage : activeTab.name === 'quark' ? quarkLibraryPage : null;
+    if (cache?.page.isConnected) cache.focus = focus;
   }
 }
 
-function returnHome() {
-  if (homePage?.returnFrom && history.length > 1) history.back();
-  else goto('home');
+function restoreTab(entry, element) {
+  if (!entry?.scroll) return;
+  const input = $('input[type="search"]', content);
+  if (input && entry.input !== undefined) input.value = entry.input;
+  content.querySelectorAll('.detail-summary details').forEach((item, index) => { item.open = Boolean(entry.expanded?.[index]); });
+  const focus = element?.isConnected ? element : entry.key && tvControls(content).find(item => tvFocusKey(item) === entry.key);
+  if (focus) {
+    focus.focus({ preventScroll: true });
+    tvRoutePending = false;
+  }
+  window.scrollTo(...entry.scroll);
+  if (focus && Number.isFinite(entry.offset)) window.scrollBy(0, focus.getBoundingClientRect().top - entry.offset);
+}
+
+function returnToList() {
+  location.hash = activeTab?.list.hash ?? (location.hash.startsWith('#quark-detail') ? quarkLibraryHash : '#home');
+}
+
+function openTabDetail(view, params) {
+  const hash = `#${view}?${new URLSearchParams(params)}`;
+  history.pushState({ tab: activeTab?.name, list: activeTab?.list.hash }, '', hash);
+  void renderRoute(true);
 }
 
 function openItem(item, resume = false, opener = document.activeElement) {
   if (!visibleItem(item)) { leaveAdultScreen(); return; }
-  rememberHome(opener, item.source === 'quark-library' ? 'quark-detail' : item.key?.startsWith('link:') ? 'link' : 'detail');
+  if (opener && content.contains(opener)) lastContentFocus = opener;
   if (item.source === 'quark-library') {
-    if (quarkLibraryPage?.hash === location.hash && content.contains(quarkLibraryPage.page) && quarkLibraryPage.page.contains(opener)) {
-      quarkLibraryPage.returnFrom = String(item.id);
-      quarkLibraryPage.focus = opener;
-      quarkLibraryPage.scroll = [window.scrollX, window.scrollY];
-      quarkLibraryPage.focusOffset = opener.getBoundingClientRect().top;
-    }
-    goto('quark-detail', { id: item.id });
+    openTabDetail('quark-detail', { id: item.id });
   }
   else if (item.key?.startsWith('link:')) goto('link', { url: item.url || item.key.slice(5), resume: resume ? '1' : '0' });
   else {
@@ -705,7 +786,7 @@ function openItem(item, resume = false, opener = document.activeElement) {
       openingItem.key = current.key || item.key;
       openingItem.candidates = candidates;
     }
-    goto('detail', { source: openingItem.source, id: openingItem.id });
+    openTabDetail('detail', { source: openingItem.source, id: openingItem.id });
   }
 }
 
@@ -1480,12 +1561,12 @@ async function renderQuarkLibrary(params, stamp) {
   }
   quarkLibraryPage = {
     hash, page, resourceVersion, updateBackToTop, resize,
+    loaded: () => pages.length > 0,
     restore(nextStamp) {
       stamp = nextStamp;
       loading = false;
       content.replaceChildren(page);
       resize(this.focus, true);
-      if (this.focus?.isConnected) this.scroll[1] = window.scrollY + this.focus.getBoundingClientRect().top - this.focusOffset;
       updatePager();
       updateBackToTop();
     }
@@ -1643,6 +1724,7 @@ function renderLibrary(kind) {
   const count = $('h2 small', page), search = node('div', undefined, 'library-search'), input = node('input');
   count.setAttribute('aria-live', 'polite');
   input.type = 'search'; input.placeholder = '按片名、年份或来源筛选'; input.autocomplete = 'off';
+  input.value = activeTab?.list.input || '';
   input.setAttribute('aria-label', history ? '筛选观看记录' : '筛选我的收藏');
   const reset = button('重置筛选', () => { input.value = ''; filter(); input.focus(); }, 'button subtle');
   search.append(input, reset); page.classList.add('library-page'); $('.section-heading', page).append(search);
@@ -2108,7 +2190,7 @@ function reportPlayback(current, status) {
   void api('/api/playability/report', { method: 'POST', body: { ...playbackSelection(current.detail, current.line, current.episode), status } }).catch(error => console.warn('影片线路结果未同步', error.message));
 }
 
-async function openDetail(source, id, stamp) {
+async function openDetail(source, id, stamp, restoring = false) {
   if (source === 'quark-library') { goto('quark-detail', { id }); return; }
   content.replaceChildren(node('div', '正在读取影片与播放线路…', 'loading'));
   const request = ++playVersion;
@@ -2136,6 +2218,7 @@ async function openDetail(source, id, stamp) {
   detail.selectedLine = selected?.line || 0;
   renderDetail(data, findCandidates(data));
   void loadCandidates(data, stamp);
+  if (restoring) return;
   if (selected) void startEpisode(data, selected.line, selected.episode, saved?.position || 0, flow);
   else {
     const note = node('p', saved ? '未匹配到保存的剧集，请选择播放线路和剧集。' : '这个来源没有可播放剧集。', 'player-note');
@@ -2147,20 +2230,21 @@ async function openDetail(source, id, stamp) {
   }
 }
 
-async function openQuarkDetail(id, stamp) {
+async function openQuarkDetail(id, stamp, restoring = false) {
   const data = await api(`/api/quark/library/detail?${new URLSearchParams({ id })}`); if (stamp !== routeVersion) return;
   const saved = library.history.find(record => record.source === 'quark-library' && String(record.id) === String(data.id));
-  detail = data; data.selectedLine = 0; data.selectedEpisode = Number.isInteger(saved?.episode) && data.lines[0]?.episodes[saved.episode] ? saved.episode : 0; renderDetail(data, []);
+  const episode = restoring ? activeTab?.detail?.episode ?? saved?.episode : saved?.episode;
+  detail = data; data.selectedLine = 0; data.selectedEpisode = Number.isInteger(episode) && data.lines[0]?.episodes[episode] ? episode : 0; renderDetail(data, []);
   const state = { resources: [], files: [], version: 0 };
-  if (/^[a-f0-9]{32}$/.test(saved?.quarkAsset || '')) state.ready = { assetId: saved.quarkAsset, name: saved.episodeName || '已转存文件', position: saved.position || 0, duration: saved.duration || 0, status: 'ready', saved: true, resume: true };
-  mountQuarkStub(data, state, data.selectedEpisode);
+  if (data.selectedEpisode === (saved?.episode ?? 0) && /^[a-f0-9]{32}$/.test(saved?.quarkAsset || '')) state.ready = { assetId: saved.quarkAsset, name: saved.episodeName || '已转存文件', position: saved.position || 0, duration: saved.duration || 0, status: 'ready', saved: true, resume: true };
+  mountQuarkStub(data, state, data.selectedEpisode, !restoring);
 }
 
-function mountQuarkStub(data, state = { resources: [], files: [], version: 0 }, episode = 0) {
+function mountQuarkStub(data, state = { resources: [], files: [], version: 0 }, episode = 0, automatic = true) {
   const request = ++playVersion; void stopPlayer(false);
   const host = $('#player-host'), note = node('p', '匹配当前影片或剧集后自动转存并整理名称；匹配不明确时请选择视频文件，准备完成后点击夸克播放。', 'player-note'); host.replaceChildren(note);
   data.selectedEpisode = episode; const select = $('[aria-label="夸克当前集数"]'); if (select) select.value = String(episode);
-  player = { detail: data, line: 0, episode, episodeName: data.lines[0]?.episodes[episode]?.name || '选择文件', position: 0, started: false, catalog: true, quarkOnly: true, mode: 'direct', flow: { tried: new Set() }, stamp: routeVersion, request, quarkState: state, note };
+  player = { detail: data, line: 0, episode, episodeName: data.lines[0]?.episodes[episode]?.name || '选择文件', position: 0, started: false, catalog: true, quarkOnly: true, mode: 'direct', flow: { tried: new Set(), quarkAutomatic: automatic }, stamp: routeVersion, request, quarkState: state, note };
   mountQuark(player);
 }
 
@@ -2186,8 +2270,8 @@ function renderDetail(data, candidates) {
   start.disabled = !data.lines.some(line => line.episodes.length);
   const favorite = button('', () => void toggleFavorite(data, favorite)); updateFavoriteButton(data, favorite);
   if (data.source !== 'quark-library') actions.append(start);
-  if (homePage?.returnFrom) actions.append(button('返回首页列表', returnHome, 'button subtle'));
-  else if (data.source === 'quark-library') actions.append(button('返回夸克影院', () => { location.hash = quarkLibraryHash; }, 'button subtle'));
+  if (activeTab) actions.append(button(tabLabels[activeTab.name], returnToList, 'button subtle'));
+  else if (data.source === 'quark-library') actions.append(button('返回夸克影院', returnToList, 'button subtle'));
   actions.append(favorite); info.append(actions); summary.append(info);
   if (data.source === 'quark-library') {
     if (data.lines[0]?.episodes.length > 1) {
@@ -2320,7 +2404,8 @@ async function switchSource(oldDetail, candidate, flow = { tried: new Set(), qua
     const selected = selectionFor(data, reference);
     data.selectedLine = selected?.line || 0;
     detail = data; renderDetail(data, findCandidates(oldDetail));
-    history.replaceState(null, '', `#detail?${new URLSearchParams({ source: data.source, id: data.id })}`);
+    history.replaceState(history.state, '', `#detail?${new URLSearchParams({ source: data.source, id: data.id })}`);
+    if (activeTab?.detail) activeTab.detail.hash = location.hash;
     if (selected) void startEpisode(data, selected.line, selected.episode, position, flow);
     else { $('#player-host').replaceChildren(empty('请重新选集', '这个来源没有对应剧集，请手动选择播放线路和剧集。')); notify('这个来源没有对应剧集，请重新选集。'); }
   } catch (error) {
@@ -2383,11 +2468,12 @@ async function renderLive(params, stamp) {
   const panel = node('aside', undefined, 'episode-panel channel-panel');
   const heading = node('h3', '频道'); panel.append(heading);
   const categoryChoices = ['', '晚会直播', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
-  let liveCategory = categoryChoices.includes(params.get('category')) ? params.get('category') : '';
+  const previous = (!params.has('category') || params.get('category') === livePosition?.category) && !params.has('id') ? livePosition : null;
+  let liveCategory = categoryChoices.includes(params.get('category')) ? params.get('category') : previous?.category || '';
   const categories = node('div', undefined, 'live-category-tabs'); categories.setAttribute('aria-label', '直播频道分类');
   for (const category of categoryChoices) {
     const tab = button(category || '全部', () => {
-      liveCategory = category; group.value = ''; updateCategories(); drawChannels();
+      liveCategory = category; group.value = ''; lastCard = undefined; updateCategories(); drawChannels();
       const query = new URLSearchParams(location.hash.split('?')[1] || ''); if (category) query.set('category', category); else query.delete('category');
       history.replaceState(null, '', `#live${query.toString() ? `?${query}` : ''}`);
     }, 'button small'); tab.dataset.category = category; categories.append(tab);
@@ -2398,10 +2484,18 @@ async function renderLive(params, stamp) {
   const list = node('div', undefined, 'channel-list'); list.setAttribute('aria-label', '可播放直播频道'); panel.append(categories, group, list); layout.append(watch, panel); page.append(layout); content.replaceChildren(page);
   let firstList = true;
   let channels = [], loadingVersion = 0;
+  let lastCard, directorySources, retryTimer;
+  list.addEventListener('focusin', event => { lastCard = event.target.closest('.channel-card')?.dataset.channel; });
+  const remember = () => {
+    clearTimeout(retryTimer);
+    if (list.isConnected && channels.length) livePosition = { category: liveCategory, group: group.value, scroll: list.scrollTop, focus: lastCard };
+  };
   let renderedCards = '', restoredChannel = false;
+  const rank = item => item.streams.some(s => s.status === 'ok') ? 0 : item.streams.some(s => s.status === 'unknown') ? 1 : 2;
+  const badgeLabel = item => liveQualityLabel(item.streams[preferredLiveLine(item)]) || ['可播放', '待检测', '重试'][rank(item)];
   const visibleChannels = () => {
-    const available = channels.filter(item => item.streams.some(stream => stream.status === 'ok') && (!group.value || item.group === group.value));
-    if (liveCategory === '晚会直播') return galaChannels(available);
+    const available = channels.filter(item => !group.value || item.group === group.value);
+    if (liveCategory === '晚会直播') return galaChannels(available.filter(item => rank(item) === 0));
     return available.filter(item => !liveCategory || item.category === liveCategory || liveCategory === '央视' && /^CCTV[-\s]*\d/i.test(item.name));
   };
   const numbers = new Map();
@@ -2409,19 +2503,18 @@ async function renderLive(params, stamp) {
     categories.querySelectorAll('button').forEach(item => { if (item.dataset.category === value) item.click(); });
   };
   liveRemote = createLiveRemote({ stamp, host, getChannels: () => channels, visibleChannels, numbers,
-    categoryChoices, getCategory: () => liveCategory, selectCategory, retry: probeChannel });
+    categoryChoices, getCategory: () => liveCategory, selectCategory, retry: probeChannel, remember });
   let probingId;
   async function probeChannel(id) {
     if (probingId || stamp !== routeVersion) return;
     probingId = id;
-    const active = player;
+    const active = player, sources = JSON.stringify(config.liveSources);
     liveRemote.message('正在重新检测本台线路…', 35000);
     try {
-      const result = await api('/api/live/probe', { method: 'POST', body: { id }, timeoutMs: 60000 });
-      if (stamp !== routeVersion) return;
+      const result = await api('/api/live/probe?catalog=1', { method: 'POST', body: { id }, timeoutMs: 60000 });
+      if (stamp !== routeVersion || sources !== JSON.stringify(config.liveSources)) return;
       const channel = result.channels.find(item => item.id === id);
-      liveSnapshot = { sources: JSON.stringify(config.liveSources), at: Date.now(), data: result };
-      void loadChannels();
+      void loadChannels(false, result);
       if (active !== player) return;
       const line = channel ? preferredLiveLine(channel) : -1;
       if (line >= 0) void startLiveChannel(channel, line, stamp);
@@ -2433,7 +2526,7 @@ async function renderLive(params, stamp) {
   function drawChannels() {
     const visible = visibleChannels();
     heading.textContent = '频道 · ' + visible.length;
-    const signature = liveCategory + JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveCategory === '晚会直播' && galaKind(item), liveQualityLabel(item.streams[preferredLiveLine(item)])]));
+    const signature = liveCategory + JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveCategory === '晚会直播' && galaKind(item), badgeLabel(item)]));
     if (signature === renderedCards && list.childElementCount) return;
     renderedCards = signature;
     const focused = document.activeElement?.closest('.channel-card')?.dataset.channel;
@@ -2451,7 +2544,14 @@ async function renderLive(params, stamp) {
       const appearance = JSON.stringify([channel.name, channel.group, channel.logo]);
       let item = existing.get(channel.id);
       if (!item || item.dataset.appearance !== appearance) {
-      item = button('', () => { const latest = channels.find(value => value.id === channel.id); if (latest) { restoredChannel = true; void startLiveChannel(latest, preferredLiveLine(latest), stamp); } }, 'channel-card channel-button'); item.dataset.channel = channel.id; item.dataset.appearance = appearance;
+      item = button('', () => {
+        const latest = channels.find(value => value.id === channel.id);
+        if (!latest) return;
+        restoredChannel = true;
+        const line = preferredLiveLine(latest);
+        if (line < 0) void probeChannel(latest.id);
+        else void startLiveChannel(latest, line, stamp);
+      }, 'channel-card channel-button'); item.dataset.channel = channel.id; item.dataset.appearance = appearance;
       const cover = node('span', undefined, 'channel-cover');
       const fallback = node('span', undefined, 'channel-fallback'); fallback.append(node('small', 'TV'), node('span', channel.name)); cover.append(fallback);
       const logo = httpUrl(channel.logo);
@@ -2464,7 +2564,9 @@ async function renderLive(params, stamp) {
       const caption = node('span', undefined, 'channel-caption'); caption.append(node('strong', channel.name), node('small', channel.group || '电视直播')); item.append(cover, caption);
       item.setAttribute('aria-label', `播放频道 ${channel.name}`);
       }
-      const badge = $('.channel-badge', item); badge.textContent = liveQualityLabel(channel.streams[preferredLiveLine(channel)]) || '可播放'; badge.title = liveQualityDescription(channel.streams[preferredLiveLine(channel)]);
+      const badge = $('.channel-badge', item), label = badgeLabel(channel);
+      if (badge.textContent !== label) badge.textContent = label;
+      badge.title = rank(channel) ? '选择后优先检测本台' : liveQualityDescription(channel.streams[preferredLiveLine(channel)]);
       item.classList.toggle('selected', Boolean(selectedChannel)); item.setAttribute('aria-pressed', String(Boolean(selectedChannel))); ordered.push(item);
     }
     ordered.forEach((item, index) => { if (list.children[index] !== item) list.insertBefore(item, list.children[index] || null); });
@@ -2479,18 +2581,29 @@ async function renderLive(params, stamp) {
     }
     if (firstList && ordered.length) {
       firstList = false;
-      if (tvMode && !player && (document.activeElement === refresh || document.activeElement === document.body ||
+      const anchor = previous?.focus && ordered.find(item => item.dataset.channel === previous.focus);
+      if (previous) list.scrollTop = previous.scroll;
+      if (anchor) { anchor.focus({ preventScroll: true }); tvRoutePending = false; }
+      else if (tvMode && !player && (document.activeElement === refresh || document.activeElement === document.body ||
           document.activeElement === $('nav a[href="#live"]') || tvRoutePending)) tvAim($('.channel-card', list));
     }
   }
-  group.addEventListener('change', drawChannels);
-  async function loadChannels(force = false) {
+  group.addEventListener('change', () => { lastCard = undefined; drawChannels(); });
+  async function loadChannels(force = false, initial) {
+    clearTimeout(retryTimer);
     const request = ++loadingVersion, sourcesAtEntry = JSON.stringify(config.liveSources);
     const valid = () => stamp === routeVersion && location.hash.startsWith('#live') && request === loadingVersion && sourcesAtEntry === JSON.stringify(config.liveSources);
-    refresh.disabled = force; feedback.replaceChildren(node('p', force ? '正在探测下一批可播放频道…' : '正在读取已验证频道…', 'muted'));
+    if (directorySources && directorySources !== sourcesAtEntry) {
+      channels = []; numbers.clear(); renderedCards = ''; group.replaceChildren(); list.replaceChildren();
+    }
+    directorySources = sourcesAtEntry;
+    refresh.disabled = force;
+    if (force || !channels.length) feedback.replaceChildren(node('p', force ? '正在探测下一批可播放频道…' : '正在读取频道目录…', 'muted'));
     try {
       const draw = result => {
-      channels = (result.channels || []).filter(channel => channel.streams?.some(stream => stream.status === 'ok')); feedback.replaceChildren();
+      const buckets = [[], [], []];
+      for (const item of result.channels || []) if (item.streams?.length) buckets[rank(item)].push(item);
+      channels = buckets.flat(); feedback.replaceChildren();
       for (const channel of channels) if (!numbers.has(channel.id)) numbers.set(channel.id, numbers.size + 1);
       const active = player?.live ? player : null, updated = active && channels.find(channel => channel.id === active.channel.id);
       if (updated) {
@@ -2519,22 +2632,22 @@ async function renderLive(params, stamp) {
       const failures = failuresList(result.failedSources, '直播源', channels.length);
       if (failures) { failures.open = result.failedSources.some(source => source.stale); feedback.append(failures); }
       const pending = Number.isFinite(result.checkedStreams) && Number.isFinite(result.totalStreams) && result.checkedStreams < result.totalStreams;
-      if (result.probing || pending) feedback.append(node('p', `${channels.length ? `已显示 ${channels.length} 个可播放频道 · ` : ''}${result.probing ? '后台正在探测' : '等待下一批探测'}${Number.isFinite(result.totalStreams) ? ` · 已检查 ${result.checkedStreams || 0}/${result.totalStreams} 条线路` : ''}…`, 'resource-progress muted'));
+      if (result.probing || pending) feedback.append(node('p', `${channels.length ? `已显示 ${channels.length} 个频道，可播放 ${buckets[0].length} 个 · ` : ''}${result.probing ? '后台正在探测' : '等待下一批探测'}${Number.isFinite(result.totalStreams) ? ` · 已检查 ${result.checkedStreams || 0}/${result.totalStreams} 条线路` : ''}…`, 'resource-progress muted'));
       if (!channels.length && !result.probing && !pending) feedback.append(empty('暂无已验证可播放频道', '可继续刷新，探测下一批线路；也可以在资源设置中添加 M3U 直播源。', button('添加直播源', () => goto('settings'), 'button primary')));
       const names = new Set(channels.map(channel => channel.group).filter(Boolean));
       if (group.options.length !== names.size + 1 || [...group.options].slice(1).some(option => !names.has(option.value))) {
-        const selected = group.value; group.replaceChildren(); const all = node('option', '全部频道'); all.value = ''; group.append(all);
+        const selected = firstList && previous ? previous.group : group.value; group.replaceChildren(); const all = node('option', '全部频道'); all.value = ''; group.append(all);
         for (const name of names) { const option = node('option', name); option.value = name; group.append(option); }
         group.value = [...group.options].some(option => option.value === selected) ? selected : '';
       }
       drawChannels();
       if (!restoredChannel && !force && !player) {
         let lastId = params.get('id');
-        if (tvMode && !lastId && !params.has('category')) {
+        if (tvMode && !lastId && !params.has('category') && !previous?.focus) {
           try { lastId = localStorage.getItem('vipvideo-live-channel'); } catch {}
         }
         const channel = lastId && channels.find(item => item.id === lastId);
-        if (channel) {
+        if (channel && preferredLiveLine(channel) >= 0) {
           const savedLine = params.has('streamId') ? channel.streams.findIndex(s => s.id === params.get('streamId')) : Number(params.get('line'));
           restoredChannel = true;
           void startLiveChannel(channel, params.has('line') && channel.streams[savedLine]?.status === 'ok' ? savedLine : preferredLiveLine(channel), stamp);
@@ -2542,27 +2655,38 @@ async function renderLive(params, stamp) {
       }
       content.setAttribute('aria-busy', 'false');
       };
-      if (!force && liveSnapshot?.sources === sourcesAtEntry && Date.now() - liveSnapshot.at < 30000) draw(liveSnapshot.data);
-      let result = await api(force ? '/api/live/probe' : '/api/live?verified=1', force ? { method: 'POST', body: {}, timeoutMs: 150000 } : {});
+      if (!force && !initial && !channels.length) {
+        const cached = loadLiveDirectory(sourcesAtEntry);
+        if (cached) draw(cached);
+      }
+      let result = initial || await api(force ? '/api/live/probe?catalog=1' : '/api/live?catalog=1', force ? { method: 'POST', body: {}, timeoutMs: 150000 } : {});
       let updates = 0;
       while (valid()) {
-        liveSnapshot = { sources: sourcesAtEntry, at: Date.now(), data: result }; draw(result); refresh.disabled = false;
+        if (!result.channels?.length && result.failedSources?.length && channels.length) throw Error('直播源暂时无法访问');
+        draw(result); refresh.disabled = false;
+        if (channels.length) saveLiveDirectory(sourcesAtEntry, result);
         const pending = Number.isFinite(result.checkedStreams) && Number.isFinite(result.totalStreams) && result.checkedStreams < result.totalStreams;
         let delay = 30000;
         if (result.backgroundMode !== 'low' && (result.probing || pending)) delay = ++updates <= 3 ? 1000 : 3000;
         else updates = 0;
         await new Promise(resolve => setTimeout(resolve, delay));
         if (!valid()) return;
-        result = await api('/api/live?verified=1');
+        result = await api('/api/live?catalog=1');
       }
-    } catch (error) { if (stamp === routeVersion && request === loadingVersion) feedback.replaceChildren(empty('频道暂时不可用', error.message, button('重试', () => void loadChannels()))); }
+    } catch (error) {
+      if (valid()) {
+        const retry = button('重试', () => void loadChannels(), 'button small');
+        feedback.replaceChildren(channels.length ? node('p', '频道更新失败，已保留上次列表，稍后自动重试。', 'muted') : empty('频道暂时不可用', error.message), retry);
+        retryTimer = setTimeout(() => { if (valid()) void loadChannels(); }, 30000);
+      }
+    }
     finally { if (stamp === routeVersion && request === loadingVersion) refresh.disabled = false; }
   }
   reloadLiveList = () => void loadChannels();
   reloadLiveList();
 }
 
-function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, categoryChoices, getCategory, selectCategory, retry }) {
+function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, categoryChoices, getCategory, selectCategory, retry, remember }) {
   let menu, toast, hideTimer, messageTimer, numberTimer, digits = '';
   let listFocus;
   const frame = () => player?.liveFrame;
@@ -2633,6 +2757,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
   function tune(id) {
     const channel = getChannels().find(value => value.id === id);
     if (channel && preferredLiveLine(channel) >= 0) void startLiveChannel(channel, preferredLiveLine(channel), stamp);
+    else if (channel) void retry(id);
     else message('频道暂不可用，请换台或重新检测');
   }
   function open(kind) {
@@ -2739,7 +2864,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     if (key === 'ChannelUp' || key === 'ChannelDown' || picture && (key === 'ArrowUp' || key === 'ArrowDown')) {
       if (!event.repeat) {
         clear();
-        const choices = visibleChannels(), index = choices.findIndex(item => item.id === player?.channel?.id);
+        const choices = visibleChannels().filter(item => preferredLiveLine(item) >= 0), index = choices.findIndex(item => item.id === player?.channel?.id);
         const step = key === 'ChannelUp' || key === 'ArrowDown' ? 1 : -1;
         if (choices.length) tune(choices[index < 0 ? 0 : (index + step + choices.length) % choices.length].id);
         else message('当前分类暂无可用频道');
@@ -2748,7 +2873,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     }
     return false;
   }
-  return { open, message, back, keydown, clear, retry, focusList, getCategory };
+  return { open, message, back, keydown, clear, retry, focusList, getCategory, remember };
 }
 
 function liveQuality(stream) {
@@ -2800,7 +2925,10 @@ function reportLive(current, status) {
   document.querySelectorAll('.channel-button').forEach(item => {
     if (item.dataset.channel !== current.channel.id) return;
     const stream = current.channel.streams[preferredLiveLine(current.channel, current.staleLiveLines || new Set())], badge = $('.channel-badge', item);
-    if (badge) { badge.textContent = liveQualityLabel(stream) || '可播放'; badge.title = liveQualityDescription(stream); }
+    if (badge) {
+      badge.textContent = stream ? liveQualityLabel(stream) || '可播放' : '重试';
+      badge.title = stream ? liveQualityDescription(stream) : '选择后优先检测本台';
+    }
   });
   if (status === 'error') {
     $(`#live-lines button[data-line="${current.line}"]`)?.remove();
@@ -5495,21 +5623,29 @@ function updateSourceStatus() {
   $('#source-status').textContent = `${config.sources.filter(source => source.enabled !== false).length} 个影视源`;
 }
 
-async function renderRoute() {
+async function renderRoute(openingDetail = false) {
   if ($('#app-view').hidden) return;
+  const previous = activeTab;
+  rememberTab();
+  activeTab = lastContentFocus = undefined;
   reloadLiveList = undefined;
+  liveRemote?.remember();
   liveRemote?.clear(); liveRemote = undefined;
   tvNumberEdit?.close(false);
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   const hash = location.hash;
   const [view, rawQuery = ''] = hash.slice(1).split('?'); const params = new URLSearchParams(rawQuery);
+  const isDetail = view === 'detail' || view === 'quark-detail';
+  const owner = isDetail ? history.state?.tab || (view === 'quark-detail' ? 'quark' : '') : view || 'home';
+  const tabName = Object.hasOwn(tabLabels, owner) ? owner : '';
+  const saved = tabMemory.get(tabName);
+  const restoring = isDetail && !openingDetail && (Boolean(history.state?.tab) || saved?.detail?.hash === hash);
+  const returning = !isDetail && saved?.list.hash === hash && (previous !== saved || Boolean(previous.detail));
   const cachedHome = homePage;
-  const returningHome = cachedHome?.returnFrom && cachedHome.hash === hash && cachedHome.resourceVersion === resourceVersion;
-  if (!returningHome && (!cachedHome?.returnFrom || view !== cachedHome.returnFrom)) homePage = undefined;
+  const returningHome = returning && tabName === 'home' && cachedHome?.hash === hash && cachedHome.resourceVersion === resourceVersion;
   const cachedQuark = quarkLibraryPage;
-  const returningToQuark = view === 'quark' && cachedQuark?.returnFrom && cachedQuark.hash === location.hash && cachedQuark.resourceVersion === resourceVersion;
-  if (!returningToQuark && (view !== 'quark-detail' || cachedQuark?.returnFrom !== params.get('id'))) quarkLibraryPage = undefined;
+  const returningToQuark = returning && tabName === 'quark' && cachedQuark?.hash === hash && cachedQuark.resourceVersion === resourceVersion && cachedQuark.loaded();
   if (tvMode && !returningHome && !returningToQuark && (!tvFocusHistory.has(location.hash) || document.activeElement?.closest('.browse-filters,.browse-controls,.quark-filter-tags'))) {
     const active = document.activeElement;
     if (content.contains(active) && active.matches('select,input,textarea,.quark-filter-tag[aria-pressed]')) {
@@ -5530,7 +5666,7 @@ async function renderRoute() {
       if (categoryCount.textContent !== label) categoryCount.textContent = label;
     });
   }
-  document.querySelectorAll('nav a').forEach(link => { const active = link.dataset.view === (selectedView === 'quark-detail' ? 'quark' : selectedView); link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); });
+  document.querySelectorAll('nav a').forEach(link => { const active = link.dataset.view === (tabName || selectedView); link.classList.toggle('active', active); if (active) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current'); });
   content.setAttribute('aria-busy', 'true');
   content.replaceChildren(node('div', '正在加载…', 'loading'));
   try {
@@ -5540,37 +5676,43 @@ async function renderRoute() {
     if (stamp !== routeVersion) return;
     applyConfig(latestConfig); updateSourceStatus();
     if (stamp !== routeVersion) return;
+    if (tabName) {
+      const listHash = isDetail ? history.state?.list ?? `#${tabName}` : hash;
+      const tab = tabMemory.get(tabName);
+      activeTab = tab?.list.hash === listHash ? tab : { name: tabName, list: { hash: listHash } };
+      if (isDetail) {
+        if (!restoring || activeTab.detail?.hash !== hash) activeTab.detail = { hash };
+      } else delete activeTab.detail;
+      tabMemory.set(tabName, activeTab);
+    }
     if (selectedView !== 'home') { const latestState = await statePromise; if (stamp !== routeVersion) return; if (latestState) library = latestState; }
     if (selectedView === 'home' && params.get('category') === 'adult' && !config.showAdult) { leaveAdultScreen(); return; }
     if (returningHome && homePage === cachedHome && cachedHome.resourceVersion === resourceVersion) {
-      delete cachedHome.returnFrom;
       cachedHome.restore(stamp, statePromise);
-      cachedHome.focus.focus({ preventScroll: true });
-      window.scrollTo(...cachedHome.scroll);
-      window.scrollBy(0, cachedHome.focus.getBoundingClientRect().top - cachedHome.offset);
-      tvRoutePending = false;
+      restoreTab(activeTab.list, cachedHome.focus);
     }
     else if (selectedView === 'home') await renderHome(params.get('category') || 'movie', params.get('source') || '', stamp, statePromise, { genre: params.get('genre'), year: params.get('year'), country: params.get('country'), platform: params.get('platform'), sort: params.get('sort') });
     else if (selectedView === 'quark') {
       if (returningToQuark && quarkLibraryPage === cachedQuark && cachedQuark.resourceVersion === resourceVersion) {
-        delete cachedQuark.returnFrom;
         cachedQuark.restore(stamp);
-        cachedQuark.focus.focus({ preventScroll: true });
-        window.scrollTo(...cachedQuark.scroll);
-        tvRoutePending = false;
+        restoreTab(activeTab.list, cachedQuark.focus);
       } else await renderQuarkLibrary(params, stamp);
     }
-    else if (selectedView === 'quark-detail') await openQuarkDetail(params.get('id') || '', stamp);
+    else if (selectedView === 'quark-detail') await openQuarkDetail(params.get('id') || '', stamp, restoring);
     else if (selectedView === 'favorites' || selectedView === 'history') renderLibrary(selectedView);
     else if (selectedView === 'settings') renderSettings();
     else if (selectedView === 'search') await renderSearch(params.get('q') || '', stamp);
-    else if (selectedView === 'detail') await openDetail(params.get('source') || '', params.get('id') || '', stamp);
+    else if (selectedView === 'detail') await openDetail(params.get('source') || '', params.get('id') || '', stamp, restoring);
     else if (selectedView === 'link') openLink(params.get('url') || '', params.get('resume') === '1');
     else if (selectedView === 'live') await renderLive(params, stamp);
+    if (stamp === routeVersion && activeTab) {
+      if (restoring) restoreTab(activeTab.detail);
+      else if (returning && !returningHome && !returningToQuark) restoreTab(activeTab.list);
+    }
   } catch (error) {
     if (stamp !== routeVersion) return;
     if (error.adultHidden) leaveAdultScreen();
-    else content.replaceChildren(empty('暂时无法打开', error.message, button(homePage?.returnFrom ? '返回首页列表' : '返回首页', returnHome)));
+    else content.replaceChildren(empty('暂时无法打开', error.message, button(activeTab?.detail ? tabLabels[activeTab.name] : '返回首页', activeTab?.detail ? returnToList : () => goto('home'))));
   }
   finally { if (stamp === routeVersion) { content.setAttribute('aria-busy', 'false'); if (tvRoutePending || tvMode && document.activeElement === document.body) tvFocusRoute(true); } }
 }
@@ -5678,8 +5820,11 @@ function showLogin() {
   tvQuarkPicker?.close(false);
   quarkCatalogWatch?.abort();
   resourceSnapshots.clear();
-  clearHome();
-  quarkLibraryPage = undefined;
+  clearLiveDirectory();
+  clearTabMemory();
+  lastSearch = { q: '', groups: [] };
+  detail = detailTarget = openingItem = null;
+  if (!$('#app-view').hidden) history.replaceState(null, '', '#home');
   routeVersion++; void stopPlayer(); $('#app-view').hidden = true; $('#login-view').hidden = false;
   if (tvMode) {
     tvPasswordPad ||= createTvPasswordPad();
@@ -5720,13 +5865,21 @@ $('nav a[href="#live"]').addEventListener('click', event => {
   }
   if (homePage?.page.isConnected) {
     const origin = homePage.page.querySelector('.category-tabs .selected') || homePage.page.querySelector('button');
-    if (origin) rememberHome(origin, 'live');
+    if (origin) lastContentFocus = origin;
   }
 });
-$('nav a[href="#home"]').addEventListener('click', event => {
-  if (homePage?.returnFrom && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
-    event.preventDefault(); returnHome();
-  }
+for (const link of document.querySelectorAll('nav a[data-view]')) link.addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
+  const tab = tabMemory.get(link.dataset.view);
+  if (!tab) return;
+  if (tab === activeTab && !tab.detail) return;
+  event.preventDefault();
+  if (tab !== activeTab && tab.detail) {
+    const state = { tab: tab.name, list: tab.list.hash };
+    if (location.hash === tab.detail.hash) history.replaceState(state, '', tab.detail.hash);
+    else history.pushState(state, '', tab.detail.hash);
+    void renderRoute();
+  } else location.hash = tab.list.hash;
 });
 window.addEventListener('hashchange', () => void renderRoute());
 window.addEventListener('scroll', () => quarkLibraryPage?.updateBackToTop(), { passive: true });
@@ -5791,10 +5944,9 @@ window.__vipTvBack = function () {
   if (filters) { filters.click(); return true; }
   const settings = document.activeElement?.closest('details.settings-section[open]');
   if (settings) { settings.open = false; $('summary', settings).focus(); return true; }
-  if (homePage?.returnFrom) returnHome();
-  else if (location.hash.startsWith('#quark-detail')) location.hash = quarkLibraryHash;
+  if (activeTab?.detail || location.hash.startsWith('#quark-detail')) returnToList();
   else if (location.hash.startsWith('#detail') && history.length > 1) history.back();
-  else if (location.hash && location.hash.split('?')[0] !== '#home') goto('home');
+  else if (location.hash && location.hash.split('?')[0] !== '#home') location.hash = tabMemory.get('home')?.list.hash ?? '#home';
   else return false;
   return true;
 };

@@ -138,6 +138,18 @@ export function parsePlaylist(body, source) {
   return channels;
 }
 
+// Catalogs retain the original line order. Playback resolves the opaque line ID
+// against the current server-side playlist, including any signed variant URL.
+export function liveCatalog(result) {
+  return {
+    ...result,
+    channels: result.channels.map(channel => ({
+      ...channel,
+      streams: channel.streams.map(({ url, playbackUrl, ...line }) => line),
+    })),
+  };
+}
+
 export function createLive({ store, request = networkRequest, now = Date.now, logger = console,
   backgroundMode = process.env.BACKGROUND_MODE,
   playability = createPlayability({ request, now }) } = {}) {

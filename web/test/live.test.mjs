@@ -4,7 +4,7 @@ import { Readable } from 'node:stream';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { createLive, parsePlaylist } from '../lib/live.mjs';
+import { createLive, liveCatalog, parsePlaylist } from '../lib/live.mjs';
 import { createStore } from '../lib/store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -526,6 +526,35 @@ test('cached lists return immediately during an expired refresh and after restar
     const reopened = await Promise.race([live.list(config), new Promise(done => setImmediate(() => done(null)))]);
     assert.ok(reopened); assert.equal(reopened.channels.length, 1); assert.equal(reopened.probing, true); release(); await live.stop();
   } finally { release?.(); await live.stop(); }
+});
+
+test('the live catalog shows pending channels before automatic probes finish and preserves line IDs and quality', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const config = { liveSources: [source] }, state = cacheStore(config);
+  const gate = Promise.withResolvers();
+  const live = createLive({ store: state.store, request: async () => response(playlist(2)), playability: {
+    async check() {
+      await gate.promise;
+      return { playable: true, checkedAt: Date.now(), playbackUrl: 'https://tv.example/signed.m3u8?token=variant',
+        quality: { width: 1280, height: 720, source: 'manifest' } };
+    },
+  } });
+  try {
+    live.start(); t.mock.timers.tick(0); await new Promise(done => setImmediate(done));
+    const pending = liveCatalog(await live.list(config));
+    assert.equal(pending.probing, true);
+    assert.equal(pending.checkedStreams, 0);
+    assert.deepEqual(pending.channels.map(channel => channel.streams[0].status), ['unknown', 'unknown']);
+    const ids = pending.channels.map(channel => channel.streams[0].id);
+    gate.resolve(); await new Promise(done => setImmediate(done));
+    const full = await live.list(config), updated = liveCatalog(full);
+    assert.equal(updated.checkedStreams, 2);
+    assert.deepEqual(updated.channels.map(channel => channel.streams[0].id), ids);
+    assert.ok(updated.channels.every(channel => channel.preferredLine === 0 && channel.streams[0].quality.height === 720));
+    assert.doesNotMatch(JSON.stringify([pending, updated]), /tv\.example|token=/);
+    assert.match(full.channels[0].streams[0].url, /token=keep/);
+    assert.match(full.channels[0].streams[0].playbackUrl, /token=variant/);
+  } finally { gate.resolve(); await live.stop(); }
 });
 
 test('background batches cover more than five hundred streams without downloading every batch and keep refreshing results', async t => {

@@ -12,7 +12,7 @@ import { createCatalog } from './lib/catalog.mjs';
 import { requestHomeSource } from './lib/network.mjs';
 import { createMedia } from './lib/media.mjs';
 import { createSourceMaintenance } from './lib/source-maintenance.mjs';
-import { createLive } from './lib/live.mjs';
+import { createLive, liveCatalog } from './lib/live.mjs';
 import { createRatings } from './lib/ratings.mjs';
 import { createDanmaku } from './lib/danmaku.mjs';
 import { createPlayability } from './lib/playability.mjs';
@@ -121,6 +121,13 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const adService = adMarkers ?? createAdMarkers();
   const discoveryService = discovery ?? createSourceDiscovery({ store, request: homeRequest, maintenance: sourceService, playability: playabilityService, logger });
   const liveService = live ?? createLive({ store, request: homeRequest, logger, playability: playabilityService });
+  async function liveListing(params, options) {
+    const snapshot = store.config();
+    const result = await liveService.list(snapshot, options);
+    if (params.get('catalog') !== '1') return result;
+    if (JSON.stringify(snapshot.liveSources) !== JSON.stringify(store.config().liveSources)) throw Object.assign(new Error('直播源已修改，请刷新频道列表'), { status: 409 });
+    return liveCatalog(result);
+  }
   function liveLine(channel, line, streamId) {
     if (!channel || !Number.isSafeInteger(line) || line < 0) throw badRequest('请选择有效的频道和线路');
     if (streamId !== undefined) {
@@ -579,7 +586,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           return json(res, 200, { ...result, liveSources: liveService.status?.(store.config()) ?? [], discovery: discoveryService.status() });
         }
         if (path === '/api/live' && method === 'GET') {
-          const result = await liveService.list(store.config(), { refresh: url.searchParams.get('refresh') === '1' });
+          const result = await liveListing(url.searchParams, { refresh: url.searchParams.get('refresh') === '1' });
           return json(res, 200, url.searchParams.get('verified') === '1'
             ? { ...result, channels: result.channels.filter(channel => channel.streams.some(stream => stream.status === 'ok')) } : result);
         }
@@ -587,7 +594,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const input = await readBody(req);
           if (input?.id !== undefined && (typeof input.id !== 'string' || !/^[\w-]{1,80}$/.test(input.id))) throw badRequest('频道标识无效');
           await liveService.probe?.(store.config(), input?.id === undefined ? undefined : { id: input.id });
-          return json(res, 200, await liveService.list(store.config()));
+          return json(res, 200, await liveListing(url.searchParams));
         }
         if (path === '/api/live/playback' && method === 'GET') {
           const snapshot = store.config();

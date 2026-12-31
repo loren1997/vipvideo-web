@@ -588,6 +588,90 @@ try {
     if (!(await panel.evaluate(element => element.open))) await panel.locator(':scope > summary').click();
     await until(() => panel.evaluate(element => element.open), `展开设置分区 ${title}`); return panel;
   }
+  async function verifyLiveDirectory() {
+    const savedConfig = app.store.config(), firstError = errors.length;
+    const directory = Array.from({ length: 32 }, (_, i) => ({
+      id: 'dir-' + i, name: '目录频道' + i, category: i === 31 ? '央视' : '卫视', group: i === 30 ? '乙组' : '甲组',
+      streams: [{ id: 'stream-' + i, name: '测试线路', type: 'mp4', status: i === 0 ? 'unknown' : i === 1 ? 'error' : 'ok' }]
+    }));
+    const reads = [], probes = [], plays = [];
+    let isolated, release, mode = 'normal';
+    try {
+      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig({ ...savedConfig, liveSources: defaults.liveSources });
+      isolated = await context({ width: 1280, height: 720 }, true, false, '#home', 'VIPVideoWebTV');
+      const p = isolated.page;
+      await p.clock.install();
+      await p.route(url => url.origin === base && ['/api/live', '/api/live/probe', '/api/live/playback'].includes(url.pathname), async route => {
+        const request = route.request(), url = new URL(request.url());
+        if (url.pathname === '/api/live/playback') {
+          plays.push(Object.fromEntries(url.searchParams));
+          return route.fulfill({ json: { type: 'mp4', url: 'https://fixtures.example/live-directory.mp4' } });
+        }
+        if (url.pathname === '/api/live/probe') {
+          probes.push({ method: request.method(), body: request.postDataJSON() });
+          await new Promise(resolve => { release = resolve; });
+        } else {
+          reads.push(url.searchParams.get('catalog'));
+          if (mode === 'offline') return route.abort('internetdisconnected');
+          if (mode === 'delayed') await new Promise(resolve => { release = resolve; });
+        }
+        const probing = directory[0].streams[0].status === 'unknown';
+        return route.fulfill({ json: { channels: directory, failedSources: [], backgroundMode: 'low', probing,
+          checkedStreams: directory.length - Number(probing), totalStreams: directory.length } });
+      });
+      const entry = p.locator('nav a[href="#live"]'), list = p.locator('.channel-list'), group = p.getByLabel('频道分组', { exact: true });
+      const card = i => list.locator('[data-channel="dir-' + i + '"]');
+      await entry.click(); await card(0).waitFor();
+      assert.deepEqual(reads, ['1'], '首次进入只发一次目录请求');
+      assert.deepEqual(probes, [], '进入直播无需等待整批或单台探测');
+      assert.deepEqual(await list.locator('.channel-card').evaluateAll(cards => cards.slice(-2).map(item => item.dataset.channel)), ['dir-0', 'dir-1'], '可播放台排在待检测和失败台前');
+      assert.match(await card(0).locator('.channel-badge').textContent(), /待检测/);
+      assert.ok(await card(1).isEnabled(), '失败频道允许手动重试');
+      await p.locator('.live-category-tabs').getByRole('button', { name: '卫视', exact: true }).click();
+      await group.selectOption('甲组');
+      const anchor = card(18);
+      const scrollTop = await anchor.evaluate(item => {
+        item.scrollIntoView({ block: 'center' }); item.focus({ preventScroll: true });
+        return item.closest('.channel-list').scrollTop;
+      });
+      assert.ok(scrollTop > 0, '频道列表已滚动');
+      const checkPosition = async () => {
+        assert.equal(await p.locator('.live-category-tabs [aria-pressed=true]').innerText(), '卫视');
+        assert.equal(await group.inputValue(), '甲组');
+        assert.equal(await list.locator('.channel-card').count(), 30);
+        assert.ok(await anchor.evaluate(el => document.activeElement === el), '仍聚焦上次浏览的频道');
+        assert.ok(Math.abs(await list.evaluate(el => el.scrollTop) - scrollTop) <= 1, '仍在原滚动位置');
+      };
+      await p.locator('nav a[href="#home"]').click(); await list.waitFor({ state: 'detached' });
+      await p.clock.fastForward(31000);
+      mode = 'delayed'; await entry.click();
+      await until(() => Boolean(release), '重进后并行刷新直播目录');
+      await anchor.waitFor(); await checkPosition();
+      await anchor.evaluate(el => { window.__directoryAnchor = el; });
+      directory[18].streams[0].quality = { source: 'bitstream', width: 1920, height: 1080 };
+      mode = 'normal'; release(); release = undefined;
+      await until(() => anchor.locator('.channel-badge').textContent().then(text => text.includes('1080p')), '后台刷新频道清晰度');
+      assert.ok(await anchor.evaluate(el => el === window.__directoryAnchor), '后台刷新复用已有频道卡片');
+      await checkPosition();
+      mode = 'offline'; await p.reload();
+      await p.locator('.live-feedback').filter({ hasText: '更新失败' }).waitFor();
+      await anchor.waitFor(); await card(0).waitFor();
+      assert.ok(reads.length >= 3 && reads.every(value => value === '1'), '重进及整页重载都刷新完整目录');
+      assert.deepEqual(plays, [], '仅浏览、恢复和刷新目录不会起播');
+      mode = 'normal'; await card(0).focus(); await p.keyboard.press('Enter');
+      await until(() => Boolean(release), '确定后优先检测本台');
+      assert.deepEqual(probes, [{ method: 'POST', body: { id: 'dir-0' } }]);
+      assert.deepEqual(plays, [], '未通过检测前不发起播放');
+      directory[0].streams[0].status = 'ok'; release(); release = undefined;
+      await until(() => p.locator('.live-frame video').evaluate(v => v.videoWidth > 0 && !v.paused && v.currentTime > 0).catch(() => false), '检测成功后自动起播');
+      assert.deepEqual(plays, [{ id: 'dir-0', line: '0', streamId: 'stream-0' }], '只播放选中频道已验证的线路');
+      assert.deepEqual(errors.slice(firstError), []);
+      console.log('PASS 直播目录先显示、跨30秒恢复焦点与滚动、延迟刷新保留卡片、重载断网保留列表、单台优先检测后起播');
+    } finally {
+      release?.(); await isolated?.value.close();
+      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig(savedConfig);
+    }
+  }
   async function verifyLiveRemote() {
     const savedConfig = app.store.config(), before = app.store.list('history').length, firstError = errors.length;
     const testChannels = ['湖南卫视', '甘肃卫视', 'CCTV1'].map((name, i) => ({
@@ -918,7 +1002,8 @@ try {
     quarkMode = 'webm'; quarkResourceReply = null; quarkAssetPosition = 0; app.store.remove('history', cloudFilm.key);
     preferences.set(cloudFilm.key, { introSeconds: 0, outroSeconds: 0, autoNext: true, speed: 1, danmakuEnabled: false, danmakuRows: 1 });
     async function open({ viewport = { width: 1440, height: 1000 }, clock = false, hash = cloudPath, tv = false } = {}) {
-      const c = await context(viewport, true, false, '#quark', tv ? 'Mozilla/5.0 (Linux; Android 12) VIPVideoWebTV/1.0' : ''); contexts.push(c); const p = c.page;
+      const initialHash = hash === '#home' ? '#home' : '#quark';
+      const c = await context(viewport, true, false, initialHash, tv ? 'Mozilla/5.0 (Linux; Android 12) VIPVideoWebTV/1.0' : ''); contexts.push(c); const p = c.page;
       if (clock) { await p.clock.install(); await p.clock.pauseAt(new Date(Date.now() + 1000)); }
       await p.evaluate(() => {
         window.Hls = class CloudFixtureHls {
@@ -929,7 +1014,7 @@ try {
           on(name, callback) { this.handlers[name] = callback; if (name === 'manifest') queueMicrotask(() => { for (const track of this.media.textTracks) { for (const cue of [...(track.cues || [])]) track.removeCue(cue); track.mode = 'disabled'; } callback(name, { levels: this.levels || [] }); }); } startLoad() {} stopLoad() { this.stopLoads++; clearInterval(this.poller); } destroy() { clearInterval(this.poller); }
         };
       });
-      if (hash !== '#quark') await p.evaluate(hash => { location.hash = hash; }, hash);
+      if (hash !== initialHash) await p.evaluate(hash => { location.hash = hash; }, hash);
       return c;
     }
     try { await run(open); }
@@ -2213,10 +2298,12 @@ try {
         return route.fulfill({ json: { items, hasMore: false, facets: { years: ['2025'] }, errors: [] } });
       });
       await p.locator('nav a[href="#quark"]').click();
+      await p.getByRole('button', { name: '返回夸克影院', exact: true }).click();
       const search = p.getByRole('searchbox', { name: '夸克影院片名' });
       const results = p.locator('#quark-library-results');
       const searchForm = p.getByRole('search', { name: '搜索夸克片库' });
       await search.fill('World'); await search.press('Enter');
+      await results.getByRole('button', { name: `查看 ${cloudMovie.title}`, exact: true }).waitFor();
       await results.getByRole('button', { name: `查看 ${cloudFilm.title}`, exact: true }).waitFor();
       assert.equal(await results.locator('.media-card').count(), 2);
       assert.deepEqual(searchRequests.at(-1), { q: 'World', category: 'all', year: '' });
@@ -2365,11 +2452,87 @@ try {
       failed = true;
       const failure = p.waitForResponse(response => response.url().endsWith('/api/quark/library/status') && response.status() === 503);
       await p.locator('nav a[href="#quark"]').click();
-      await poster(100).waitFor();
+      await poster(1).waitFor();
+      assert.equal(await cards.count(), 1, '切回影院仍保留日本筛选');
       await failure;
       await until(() => count.textContent().then(text => text === '收录数量暂不可用'), '状态接口故障时仍可浏览影片，不显示假零');
     });
     console.log('PASS 夸克影院片库总数、资源设置豆瓣与奈飞进度、轮询及状态接口故障');
+  }
+
+  async function verifyTabMemory() {
+    const firstError = errors.length, previous = app.store.get('history', summary.key);
+    for (const tv of [false, true]) await withCloudFixture(async open => {
+      app.store.setConfig({ ...app.store.config(), sources: ['first', 'second'].map(id => ({ id, name: id, api: `https://api.example.com/${id}`, enabled: true })) });
+      app.store.save('favorites', cloudFilm);
+      app.store.save('history', { ...cloudFilm, episode: 0, position: 5, duration: 1200 });
+      const { page: p } = await open({ tv, hash: '#quark?category=tv&year=2025', viewport: { width: 1280, height: 720 } });
+      const nav = async name => {
+        const link = p.locator(`nav a[href="#${name}"]`);
+        if (tv) { await link.focus(); await p.keyboard.press('Enter'); } else await link.click();
+        await p.locator(`nav a[href="#${name}"].active`).waitFor();
+        await p.locator('#content[aria-busy="false"]').waitFor();
+      };
+      const poster = p.locator('#quark-library-results .poster-link').first();
+      await poster.waitFor();
+      const listUrl = p.url(), reads = quarkCount('/api/quark/library');
+      await poster.evaluate(el => { el.focus({ preventScroll: true }); el.scrollIntoView({ block: 'center' }); });
+      const top = await poster.evaluate(el => el.getBoundingClientRect().top);
+      await p.keyboard.press('Enter');
+      const episode = p.locator('select[aria-label="夸克当前集数"]');
+      await episode.evaluate(el => { el.value = '1'; el.dispatchEvent(new Event('change', { bubbles: true })); });
+      const files = p.locator('select[aria-label="夸克视频文件"] option[value="file-2"]');
+      await files.waitFor({ state: 'attached' });
+      const prepares = quarkCount('/api/quark/prepare'), plays = quarkCount('/api/quark/playback');
+      quarkSettings.autoSave = true;
+      const back = p.getByRole('button', { name: '返回夸克影院', exact: true });
+      await back.focus();
+      await nav('home');
+      await nav('quark');
+      await files.waitFor({ state: 'attached' });
+      assert.equal(await episode.inputValue(), '1', '切回影片时保留未播放的集数');
+      assert.equal(await back.evaluate(el => el === document.activeElement), true, '恢复详情操作焦点');
+      assert.equal(quarkCount('/api/quark/prepare'), prepares, '切回详情不会触发自动转存');
+      assert.equal(quarkCount('/api/quark/playback'), plays);
+      assert.equal(await p.locator('video').count(), 0);
+      if (tv) await p.keyboard.press('Escape'); else await back.click();
+      await p.waitForURL(listUrl);
+      await until(() => poster.evaluate((el, previous) => el === document.activeElement && Math.abs(el.getBoundingClientRect().top - previous) <= 2, top), '恢复夸克列表海报和滚动位置');
+      assert.equal(quarkCount('/api/quark/library'), reads, '跨栏目保留已加载目录');
+      await nav('favorites');
+      await p.getByLabel('筛选我的收藏').fill('2025');
+      await nav('history');
+      await p.getByLabel('筛选观看记录').fill(cloudFilm.title);
+      await nav('favorites');
+      assert.equal(await p.getByLabel('筛选我的收藏').inputValue(), '2025');
+      await p.goBack();
+      assert.equal(await p.getByLabel('筛选观看记录').inputValue(), cloudFilm.title, '浏览器后退恢复前一栏筛选');
+      await nav('search');
+      const input = p.getByLabel('影片名称', { exact: true });
+      await input.fill('星海'); await input.press('Enter');
+      await p.getByRole('button', { name: '播放 星海旅途', exact: true }).click();
+      await p.locator('video').waitFor();
+      const started = playerRequests.length;
+      await nav('home');
+      assert.equal(await p.locator('video').count(), 0);
+      await nav('search');
+      await p.getByRole('button', { name: '返回搜索结果', exact: true }).click();
+      assert.equal(await input.inputValue(), '星海');
+      assert.equal(playerRequests.length, started, '恢复搜索详情不自动播放');
+      await p.locator('#logout').click();
+      await p.locator('#password').fill('browser-test-password');
+      await p.locator('#login-form button').click();
+      await p.locator('#app-view').waitFor();
+      await nav('search');
+      assert.equal(await input.inputValue(), '');
+      await nav('history');
+      assert.equal(await p.getByLabel('筛选观看记录').inputValue(), '');
+      await nav('quark');
+      assert.equal(await p.locator('.category-tabs .selected').innerText(), '电影');
+      if (previous) app.store.save('history', previous); else app.store.remove('history', summary.key);
+      console.log('PASS ' + (tv ? 'TV' : '桌面') + ' 分栏返回详情、集数、列表筛选与焦点、浏览器后退、停止播放、不重复转存和注销清理');
+    });
+    assert.deepEqual(errors.slice(firstError), []);
   }
 
   async function verifyQuarkReturnState() {
@@ -3790,6 +3953,9 @@ try {
       await p.mouse.move(160, 120);
       await p.getByRole('button', { name: '退出全屏', exact: true }).click(); await until(() => p.evaluate(() => !document.fullscreenElement), '退出官方画质全屏');
       quarkQualityFixture = 'single'; await p.locator('.player-toolbar').getByRole('button', { name: '重试夸克播放', exact: true }).click(); await until(() => quality.locator('option').count().then(n => n === 1), '单个官方档位如实可见');
+      // Retry is outside the frame. Wake the new controls before checking the single rendition.
+      await fullscreenSurface.hover({ position: { x: 100, y: 100 } });
+      await quality.waitFor({ state: 'visible' });
       assert.equal(await quality.isVisible(), true); assert.deepEqual(await quality.locator('option').allTextContents(), ['720p']);
     });
     await withCloudFixture(async open => {
@@ -5098,7 +5264,9 @@ try {
     } finally { facetScenario = wasEnabled; }
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
-  if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
+  if (process.argv.includes('--tab-memory-only')) await verifyTabMemory();
+  else if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
+  else if (process.argv.includes('--live-directory-only')) await verifyLiveDirectory();
   else if (process.argv.includes('--live-remote-only')) await verifyLiveRemote();
   else if (process.argv.includes('--home-pagination-only')) await verifyHomePagination();
   else if (process.argv.includes('--category-recovery-only')) await verifyCategoryRecovery();
@@ -5279,6 +5447,7 @@ try {
 
   await page.request.post(base + '/api/history', { data: { ...broken.items[0], line: 1, episode: 0, position: 9, duration: 30, url: 'https://fixtures.example/fail-broken-first-1.m3u8?token=fixture', mode: 'direct' } });
   await page.locator('nav a[href="#home"]').click();
+  await page.getByRole('button', { name: '返回首页列表', exact: true }).click();
   await page.getByRole('button', { name: '电视剧', exact: true }).click();
   const fallbackNetworkStart = network.length;
   await page.locator('#browse-results').getByRole('button', { name: '播放 故障换源', exact: true }).click();
@@ -5547,7 +5716,7 @@ try {
   const beforeLiveHistory = app.store.list('history').length;
   const liveStart = liveRequests.length;
   await page.getByRole('button', { name: '播放频道 测试电视一', exact: true }).click();
-  assert.equal(await page.getByRole('button', { name: '播放频道 未验证电视样例', exact: true }).count(), 0);
+  assert.match(await page.locator('.channel-card[data-channel="test-tv-unknown"] .channel-badge').innerText(), /待检测/, '未验证频道先显示检测状态');
   assert.equal(await page.locator('#live-lines').getByRole('button', { name: '故障线路', exact: true }).count(), 0, '失败直播线路隐藏');
   assert.equal(await page.locator('#live-lines').getByRole('button', { name: '未知测试线路', exact: true }).count(), 0, '未知直播线路隐藏');
   await until(() => page.locator('video').evaluate(video => video.readyState >= 1 && video.currentSrc.includes('live-second')).catch(() => false), '直播首选已检测可用线路');
@@ -5567,8 +5736,8 @@ try {
   await page.locator('video').evaluate(video => video.pause());
   liveFailures = [{ source: 'test-live', name: '测试直播', error: '临时不可用，使用最近可用列表', stale: true, cachedAt: Date.now() }];
   await page.getByRole('button', { name: '刷新频道', exact: true }).click();
-  assert.ok(liveRequests.filter(url => url.endsWith('/api/live/probe')).length >= 2, '手动刷新探测下一批线路');
-  assert.ok(liveRequests.some(url => new URL(url).pathname === '/api/live' && new URL(url).searchParams.get('verified') === '1'), '进入直播先快速读取已验证频道');
+  assert.ok(liveRequests.filter(url => new URL(url).pathname === '/api/live/probe').length >= 2, '手动刷新探测下一批线路');
+  assert.ok(liveRequests.some(url => new URL(url).pathname === '/api/live' && new URL(url).searchParams.get('catalog') === '1'), '进入直播先快速读取频道目录');
   await page.getByText('临时不可用，使用最近可用列表', { exact: false }).waitFor();
   assert.equal(await page.getByRole('button', { name: '播放频道 测试电视一', exact: true }).count(), 1, '最近可用频道与刷新故障提示同时显示');
   liveFailures = [];
@@ -5745,7 +5914,12 @@ try {
     };
   });
   const searchCompat = async title => {
-    await cp.locator('nav a[href="#search"]').click(); await cp.getByLabel('影片名称', { exact: true }).fill(title);
+    // Clicking an already active tab on a detail screen starts the return itself.
+    if (!await cp.locator('nav a[href="#search"].active').count()) await cp.locator('nav a[href="#search"]').click();
+    await cp.locator('nav a[href="#search"].active').waitFor();
+    await cp.locator('#content[aria-busy="false"]').waitFor();
+    if (await cp.locator('.detail-summary').count()) await cp.getByRole('button', { name: '返回搜索结果', exact: true }).click();
+    await cp.getByLabel('影片名称', { exact: true }).fill(title);
     await cp.getByRole('button', { name: '搜索', exact: true }).click(); await cp.getByRole('button', { name: `播放 ${title}`, exact: true }).click();
   };
   const decodedCompat = async () => !await cp.locator('.player-note').textContent().then(value => value.includes('正在准备兼容播放')).catch(() => true) && cp.locator('video').evaluate((video, id) => video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && video.getVideoPlaybackQuality().totalVideoFrames > 0 && video.currentSrc.includes(`/api/transcode/${id}/`), `fixture-${transcodeStarts.length}`).catch(() => false);
@@ -5981,7 +6155,7 @@ try {
   await until(() => liveCard.locator('img').count().then(count => count === 0), '频道logo错误回退');
   await liveCard.locator('.channel-fallback').getByText('TV', { exact: true }).waitFor();
   await liveCard.locator('.channel-caption').getByText('测试电视一', { exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '播放频道 未验证电视样例', exact: true }).count(), 0);
+  assert.match(await page.locator('.channel-card[data-channel="test-tv-unknown"] .channel-badge').innerText(), /待检测/, '后台探测时保留待检测卡片');
   await page.locator('.resource-progress').filter({ hasText: '后台正在探测' }).waitFor();
   await page.getByLabel('频道分组', { exact: true }).selectOption('测试频道');
   await page.getByLabel('频道分组', { exact: true }).evaluate(element => { window.__liveGroupOptions = [...element.options]; });
@@ -6012,14 +6186,17 @@ try {
   channels.push(lateChannel); liveProgress = { reads: 0, probing: false, checkedStreams: 6, totalStreams: 7 };
   await page.locator('nav a[href="#live"]').click();
   await page.locator('.resource-progress').filter({ hasText: '已检查 6/7' }).waitFor();
-  assert.equal(await page.getByRole('button', { name: '播放频道 晚到电视样例', exact: true }).count(), 0, '批次间隙仍不显示未知频道');
+  const lateCard = page.locator('.channel-card[data-channel="test-tv-late"]');
+  assert.match(await lateCard.locator('.channel-badge').innerText(), /待检测/, '批次间隙仍显示待检测频道');
+  await lateCard.evaluate(element => { window.__lateLiveCard = element; });
   await liveCard.evaluate(element => { window.__gapCard = element; });
   await page.getByLabel('频道分组', { exact: true }).selectOption('测试频道'); await page.getByLabel('频道分组', { exact: true }).evaluate(element => { window.__gapGroupOptions = [...element.options]; });
   await liveCard.locator('.channel-cover').click(); await until(() => page.locator('video').evaluate(video => video.readyState >= 2 && video.currentSrc.includes('live-second')).catch(() => false), '批次间隙已验证频道仍可播放');
   await page.locator('video').evaluate(video => video.pause());
   lateChannel.streams[0].status = 'ok'; await page.clock.fastForward(1000);
-  await page.getByRole('button', { name: '播放频道 晚到电视样例', exact: true }).waitFor();
-  assert.equal(await liveCard.evaluate(element => element === window.__gapCard), true, '晚来频道追加时保留既有卡片和台标DOM');
+  await lateCard.locator('.channel-badge').filter({ hasText: '可播放' }).waitFor();
+  assert.equal(await lateCard.evaluate(element => element === window.__lateLiveCard), true, '待检测频道原位更新为可播放');
+  assert.equal(await liveCard.evaluate(element => element === window.__gapCard), true, '频道状态变化时保留既有卡片和台标DOM');
   assert.equal(await page.getByLabel('频道分组', { exact: true }).evaluate(element => [...element.options].every((option, index) => option === window.__gapGroupOptions[index])), true, '同组晚来频道不重建分类菜单选项');
   assert.equal(await page.getByLabel('频道分组', { exact: true }).inputValue(), '测试频道');
   const ongoingSource = await page.locator('video').evaluate(video => video.currentSrc);
@@ -6104,6 +6281,7 @@ try {
   console.log('PASS 卫视/地方/央视入口、manifest/bitstream可信质量标记、HD名称不冒充质量、最高质量raw选线和故障720p备用、派生URL及Hls起始层、手机桌面');
   await verifyLibraryInteractions();
   await verifyBitstreamInitialLevel();
+  await verifyLiveDirectory();
   await verifyLiveRemote();
   await verifyHomePagination();
   await verifyAdSkipping();
@@ -6116,6 +6294,7 @@ try {
   await verifyQuarkPublicSearch();
   await verifyQuarkCatalogStatus();
   await verifyQuarkReturnState();
+  await verifyTabMemory();
   await verifyQuarkChronology();
   await verifyQuarkIndexWait();
   await verifyQuarkScopeExpansion();

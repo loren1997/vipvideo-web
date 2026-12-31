@@ -81,7 +81,7 @@ test('new service endpoints require authentication before reading request JSON o
     ['/api/sources/status', 'GET'], ['/api/sources/probe', 'POST'], ['/api/sources/update', 'POST'],
     ['/api/sources/discover', 'POST'], ['/api/live/probe', 'POST'], ['/api/playability?source=demo&id=1', 'GET'], ['/api/playability/report', 'POST'],
     ['/api/transcode/status','GET'], ['/api/transcode/start','POST'], ['/api/transcode/stop','POST'], ['/api/transcode/task/index.m3u8','GET'],
-    ['/api/live/playback?id=trusted-channel', 'GET'], ['/api/live/report', 'POST'], ['/api/ratings?source=demo&id=1', 'GET'],
+    ['/api/live?catalog=1', 'GET'], ['/api/live/playback?id=trusted-channel', 'GET'], ['/api/live/report', 'POST'], ['/api/ratings?source=demo&id=1', 'GET'],
     ['/api/player/preferences?key=film', 'GET'], ['/api/player/preferences', 'PUT'],
     ['/api/danmaku?key=film&episode=0', 'GET'], ['/api/danmaku', 'POST'],
     ['/api/danmaku/binding?key=film&episode=0', 'GET'], ['/api/danmaku/binding', 'PUT'],
@@ -343,6 +343,26 @@ test('raw JSONC import returns repair warnings without persisting warnings or ch
   }
 });
 
+test('live catalogs include pending channels and opaque line IDs without exposing playback URLs', async t => {
+  const pending = { id: 'a'.repeat(24), status: 'unknown', source: 'fixture', name: '主线', type: 'hls' };
+  const verified = { id: 'b'.repeat(24), status: 'ok', source: 'fixture', channelName: '节目专线', group: '晚会', type: 'hls' };
+  const variant = 'https://tv.example/variant.m3u8?token=variant';
+  const result = { checkedStreams: 1, totalStreams: 2, probing: true, channels: [
+    { id: 'waiting', streams: [{ ...pending, url: 'https://tv.example/pending.m3u8' }] },
+    { id: 'ready', streams: [{ ...verified, url: stream.url, playbackUrl: variant }], preferredLine: 0 },
+  ] };
+  const instance = await running(t, { initialConfig: configured, live: { async list() { return result; } } });
+  const cookie = await instance.login();
+  const catalog = await (await instance.call('/api/live?catalog=1', undefined, cookie)).json();
+  assert.deepEqual(catalog, { ...result, channels: [
+    { id: 'waiting', streams: [pending] }, { id: 'ready', streams: [verified], preferredLine: 0 },
+  ] });
+  assert.deepEqual(await (await instance.call('/api/live/probe?catalog=1', {}, cookie)).json(), catalog);
+  assert.deepEqual(await (await instance.call('/api/live', undefined, cookie)).json(), result);
+  const playback = await instance.call('/api/live/playback?id=ready&streamId=' + catalog.channels[1].streams[0].id, undefined, cookie);
+  assert.equal((await playback.json()).url, variant);
+});
+
 test('live playback and reports use a selected configured stream and ignore client-supplied addresses', async t => {
   const reported = [];
   const instance = await running(t, { initialConfig: configured, live: { ...live, report: (...value) => reported.push(value) } });
@@ -374,13 +394,14 @@ test('live playback and reports reject unknown IDs, arbitrary URL-only selection
   assert.equal(reportCalls, 0);
 });
 
-test('live playback and reports reject a source configuration changed while the channel lookup was pending', async t => {
-  for (const route of ['playback','report']) await t.test(route, async sub => {
+test('live catalogs, playback and reports reject a source configuration changed while the channel lookup was pending', async t => {
+  for (const route of ['catalog','playback','report']) await t.test(route, async sub => {
     const entered = deferred(), release = deferred(); let actions = 0;
     const instance = await running(sub, { initialConfig: configured, media: { playback() { actions++; return {}; } },
       live: { async list() { entered.resolve(); await release.promise; return { channels }; }, report() { actions++; } } });
     const cookie = await instance.login();
-    const pending = route === 'playback' ? instance.call('/api/live/playback?id=trusted-channel&line=1', undefined, cookie)
+    const pending = route === 'catalog' ? instance.call('/api/live?catalog=1', undefined, cookie)
+      : route === 'playback' ? instance.call('/api/live/playback?id=trusted-channel&line=1', undefined, cookie)
       : instance.call('/api/live/report', { id:'trusted-channel', line:1, status:'error' }, cookie);
     try { await entered.promise; instance.app.store.setConfig({ ...instance.app.store.config(), liveSources: [] }); }
     finally { release.resolve(); }
