@@ -233,7 +233,14 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       for (const channel of result.channels) {
         if (!channels.has(channel.id)) channels.set(channel.id, { ...channel, streams: [] });
         const target = channels.get(channel.id);
-        for (const stream of channel.streams) if (!target.streams.some(existing => existing.url === stream.url)) target.streams.push({ ...stream, id: stream.id || stableId(stream.url) });
+        for (const stream of channel.streams) {
+          if (target.streams.some(existing => existing.url === stream.url)) continue;
+          // A station may have both a regular feed and a separately labelled event feed.
+          // Keep the original labels across both the playlist and cross-provider merges.
+          const name = stream.channelName ?? channel.name, group = stream.group ?? channel.group;
+          target.streams.push({ ...stream, id: stream.id || stableId(stream.url),
+            ...(name !== target.name ? { channelName: name } : {}), ...(group !== target.group ? { group } : {}) });
+        }
         if (!target.logo && channel.logo) target.logo = channel.logo;
       }
     }
@@ -376,7 +383,9 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
               results[index] = { channels };
               health.sources[source.id] = { url: source.url, status: 'ok', checkedAt: now(), latencyMs: Math.max(0, now() - began), error: '' };
               if (currentSource(source)) {
-                const saved = safeCachedChannels(channels.flatMap(channel => channel.streams.map(stream => ({ ...channel, streams: [stream] }))), source);
+                const saved = safeCachedChannels(channels.flatMap(channel => channel.streams.map(stream => ({
+                  ...channel, name: stream.channelName ?? channel.name, group: stream.group ?? channel.group, streams: [stream],
+                }))), source);
                 if (saved.length) { playlists.set(source.id, { url: source.url, checkedAt: now(), channels: saved }); playlistsChanged = true; }
               }
             }

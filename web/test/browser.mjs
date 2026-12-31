@@ -622,10 +622,16 @@ try {
       const line = (name, height, status = 'ok') => ({ name, type: 'mp4', status,
         quality: { source: 'bitstream', width: Math.round(height * 16 / 9), height },
         url: 'https://fixtures.example/live-gala-' + height + '-' + status + '.mp4' });
-      channels[1] = { ...channels[1], preferredLine: 0, streams: [line('常规线路', 2160), line('春晚专线', 720), line('跨年专线', 480)] };
+      channels[0] = { ...channels[0], group: '春晚', streams: [
+        line('失效专线', 2160, 'error'), { ...line('普通线路', 1080), group: '卫视' }] };
+      channels[1] = { ...channels[1], preferredLine: 0, streams: [
+        line('常规线路', 2160), { ...line('普通线路', 720), group: '春晚' }, line('跨年专线', 480)] };
       channels.push(
-        { id: 'gala-group', name: '节庆一台', group: '元宵晚会', category: '其他', streams: [line('普通线路', 360)] },
+        { id: 'gala-group', name: '节庆一台', group: '元宵晚会', category: '其他', streams: [
+          line('普通线路', 360), { ...line('普通线路', 2160), group: '地方台' }] },
         { id: 'gala-name', name: '新年跨年晚会', group: '节庆演出', category: '其他', streams: [line('高清线路', 1080)] },
+        { id: 'gala-archive', name: '1993年春晚', group: '春晚频道', category: '其他', streams: [line('往年线路', 2160)] },
+        { id: 'gala-replay', name: '跨年晚会回放', group: '卫视', category: '卫视', streams: [line('回看', 720)] },
         { id: 'gala-failed', name: '未通过检测的春晚', group: '演出', category: '其他', streams: [line('故障线路', 2160, 'error')] },
         { id: 'gala-unmarked', name: '市级新闻台', group: '本地', category: '地方', streams: [line('普通线路', 576)] });
       isolated = await context({ width: 1280, height: 720 }, true, false, '#live?category=' + encodeURIComponent('晚会直播'), 'VIPVideoWebTV');
@@ -633,13 +639,15 @@ try {
       await labels.first().waitFor();
       assert.equal(await gala.locator('.live-category-tabs button').count(), 9);
       assert.equal(await gala.locator('.live-category-tabs button[aria-pressed=true]').innerText(), '晚会直播');
-      assert.equal(await labels.count(), 2);
+      assert.equal(await labels.count(), 3);
       assert.match(await labels.first().innerText(), /晚会专线/);
-      assert.match(await labels.last().innerText(), /常规频道/);
+      assert.match(await labels.nth(1).innerText(), /常规频道/);
+      assert.match(await labels.last().innerText(), /往届晚会与回放/);
       assert.match(await gala.locator('.channel-panel').innerText(), /以实际播出为准/);
       const blocks = await gala.locator('.live-gala-label, .channel-card').evaluateAll(nodes => nodes.map(n => n.dataset.channel || 'heading'));
       assert.deepEqual(blocks.slice(0, 5), ['heading', 'gala-name', 'remote-1', 'gala-group', 'heading'], '优先显示已标专线，按专线实际分辨率排序');
-      assert.deepEqual(blocks.slice(5).sort(), ['remote-0', 'remote-2'], '常规卫视和央视独立展示，不显示失败及无关频道');
+      assert.deepEqual(blocks.slice(5, 7).sort(), ['remote-0', 'remote-2'], '常规卫视和央视独立展示，不显示失败及无关频道');
+      assert.deepEqual(blocks.slice(7), ['heading', 'gala-archive', 'gala-replay'], '往届和明确标记回放的频道排在常规频道后');
       await gala.locator('.channel-card[data-channel="remote-1"]').focus(); await gala.keyboard.press('Enter');
       await gala.waitForFunction(() => {
         const v = document.querySelector('.live-frame video');
@@ -5971,7 +5979,8 @@ try {
   const liveCard = page.getByRole('button', { name: '播放频道 测试电视一', exact: true }); await liveCard.waitFor();
   assert.equal(await liveCard.locator('.channel-cover').count(), 1, '频道封面可点击');
   await until(() => liveCard.locator('img').count().then(count => count === 0), '频道logo错误回退');
-  await liveCard.locator('.channel-fallback').getByText('测试电视一', { exact: true }).waitFor();
+  await liveCard.locator('.channel-fallback').getByText('TV', { exact: true }).waitFor();
+  await liveCard.locator('.channel-caption').getByText('测试电视一', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: '播放频道 未验证电视样例', exact: true }).count(), 0);
   await page.locator('.resource-progress').filter({ hasText: '后台正在探测' }).waitFor();
   await page.getByLabel('频道分组', { exact: true }).selectOption('测试频道');

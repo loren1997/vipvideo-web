@@ -43,6 +43,31 @@ test('satellite aliases share lines, targeted checks are bounded and temporary p
   assert.equal(calls.length, 4);
 });
 
+test('gala and regular labels stay with their own lines after merging and restoring a cached playlist in either order', async t => {
+  const rows = [
+    '#EXTINF:-1 tvg-id="same" group-title="常规",综合频道\nhttps://tv.example/main.m3u8',
+    '#EXTINF:-1 tvg-id="same" group-title="跨年",晚会专场\nhttps://tv.example/event.m3u8',
+  ];
+  for (const lines of [rows, [...rows].reverse()]) {
+    const config = { liveSources: [source] }, metadata = new Map();
+    const store = { config: () => config, meta: key => metadata.get(key), setMeta: (key, value) => metadata.set(key, value) };
+    const check = ({ channels }) => {
+      assert.equal(channels.length, 1);
+      const [channel] = channels;
+      assert.deepEqual(channel.streams.map(s => [s.url, s.channelName ?? channel.name, s.group ?? channel.group]).sort(), [
+        ['https://tv.example/event.m3u8', '晚会专场', '跨年'],
+        ['https://tv.example/main.m3u8', '综合频道', '常规'],
+      ]);
+    };
+    const live = createLive({ store, request: async () => response(['#EXTM3U', ...lines].join('\n')) });
+    t.after(() => live.stop());
+    check(await live.list(config));
+    const restored = createLive({ store, request: async () => response('offline', 503) });
+    t.after(() => restored.stop());
+    check(await restored.list(config, { refresh: true }));
+  }
+});
+
 test('manual probe recovers an empty verified list through both playlist and playback failure caches', async () => {
   const config = { liveSources: [source] };
   let time = 1000, lists = 0, checks = 0;

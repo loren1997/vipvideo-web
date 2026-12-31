@@ -2332,27 +2332,41 @@ async function switchSource(oldDetail, candidate, flow = { tried: new Set(), qua
 const galaPattern = /跨年|春晚|春节(?:联欢)?晚会|元宵(?:节)?晚会|新年音乐会|迎新晚会|中秋晚会|元旦晚会|春节联欢|除夕晚会|新春晚会|春節聯歡|元宵晚會|跨越新年|new year.s? eve/i;
 const galaMainChannels = /^(?:CCTV[-\s]?(?:1|3|4|8|13|15)(?!\d)|央视(?:综合|综艺|中文国际|音乐))/i;
 
-function isGala(channel) {
-  return galaPattern.test(channel.name) || galaPattern.test(channel.group) ||
-    channel.streams.some(stream => stream.status === 'ok' && galaPattern.test(stream.name));
+function galaLineKind(channel, stream) {
+  const label = [stream.channelName ?? channel.name, stream.group ?? channel.group, stream.name].filter(value => galaPattern.test(value)).join(' ');
+  if (!label) return 'regular';
+  const years = label.match(/(?:19[89]|20[0-9])\d/g);
+  const year = new Date(Date.now() + 8 * 3600000).getUTCFullYear();
+  return /回看|回放|重播|往届|历届|经典回顾|录播/.test(label) || (years && years.every(value => Number(value) < year)) ? 'archive' : 'special';
+}
+
+function galaKind(channel) {
+  const kinds = channel.streams.filter(stream => stream.status === 'ok').map(stream => galaLineKind(channel, stream));
+  if (kinds.includes('special')) return 'special';
+  return kinds.includes('regular') ? 'regular' : 'archive';
 }
 
 function galaChannels(channels) {
-  const special = [], candidates = [], seen = new Set();
+  const special = [], candidates = [], archives = [], seen = new Set();
   for (const channel of channels) {
     if (seen.has(channel.id)) continue;
     seen.add(channel.id);
-    if (isGala(channel)) special.push(channel);
+    const kind = galaKind(channel);
+    if (kind === 'special') special.push(channel);
+    else if (kind === 'archive') archives.push(channel);
     else if (galaMainChannels.test(channel.name) || channel.category === '卫视' || /卫视$/.test(channel.name)) candidates.push(channel);
   }
   const height = channel => liveQuality(channel.streams[preferredLiveLine(channel)])?.height || 0;
   special.sort((a, b) => height(b) - height(a));
   candidates.sort((a, b) => Number(galaMainChannels.test(b.name)) - Number(galaMainChannels.test(a.name)) || height(b) - height(a));
-  return special.concat(candidates);
+  archives.sort((a, b) => height(b) - height(a));
+  return special.concat(candidates, archives);
 }
 
 function galaLabel(channel) {
-  return isGala(channel) ? '晚会专线' : '常规频道 · 节目以实际播出为准';
+  const kind = galaKind(channel);
+  if (kind === 'archive') return '往届晚会与回放';
+  return kind === 'special' ? '晚会专线' : '常规频道 · 节目以实际播出为准';
 }
 
 async function renderLive(params, stamp) {
@@ -2419,7 +2433,7 @@ async function renderLive(params, stamp) {
   function drawChannels() {
     const visible = visibleChannels();
     heading.textContent = '频道 · ' + visible.length;
-    const signature = liveCategory + JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveCategory === '晚会直播' && isGala(item), liveQualityLabel(item.streams[preferredLiveLine(item)])]));
+    const signature = liveCategory + JSON.stringify(visible.map(item => [item.id, item.name, item.group, item.logo, liveCategory === '晚会直播' && galaKind(item), liveQualityLabel(item.streams[preferredLiveLine(item)])]));
     if (signature === renderedCards && list.childElementCount) return;
     renderedCards = signature;
     const focused = document.activeElement?.closest('.channel-card')?.dataset.channel;
@@ -2765,12 +2779,12 @@ function hlsInitialLevel(levels, quality) {
 
 function preferredLiveLine(channel, tried = new Set()) {
   const allowed = index => Number.isInteger(index) && channel.streams[index]?.status === 'ok' && !tried.has(index);
-  const gala = liveRemote?.getCategory() === '晚会直播' && isGala(channel);
-  if (!gala && allowed(channel.preferredLine)) return channel.preferredLine;
+  const kind = liveRemote?.getCategory() === '晚会直播' ? galaKind(channel) : null;
+  if (allowed(channel.preferredLine) && (!kind || (kind === 'regular' && galaLineKind(channel, channel.streams[channel.preferredLine]) === kind))) return channel.preferredLine;
   const choices = channel.streams.map((stream, index) => ({ index, quality: liveQuality(stream) })).filter(value => allowed(value.index));
   const penalty = item => {
     const stream = channel.streams[item.index];
-    return (gala && !galaPattern.test(stream.name) ? 2 : 0) + (stream.metrics?.unstable ? 1 : 0);
+    return (kind && galaLineKind(channel, stream) !== kind ? 2 : 0) + (stream.metrics?.unstable ? 1 : 0);
   };
   choices.sort((first, second) => penalty(first) - penalty(second) || (second.quality?.width * second.quality?.height || 0) - (first.quality?.width * first.quality?.height || 0) || (second.quality?.bandwidth || 0) - (first.quality?.bandwidth || 0));
   return choices[0]?.index ?? -1;
