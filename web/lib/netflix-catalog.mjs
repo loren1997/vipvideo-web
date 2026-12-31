@@ -285,18 +285,32 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
     activeProgress.completed = completed.size;
     activeProgress.total = coverageRegions.length;
     const rows = new Map(checkpoint?.rows.map(row => [`${row.kind}:${row.id}`, { ...row, regions: new Set(row.regions) }]));
-    async function scan(kind, region, regional, bounds = {}) {
+    async function scan(kind, region, regional, sort, bounds = {}) {
       const query = { language: 'zh-CN', include_adult: 'false', watch_region: region,
         with_watch_providers: byKind.get(kind), with_watch_monetization_types: 'flatrate|free|ads',
-        sort_by: kind === 'movie' ? 'title.asc' : 'name.asc', ...(kind === 'tv' ? { include_null_first_air_dates: 'true' } : {}), ...bounds };
-      async function page(number) {
+        sort_by: sort, ...(kind === 'tv' ? { include_null_first_air_dates: 'true' } : {}), ...bounds };
+      const drift = (page, message) => Object.assign(failure(`TMDB 地区片单${message}。`, 409), { page });
+      async function page(number, first) {
         try {
           const result = await fetchJson(`discover/${kind}`, { ...query, page: number }, signal);
-          if (result.page !== number || !Array.isArray(result.results) || result.results.length > 20
-            || !Number.isSafeInteger(result.total_results) || result.total_results < 0 || !Number.isSafeInteger(result.total_pages) || result.total_pages < 0
-            || result.total_results > 0 && (result.total_pages < number || !result.results.length || result.total_pages * 20 < Math.min(result.total_results, TMDB_PAGE_LIMIT * 20))
-            || result.total_results === 0 && (number !== 1 || result.total_pages > 1 || result.results.length > 0)) {
+          if (!Number.isSafeInteger(result.page) || !Array.isArray(result.results) || result.results.length > 20
+            || !Number.isSafeInteger(result.total_results) || result.total_results < 0 || !Number.isSafeInteger(result.total_pages) || result.total_pages < 0) {
             throw failure('TMDB 返回的地区片单页格式异常。');
+          }
+          if (result.page !== number) throw drift(number, `页码不符（返回第 ${result.page} 页）`);
+          if (first && first.total_results !== result.total_results) {
+            throw drift(number, `总数发生变化（${first.total_results} → ${result.total_results}）`);
+          }
+          if (first && first.total_pages !== result.total_pages) {
+            throw drift(number, `总页数发生变化（${first.total_pages} → ${result.total_pages}）`);
+          }
+          const pages = Math.ceil(result.total_results / 20);
+          if (pages === 0 ? result.total_pages > 1 : Math.min(pages, TMDB_PAGE_LIMIT) !== Math.min(result.total_pages, TMDB_PAGE_LIMIT)) {
+            throw drift(number, `总页数与总条数不符（${result.total_pages} 页，${result.total_results} 条）`);
+          }
+          const expected = Math.min(20, result.total_results - (number - 1) * 20);
+          if (result.results.length !== expected) {
+            throw drift(number, `条数不符（本页应有 ${expected} 条，实际 ${result.results.length} 条，共 ${result.total_pages} 页）`);
           }
           return result;
         } catch (error) {
@@ -310,22 +324,23 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         const min = bounds['vote_count.gte'] ?? 0, max = bounds['vote_count.lte'] ?? 2147483647;
         if (min >= max) throw failure('TMDB 地区片单超过接口分页上限。');
         const split = Math.floor((min + max) / 2);
-        const left = await scan(kind, region, regional, { 'vote_count.gte': min, 'vote_count.lte': split });
-        const right = await scan(kind, region, regional, { 'vote_count.gte': split + 1, 'vote_count.lte': max });
-        if (left + right !== first.total_results) throw failure('TMDB 地区片单在同步中发生变化，请稍后重试。', 409);
+        const left = await scan(kind, region, regional, sort, { 'vote_count.gte': min, 'vote_count.lte': split });
+        const right = await scan(kind, region, regional, sort, { 'vote_count.gte': split + 1, 'vote_count.lte': max });
+        if (left + right !== first.total_results) throw drift(1, `分区总数不符（应有 ${first.total_results} 条，实际 ${left + right} 条）`);
         return first.total_results;
       }
       function collect(result) {
         for (const raw of result.results) {
-          if (!numberId(raw?.id) || regional.has(raw.id)) throw failure('TMDB 地区片单在同步中发生变化，请稍后重试。', 409);
+          if (!numberId(raw?.id)) throw Object.assign(failure('TMDB 地区片单包含无效 ID。'), { page: result.page });
+          if (regional.has(raw.id)) throw drift(result.page, '出现重复 ID');
           const row = summarize(raw, kind);
           regional.set(raw.id, row);
         }
       }
       const previous = regional.size;
       collect(first);
-      for (let number = 2; number <= first.total_pages; number++) collect(await page(number));
-      if (regional.size - previous !== first.total_results) throw failure('TMDB 地区片单在同步中发生变化，请稍后重试。', 409);
+      for (let number = 2; number <= first.total_pages; number++) collect(await page(number, first));
+      if (regional.size - previous !== first.total_results) throw drift(first.total_pages, '去重后条数不符');
       return first.total_results;
     }
     function records() { return [...rows.values()].map(row => ({ ...row, regions: [...row.regions].sort() })); }
@@ -339,11 +354,14 @@ export function createNetflixCatalog({ token, request = networkRequest, now = Da
         try {
           for (kind of byKind.keys()) {
             const regional = new Map();
-            try { await scan(kind, region, regional); }
+            const sort = kind === 'movie' ? 'title.asc' : 'name.asc';
+            try { await scan(kind, region, regional, sort); }
             catch (error) {
               if (error.status !== 409) throw error;
+              // Never stitch pages from different orders or vote-count partitions.
+              // Changing the sort also avoids replaying the same cached page boundary.
               regional.clear();
-              await scan(kind, region, regional);
+              await scan(kind, region, regional, `original_${sort}`);
             }
             for (const row of regional.values()) if (row) next.push(row);
           }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -370,6 +370,101 @@ test('Netflix partitions a capped TMDB result and retries a region whose pages s
   assert.equal(synced.total, 10001);
   assert.equal(catalog.browse(query({ page: 334 })).items.length, 11);
   assert.equal(source.calls.filter(url => url.pathname.endsWith('/discover/movie') && !url.searchParams.has('vote_count.gte')).length, 2);
+});
+
+test('Netflix restarts only the affected market and type with a different sort when titles keep repeating', async t => {
+  const targets = { movie: 'JP', tv: 'US' };
+  const initialSort = { movie: 'title.asc', tv: 'name.asc' };
+  const source = mockRequest({ discover(url) {
+    const kind = url.pathname.endsWith('/movie') ? 'movie' : 'tv';
+    const page = Number(url.searchParams.get('page'));
+    if (url.searchParams.get('watch_region') !== targets[kind]) return response(url, list([], page));
+    const row = kind === 'movie' ? movie : tv;
+    const initial = url.searchParams.get('sort_by') === initialSort[kind];
+    const rows = Array.from({ length: 21 }, (_, index) => row(index + (initial ? 1 : 2)));
+    if (initial) rows[20] = rows[19];
+    return response(url, list(rows, page));
+  } });
+  const catalog = createNetflixCatalog({ token: TOKEN, now: () => NOW, request: source.request });
+  t.after(() => catalog.stop());
+  const result = await settled(catalog);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.coverageRegions, ['JP', 'US']);
+  for (const [kind, region] of Object.entries(targets)) {
+    const calls = source.calls.filter(url => url.pathname === `/3/discover/${kind}`);
+    assert.equal(calls.filter(url => url.searchParams.get('watch_region') !== region).length, 1);
+    const scans = calls.filter(url => url.searchParams.get('watch_region') === region)
+      .map(url => [url.searchParams.get('sort_by'), Number(url.searchParams.get('page'))]);
+    const initial = initialSort[kind], fallback = `original_${initial}`;
+    assert.deepEqual(scans, [[initial, 1], [initial, 2], [fallback, 1], [fallback, 2]]);
+    const ids = catalog.browse(query({ category: kind })).items.map(item => item.tmdb.id).sort((a, b) => a - b);
+    assert.deepEqual(ids, Array.from({ length: 21 }, (_, index) => index + 2));
+  }
+});
+
+for (const [problem, corrupt, reason, attempts] of [
+  ['changed total despite receiving the original count', data => { data.total_results++; }, /总数.*变化/, 2],
+  ['missing results', data => { data.results.pop(); }, /条数不足|条数不符|不完整/, 2],
+  ['invalid ID', data => { data.results[0].id = 0; }, /无效.*ID|ID.*无效/i, 1],
+]) {
+  test(`Netflix preserves the complete snapshot on persistent page errors (${problem})`, async t => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'vipvideo-netflix-pages-'));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const path = join(dataDir, 'netflix-tmdb-v1.json');
+    const saved = JSON.stringify({ version: 1, at: NOW, coverageRegions: ['JP'],
+      rows: [{ ...movie(111), kind: 'movie', regions: ['JP'], original_language: 'ja' }] });
+    await writeFile(path, saved);
+    const source = mockRequest({ countries: ['JP'], discover(url) {
+      const page = Number(url.searchParams.get('page'));
+      const rows = url.pathname.endsWith('/movie') ? Array.from({ length: 22 }, (_, index) => movie(index + 1)) : [];
+      const data = list(rows, page);
+      if (page === 2) corrupt(data);
+      return response(url, data);
+    } });
+    const catalog = createNetflixCatalog({ token: TOKEN, dataDir, now: () => NOW + 90000000, request: source.request });
+    t.after(() => catalog.stop());
+    const stale = await settled(catalog);
+    assert.match(stale.errors[0], /JP 电影第 2 页/);
+    assert.match(stale.errors[0], reason);
+    assert.equal(source.calls.filter(url => url.searchParams.get('page') === '2').length, attempts);
+    assert.ok(stale.stale && !stale.provisional);
+    assert.equal(stale.updatedAt, NOW);
+    assert.deepEqual(stale.items.map(item => item.id), ['tmdb:movie:111']);
+    assert.equal(await readFile(path, 'utf8'), saved);
+  });
+}
+
+test('Netflix withholds movies from a market with duplicate TV pages and resumes only that market after restart', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'vipvideo-netflix-tv-resume-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const source = mockRequest({ discover(url) {
+    const page = Number(url.searchParams.get('page')), isMovie = url.pathname.endsWith('/movie');
+    if (url.searchParams.get('watch_region') === 'US') return response(url, list(isMovie ? [movie(12)] : [], page));
+    if (isMovie) return response(url, list([movie(11), movie(12)], page));
+    return response(url, list([...Array.from({ length: 20 }, (_, index) => tv(index + 1)), tv(20)], page));
+  } });
+  const catalog = createNetflixCatalog({ token: TOKEN, dataDir, now: () => NOW, request: source.request });
+  t.after(() => catalog.stop());
+  const partial = await settled(catalog);
+  assert.match(partial.errors[0], /JP 剧集第 2 页.*重复/);
+  assert.ok(partial.provisional);
+  assert.deepEqual(partial.coverageRegions, ['US']);
+  assert.deepEqual(partial.items.map(item => [item.tmdb.id, item.availabilityRegions]), [[12, ['US']]]);
+  assert.equal(catalog.item('tmdb:tv:1'), undefined);
+  await catalog.stop();
+
+  const retry = mockRequest({ discover(url) {
+    return response(url, list(url.pathname.endsWith('/movie') ? [movie(13)] : [tv(21)], 1));
+  } });
+  const resumed = createNetflixCatalog({ token: TOKEN, dataDir, now: () => NOW, request: retry.request });
+  t.after(() => resumed.stop());
+  const complete = await settled(resumed);
+  assert.deepEqual(complete.errors, []);
+  assert.deepEqual(complete.coverageRegions, ['JP', 'US']);
+  assert.deepEqual(retry.calls.map(url => url.searchParams.get('watch_region')).filter(Boolean), ['JP', 'JP']);
+  assert.deepEqual(complete.items.map(item => item.tmdb.id).sort(), [12, 13]);
+  assert.deepEqual(resumed.item('tmdb:movie:12').availabilityRegions, ['US']);
+  assert.deepEqual(resumed.browse(query({ category: 'tv' })).items.map(item => item.tmdb.id), [21]);
 });
 
 test('Netflix detail keeps explicit season, episode and year without accepting arbitrary identities or adult records', async t => {
