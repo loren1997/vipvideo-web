@@ -11,6 +11,38 @@ import { DatabaseSync } from 'node:sqlite';
 const source = { id: 'one', name: '公开电视源', url: 'https://tv.example/channels/list.m3u', enabled: true };
 const response = (body, statusCode = 200) => Object.assign(Readable.from([body]), { statusCode, headers: {}, finalUrl: source.url });
 
+test('satellite aliases share lines, targeted checks are bounded and temporary player failures keep channels visible', async t => {
+  const config = { liveSources: [source] };
+  const list = '#EXTM3U\n#EXTINF:-1 tvg-id="other",Hunan TV (1080p)\nhttps://tv.example/slow.m3u8\n#EXTINF:-1 group-title="省级",湖南卫视\nhttps://tv.example/fast.m3u8\n#EXTINF:-1,甘肃卫视\nhttps://tv.example/gs.m3u8\n#EXTINF:-1,Gansu Satellite TV\nhttps://tv.example/gs-alt.m3u8\n#EXTINF:-1,湖南卫视国际\nhttps://tv.example/gs-int.m3u8';
+  const calls = [];
+  let time = 1000;
+  const live = createLive({ now: () => time, request: async () => response(list), playability: { async check({ url }, options) {
+    calls.push({ url, options });
+    const fast = url.endsWith('/fast.m3u8');
+    return { playable: true, live: true, checkedAt: time,
+      quality: { width: fast ? 1280 : 1920, height: fast ? 720 : 1080, source: 'manifest' },
+      metrics: { samples: 2, sampleMs: fast ? 180 : 4200, kbps: fast ? 3800 : 140 } };
+  } } });
+  t.after(() => live.stop());
+  const channels = (await live.list(config)).channels;
+  assert.deepEqual(channels.map(item => [item.name, item.streams.length]), [['湖南卫视', 2], ['甘肃卫视', 2], ['湖南卫视国际', 1]]);
+  const { id, streams } = channels[0];
+  assert.match(streams[0].id, /^[a-f0-9]{24}$/);
+  await Promise.all([live.probe(config, { id }), live.probe(config, { id })]);
+  await live.probe(config, { id });
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => call.options.live && call.options.refresh));
+  assert.equal((await live.list(config)).channels[0].preferredLine, 1);
+  live.feedback(streams[1].url, 'stall');
+  const penalized = (await live.list(config)).channels[0];
+  assert.equal(penalized.preferredLine, 0);
+  assert.equal(penalized.streams[1].status, 'ok');
+  assert.equal(penalized.streams[1].id, streams[1].id);
+  time += 15000;
+  await live.probe(config, { id });
+  assert.equal(calls.length, 4);
+});
+
 test('manual probe recovers an empty verified list through both playlist and playback failure caches', async () => {
   const config = { liveSources: [source] };
   let time = 1000, lists = 0, checks = 0;
@@ -253,6 +285,26 @@ function cacheStore(initial) {
   return { metadata, writes, setConfig(value) { config = value; },
     store: { config: () => config, meta: key => metadata.get(key), setMeta(key, value) { metadata.set(key, value); writes.push(key); } } };
 }
+
+test('pre-upgrade offline playlists merge satellite aliases and release a pinned child playlist', async t => {
+  const config = { liveSources: [source] }, state = cacheStore(config);
+  const rows = ['Hunan TV (1080p)', '湖南卫视高清'].map((name, index) => ({
+    id: String(index).repeat(24), name, group: '电视', logo: '',
+    streams: [{ source: source.id, url: 'https://tv.example/master-' + index + '.m3u8' }],
+  }));
+  state.metadata.set('live-playlists-v1', JSON.stringify({ one: { url: source.url, checkedAt: 1000, channels: rows } }));
+  state.metadata.set('live-health', JSON.stringify({ streams: {
+    [rows[1].streams[0].url]: { status: 'ok', checkedAt: 1000, playbackUrl: 'https://tv.example/expired.m3u8' },
+  } }));
+  const live = createLive({ store: state.store, now: () => 2000, request: async () => response('offline', 503) });
+  t.after(() => live.stop());
+  const { channels } = await live.list(config, { refresh: true });
+  assert.equal(channels.length, 1);
+  assert.equal(channels[0].name, '湖南卫视');
+  assert.equal(channels[0].preferredLine, 1);
+  assert.equal(channels[0].streams[1].playbackUrl, undefined);
+  assert.ok(channels[0].streams.every(row => row.stale && row.id));
+});
 
 test('a transient failed subscription uses its last successful list while retaining error status and cache timestamp', async () => {
   const config = { liveSources: [source] }, state = cacheStore(config);
@@ -616,6 +668,11 @@ test('packaged seed upgrades an old builtin SQLite playlist and preserves old an
   const live = createLive({ store: state.store, now: () => 2000, request: async () => response('GitHub offline', 503), playability: { async check({ url }) { return { playable: true, live: true, checkedAt: 2000, quality: { width: url === oldUrl ? 640 : 1920, height: url === oldUrl ? 360 : 1080, source: 'bitstream' }, playbackUrl: url }; } } });
   try {
     const cached = await live.list(config), heb = cached.channels.find(channel => channel.name === '河北卫视');
+    const hunan = cached.channels.filter(channel => channel.name === '湖南卫视');
+    assert.equal(hunan.length, 1);
+    assert.equal(new Set(hunan[0].streams.map(row => row.url)).size, 3);
+    assert.deepEqual(cached.channels.find(channel => channel.name === '甘肃卫视').streams.map(row => row.url),
+      ['https://live.gstv.com.cn/live/oxfhvoy.m3u8', 'http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_GANSU-HQ/G_GANSU-HQ.m3u8']);
     assert.ok(cached.channels.some(channel => channel.name === '安徽卫视')); assert.ok(cached.channels.some(channel => channel.name === '浙江卫视')); assert.equal(heb.streams[0].url, oldUrl); assert.ok(heb.streams.some(stream => stream.url === 'http://204.12.221.218:8181/3m1080p/hews.m3u8'));
     await live.list(config, { refresh: true }); await live.probe(config); await live.probe(config);
     const upgraded = (await live.list(config)).channels.find(channel => channel.name === '河北卫视'); assert.equal(upgraded.streams[0].url, oldUrl); assert.ok(upgraded.preferredLine > 0); assert.equal(upgraded.streams[upgraded.preferredLine].quality.height, 1080);

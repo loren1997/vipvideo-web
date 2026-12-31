@@ -617,6 +617,13 @@ public final class MainActivity extends Activity {
         if (television && browserShown() && webView != null) webView.requestFocus();
     }
 
+    private boolean livePage() {
+        String url = webView.getUrl();
+        if (!EndpointPolicy.sameOrigin(currentBase, url)) return false;
+        String route = Uri.parse(url).getFragment();
+        return route != null && (route.equals("live") || route.startsWith("live?"));
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         // A TV WebView can also dispatch BrowserBack into JavaScript. Keep one
         // owner for each remote key so one press never consumes two levels.
@@ -628,11 +635,31 @@ public final class MainActivity extends Activity {
             }
             return true;
         }
-        // Some TV WebViews consume the D-pad center as a native click before
-        // the page can handle it. Keep the real press/release and user gesture.
-        if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_BUTTON_A) {
+        boolean channel = key == KeyEvent.KEYCODE_CHANNEL_UP || key == KeyEvent.KEYCODE_CHANNEL_DOWN;
+        boolean keypad = key >= KeyEvent.KEYCODE_NUMPAD_0 && key <= KeyEvent.KEYCODE_NUMPAD_9;
+        boolean digit = key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9;
+        boolean center = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_BUTTON_A;
+        boolean enter = center || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        int mapped = center ? KeyEvent.KEYCODE_ENTER : key;
+        if ((channel || keypad || digit || enter) && event.hasNoModifiers() && livePage()) {
+            // Channel keys have no consistent WebView mapping. Own both edges,
+            // forwarding one press only. Never send text through JavaScript.
+            if (channel) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    String command = key == KeyEvent.KEYCODE_CHANNEL_UP ? "ChannelUp" : "ChannelDown";
+                    webView.evaluateJavascript(TV_CHANNEL_KEY + "('" + command + "')", null);
+                }
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() > 0) return true;
+            if (keypad) mapped = KeyEvent.KEYCODE_0 + (key - KeyEvent.KEYCODE_NUMPAD_0);
+            if (key == KeyEvent.KEYCODE_NUMPAD_ENTER) mapped = KeyEvent.KEYCODE_ENTER;
+        }
+        // Preserve the actual press/release and user gesture for fullscreen.
+        // D-pad arrows retain native repeats for scrolling long lists.
+        if (mapped != key) {
             event = new KeyEvent(event.getDownTime(), event.getEventTime(), event.getAction(),
-                    KeyEvent.KEYCODE_ENTER, event.getRepeatCount(), event.getMetaState(), event.getDeviceId(),
+                    mapped, event.getRepeatCount(), event.getMetaState(), event.getDeviceId(),
                     event.getScanCode(), event.getFlags(), event.getSource());
         }
         return super.dispatchKeyEvent(event);
@@ -730,6 +757,19 @@ public final class MainActivity extends Activity {
         })();
         """;
 
+    // Recheck the page when the renderer runs this queued event. A Back or
+    // logout may already have removed the live channel list.
+    private static final String TV_CHANNEL_KEY = """
+        (function(key){
+          if(location.hash.split('?')[0]!=='#live'||!document.querySelector('#app-view:not([hidden]) .live-layout'))return;
+          var target=document.activeElement||document.body;
+          if(target.isContentEditable||target.matches('input:not([type="range"]),textarea'))return;
+          var press=new KeyboardEvent('keydown',{key:key,bubbles:true,cancelable:true});
+          if(press.key!==key)Object.defineProperty(press,'key',{value:key});
+          target.dispatchEvent(press);
+        })
+        """;
+
     private static final String TV_FOCUS_SCRIPT = """
         (function(){
           if(window.__vipTvFocus)return;window.__vipTvFocus=true;document.documentElement.dataset.tv='true';
@@ -740,7 +780,7 @@ public final class MainActivity extends Activity {
             if(e.key==='Enter'&&current&&current.matches('input[type="checkbox"],input[type="radio"],input[type="button"],input[type="submit"]')){e.preventDefault();current.click();return;}
             if(current&&(current.matches('textarea,select,video,audio')||current.isContentEditable))return;
             if(current&&current.matches('input')&&!['ArrowUp','ArrowDown'].includes(e.key))return;
-            if(e.key==='Enter'&&current&&current.matches('button,a[href],[role="button"]')){e.preventDefault();current.click();return;}
+            if(e.key==='Enter'&&current&&current.matches('button,a[href],[role="button"]')){e.preventDefault();if(!e.repeat||location.hash.split('?')[0]!=='#live')current.click();return;}
             if(!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key))return;
             var candidates=Array.from(document.querySelectorAll('a[href],button,input,select,textarea,[tabindex]')).filter(function(v){var r=v.getBoundingClientRect();return !v.disabled&&v.tabIndex>=0&&r.width>0&&r.height>0&&getComputedStyle(v).visibility!=='hidden'});
             if(!candidates.length)return;

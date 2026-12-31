@@ -688,6 +688,25 @@ test('browse passes category, page and selected source to the configured catalog
   assert.deepEqual(received.options, { category: 'tv', page: '1', source: undefined, genre: '喜剧', year: '2024', country: '美国', platform: 'netflix', sort: 'release' });
 });
 
+test('live APIs accept channel-only probes and pin a selected stream even after line reordering', async t => {
+  const streamId = 'a'.repeat(24);
+  const second = { id: streamId, url: 'https://media.example/second.m3u8', type: 'hls' };
+  const channels = [{ id: 'hd', streams: [{ id: 'b'.repeat(24), url: 'https://media.example/first.m3u8', type: 'hls' }, second] }];
+  let probed, feedback, transcoded;
+  const live = { async list() { return { channels }; }, start() {}, async stop() {}, feedback(...args) { feedback = args; }, probe(config, options) { probed = options; } };
+  const transcoder = { async start(options) { transcoded = options.episode; return { id: 'test' }; }, async stop() {} };
+  const { call, login } = await running(t, { live, transcoder });
+  const cookie = await login();
+  assert.deepEqual((await (await call('/api/live/probe', { id: 'hd' }, cookie)).json()).channels, channels);
+  assert.deepEqual(probed, { id: 'hd' });
+  assert.equal((await (await call('/api/live/playback?id=hd&line=0&streamId=' + streamId, undefined, cookie)).json()).url, second.url);
+  assert.equal((await call('/api/live/playback?id=hd&line=0&streamId=' + 'c'.repeat(24), undefined, cookie)).status, 409);
+  assert.equal((await call('/api/transcode/start', { liveId: 'hd', line: 0, streamId }, cookie)).status, 200);
+  assert.equal(transcoded.url, second.url);
+  assert.equal((await call('/api/live/report', { id: 'hd', streamId, status: 'stall' }, cookie)).status, 200);
+  assert.deepEqual(feedback, [second.url, 'stall']);
+});
+
 test('live playback and compatible playback use the verified quality variant while reports keep the original line', async t => {
   const stream = { url: 'https://media.example/master.m3u8?token=origin', playbackUrl: 'https://media.example/1080.m3u8?token=high', type: 'hls', status: 'ok' };
   let reported, transcoded;

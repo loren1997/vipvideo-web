@@ -106,9 +106,11 @@ function variantQuality(value) {
   return size && width >= 32 && width <= 8192 && height >= 32 && height <= 4320 ? { width, height, source: 'manifest', ...(Number.isSafeInteger(bandwidth) && bandwidth > 0 && bandwidth <= 200_000_000 ? { bandwidth } : {}) } : undefined;
 }
 
-function playlist(text) {
+function playlist(text, liveProbe = false) {
   const lines = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/).map(line => line.trim());
   if (lines[0] !== '#EXTM3U') throw new Error('返回内容不是有效 HLS 清单');
+  const live = !lines.includes('#EXT-X-ENDLIST'), recent = [];
+  let gap = false, previousEnd, previousUri;
   let master = false, pending, key = null, map = null, range, sequence = 0; const children = [];
   for (const line of lines.slice(1)) {
     if (line.startsWith('#EXT-X-STREAM-INF:')) { master = true; pending = attributes(line); continue; }
@@ -125,14 +127,35 @@ function playlist(text) {
       if (!next.URI) throw new Error('HLS 初始化分片缺少链接');
       map = { ...next, key };
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) range = line.slice(line.indexOf(':') + 1);
+    else if (line === '#EXT-X-GAP') gap = true;
     else if (line && !line.startsWith('#')) {
-      if (!master) return { segment: line, key, map, range, sequence, live: !lines.includes('#EXT-X-ENDLIST') };
+      if (!master) {
+        if (!liveProbe || !live) return { segment: line, key, map, range, sequence, live };
+        // Live windows can have expired oldest entries. Carry the key, IV sequence
+        // and implicit byte offset of each complete segment, even across gaps.
+        if (range) {
+          if (!range.includes('@')) {
+            if (previousUri !== line || previousEnd === undefined) throw new Error('HLS 字节范围缺少起点');
+            range += '@' + previousEnd;
+          }
+          const spec = byteRange(range, Number.MAX_SAFE_INTEGER);
+          previousEnd = spec.offset + spec.length;
+        } else previousEnd = undefined;
+        previousUri = line;
+        if (!gap) {
+          recent.push({ segment: line, key, map, range, sequence, live });
+          if (recent.length > 2) recent.shift();
+        }
+        gap = false; range = undefined; sequence++;
+        continue;
+      }
       const declared = (pending?.CODECS || '').split(',').map(value => value.trim()).filter(Boolean);
       const audioOnly = declared.length > 0 && declared.every(value => /^(?:mp4a(?:\.[a-z0-9]+)*|aac(?:\.[a-z0-9]+)*|ac-3|ec-3|ac-4|opus|vorbis|flac|alac|mp3|joc|audio)$/i.test(value));
       if (pending && !audioOnly && children.length < 50) children.push({ uri: line, quality: variantQuality(pending), codecs: pending.CODECS || '', externalAudio: !!pending.AUDIO && lines.some(value => value.startsWith('#EXT-X-MEDIA:') && attributes(value).TYPE === 'AUDIO' && attributes(value)['GROUP-ID'] === pending.AUDIO && attributes(value).URI) });
       pending = undefined;
     }
   }
+  if (recent.length) return { ...recent.pop(), previous: recent.pop() };
   if (children.length) {
     const tier = value => /(?:hvc1|hev1|av01|vp09)/i.test(value.codecs) && !/(?:^|,)\s*(?:avc1|avc3)/i.test(value.codecs) ? 0 : 1;
     children.sort((a, b) => tier(b) - tier(a) || (b.quality?.height || 0) - (a.quality?.height || 0) || (b.quality?.bandwidth || 0) - (a.quality?.bandwidth || 0));
@@ -173,7 +196,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
     }
   }
 
-  async function inspect(episode) {
+  async function inspect(episode, liveProbe) {
     const deadline = Date.now() + TIMEOUT, responses = new Set();
     let expired = false, timer, evidence;
     const assertTime = scope => { if (expired || Date.now() >= deadline) throw new Error('播放探测超时（8 秒）'); if (scope && (scope.expired || Date.now() >= scope.deadline)) throw new Error('此 HLS 清晰度探测超时'); };
@@ -236,7 +259,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
         const base = response.finalUrl;
         if (base !== requested && visited.has(base)) throw new Error('HLS 清单循环引用');
         visited.add(base);
-        const data = playlist(await readText(response, PLAYLIST_LIMIT));
+        const data = playlist(await readText(response, PLAYLIST_LIMIT), liveProbe);
         if (data.children) {
           let lastError;
           const reasonable = data.children.filter(child => !child.quality || (child.quality.width <= 3840 && child.quality.height <= 2160));
@@ -255,7 +278,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
           }
           throw lastError || new Error('HLS 主清单没有可用的视频线路');
         }
-        async function decode(value, encryption, requireIv = false) {
+        async function decode(value, encryption, requireIv, sequence) {
           if (!encryption) return value;
           const keyUrl = validateUrl(new URL(encryption.URI, base)).href;
           if (!keys.has(keyUrl)) keys.set(keyUrl, (await sample(keyUrl, undefined, true, false, scope)).bytes);
@@ -265,23 +288,34 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
             iv = Buffer.from(encryption.IV.slice(2).padStart(32, '0'), 'hex');
           } else {
             if (requireIv) throw new Error('加密初始化分片缺少 IV');
-            iv = Buffer.alloc(16); iv.writeBigUInt64BE(BigInt(data.sequence), 8);
+            iv = Buffer.alloc(16); iv.writeBigUInt64BE(BigInt(sequence), 8);
           }
           if (value.length < 16) throw new Error('加密分片内容过短');
           const cipher = createDecipheriv('aes-128-cbc', keys.get(keyUrl), iv).setAutoPadding(false);
           return Buffer.concat([cipher.update(value.subarray(0, value.length - value.length % 16)), cipher.final()]);
         }
-        async function checkSample(uri, range, encryption, isMap = false) {
+        let samples = 0, sampleMs = 0, bytesRead = 0, unstable = false;
+        async function checkSample(uri, range, encryption, isMap = false, sequence = data.sequence) {
+          const start = Date.now();
           const value = await sample(validateUrl(new URL(uri, base)).href, range, false, true, scope);
-          const bytes = await decode(value.bytes, encryption, isMap);
+          const bytes = await decode(value.bytes, encryption, isMap, sequence);
           if (looksHtml(bytes) || !mediaBytes(bytes) || (!mediaType(value.headers) && /^(?:text\/html|application\/(?:json|xml))/i.test(String(value.headers['content-type'] || '')))) throw new Error('分片不是可用音视频内容');
+          if (!isMap) { samples++; sampleMs += Math.max(1, Date.now() - start); bytesRead += bytes.length; }
           return videoSize(bytes);
         }
         const mapped = data.map ? await checkSample(data.map.URI, data.map.BYTERANGE, data.map.key, true) : undefined;
         const dimensions = await checkSample(data.segment, data.range, data.key) || mapped;
+        const older = data.previous;
+        if (older && (scope?.deadline || deadline) - Date.now() > 800 && (older.segment !== data.segment || older.range !== data.range)) {
+          try { await checkSample(older.segment, older.range, older.key, false, older.sequence); }
+          catch { unstable = true; }
+        }
         assertTime(scope);
         const signedChild = [...new URL(base).searchParams].some(([key, value]) => new URL(episode.url).searchParams.get(key) !== value);
-        return { live: data.live, playbackUrl: externalAudio || signedChild ? episode.url : base, ...(dimensions || quality ? { quality: dimensions ? { ...quality, ...dimensions } : quality } : {}) };
+        // Keep adaptive variants and refreshable redirects for live players.
+        const metrics = liveProbe && data.live ? { samples, sampleMs, kbps: Math.round(bytesRead * 8 / sampleMs), unstable } : undefined;
+        return { live: data.live, playbackUrl: metrics || externalAudio || signedChild ? episode.url : base,
+          ...(metrics ? { metrics } : {}), ...(dimensions || quality ? { quality: dimensions ? { ...quality, ...dimensions } : quality } : {}) };
       }
       evidence = await hls(episode.url);
     }
@@ -294,23 +328,23 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
   }
 
   return {
-    check(episode, { retryFailed = false } = {}) {
+    check(episode, { retryFailed = false, live = false, refresh = false } = {}) {
       let value;
       try { value = identity(episode); } catch (error) { return Promise.resolve(result(false, error.message)); }
-      const key = keyOf(value), cached = get(key);
+      const key = (live ? 'live\n' : '') + keyOf(value), cached = !refresh && get(key);
       if (cached && (!retryFailed || (cached.playable && cached.live !== false))) return Promise.resolve(cached);
       if (flights.has(key)) return flights.get(key).promise;
       if (flights.size >= MAX_CACHE) return Promise.resolve(result(false, '播放探测队列已满，请稍后重试'));
       const flight = {};
-      flight.promise = admit(() => inspect(value)).then(probed => { const state = flight.override || probed; save(key, state); return state; }).finally(() => flights.delete(key));
+      flight.promise = admit(() => inspect(value, live)).then(probed => { const state = flight.override || probed; save(key, state); return state; }).finally(() => flights.delete(key));
       flights.set(key, flight);
       return flight.promise;
     },
-    report(episode, playable = false) {
+    report(episode, playable = false, { live = false } = {}) {
       let value;
       try { value = identity(episode); } catch (error) { return result(false, error.message); }
       const state = result(playable === true, playable === true ? undefined : '实际播放器无法解码或加载此媒体');
-      const key = keyOf(value);
+      const key = (live ? 'live\n' : '') + keyOf(value);
       if (flights.has(key)) flights.get(key).override = state;
       save(key, state);
       return state;

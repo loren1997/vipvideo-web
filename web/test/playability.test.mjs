@@ -14,6 +14,40 @@ function response(body = '', statusCode = 200, headers = {}, finalUrl) {
 const manifest = segment => `#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n${segment}\n#EXT-X-ENDLIST\n`;
 const successHead = () => response('', 200, { 'content-type': 'video/mp4', 'content-length': '100000' });
 
+test('live probes sample the two latest complete segments and retain an adaptive master', async () => {
+  const calls = [];
+  let failed;
+  const service = createPlayability({ request: async url => {
+    const file = new URL(url).pathname.slice(1);
+    calls.push(file);
+    if (file === 'video.m3u8') return response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nhi.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlo.m3u8\n');
+    if (file.endsWith('.m3u8')) return response('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:20\n#EXTINF:4,\nexpired.ts\n#EXTINF:4,\nolder.ts\n#EXTINF:4,\nlatest.ts\n');
+    return file === failed ? response('', 404) : response(ts);
+  } });
+  const result = await service.check(episode(), { live: true });
+  assert.equal(result.playbackUrl, episode().url);
+  assert.equal(result.metrics.samples, 2);
+  assert.deepEqual(calls, ['video.m3u8', 'hi.m3u8', 'latest.ts', 'older.ts']);
+  failed = 'older.ts';
+  const degraded = await service.check(episode(), { live: true, refresh: true });
+  assert.equal(degraded.playable, true);
+  assert.equal(degraded.metrics.unstable, true);
+  failed = 'latest.ts';
+  assert.equal((await service.check(episode(), { live: true, refresh: true })).playable, false);
+});
+
+test('rolling live byte ranges keep their offsets through skipped gap segments', async () => {
+  const ranges = [];
+  const service = createPlayability({ request: async (url, options) => {
+    if (url === episode().url) return response('#EXTM3U\n#EXT-X-BYTERANGE:752@0\nfile.ts\n#EXT-X-GAP\n#EXT-X-BYTERANGE:752\nfile.ts\n#EXT-X-BYTERANGE:752\nfile.ts\n');
+    ranges.push(options.headers.range);
+    return response(ts, 206);
+  } });
+  const result = await service.check(episode(), { live: true });
+  assert.equal(result.playable, true);
+  assert.deepEqual(ranges, ['bytes=1504-2255', 'bytes=0-751']);
+});
+
 test('MP4 HEAD keeps query parameters and requires successful supported media headers', async () => {
   const calls = [], heads = [];
   const service = createPlayability({ request: async (url, options) => { calls.push({ url, options }); const head = successHead(); heads.push(head); return head; }, now: () => 42 });

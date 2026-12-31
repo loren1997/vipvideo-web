@@ -11,6 +11,8 @@ async function script(file, name) {
 const install = await script('DocumentChooser', 'INSTALL');
 const close = await script('MainActivity', 'CLOSE_SUBTITLES');
 const tvBack = await script('MainActivity', 'TV_BACK') + close;
+const tvChannelKey = await script('MainActivity', 'TV_CHANNEL_KEY');
+const tvFocus = await script('MainActivity', 'TV_FOCUS_SCRIPT');
 const pageReady = await script('MainActivity', 'PAGE_READY');
 const browser = await chromium.launch({ headless: true, executablePath: process.env.BROWSER_EXECUTABLE, args: ['--mute-audio'] });
 try {
@@ -93,6 +95,43 @@ try {
     console.log('PASS Android TV single-level Back and old-page fallback', width, height);
   }
   console.log('PASS Android TV subtitle focus, Back, single-use document picker and frame isolation');
+  const live = await browser.newPage();
+  await live.setContent('<main id="app-view"><section class="live-layout"><button>直播频道</button><video tabindex="0"></video><input type="text"></section></main>');
+  await live.evaluate(() => {
+    location.hash = 'live?category=卫视';
+    window.channels = [];
+    window.starts = 0;
+    document.querySelector('button').onclick = () => window.starts++;
+    window.addEventListener('keydown', event => {
+      if (event.key === 'ChannelUp' || event.key === 'ChannelDown') {
+        event.preventDefault();
+        window.channels.push([event.key, event.target.tagName, event.defaultPrevented]);
+      }
+    });
+  });
+  await live.evaluate(tvFocus);
+  await live.evaluate(tvFocus);
+  await live.locator('button').focus();
+  await live.keyboard.down('Enter');
+  await live.keyboard.down('Enter');
+  await live.keyboard.up('Enter');
+  assert.equal(await live.evaluate(() => window.starts), 1);
+  const channel = key => live.evaluate(tvChannelKey + "('" + key + "')");
+  await channel('ChannelUp');
+  await live.locator('video').focus();
+  await channel('ChannelDown');
+  await live.locator('input').focus();
+  await channel('ChannelUp');
+  await live.keyboard.press('1');
+  assert.equal(await live.locator('input').inputValue(), '1');
+  await live.evaluate(() => { document.querySelector('video').focus(); location.hash = 'live-test'; });
+  await channel('ChannelUp');
+  await live.evaluate(() => { location.hash = 'live'; document.querySelector('main').hidden = true; });
+  await channel('ChannelDown');
+  await live.evaluate(() => { document.querySelector('main').hidden = false; document.querySelector('section').remove(); });
+  await channel('ChannelUp');
+  assert.deepEqual(await live.evaluate(() => window.channels), [['ChannelUp', 'BUTTON', true], ['ChannelDown', 'VIDEO', true]]);
+  console.log('PASS Android TV live channel keys, held Enter, text input and navigation isolation');
 } finally {
   await browser.close();
 }

@@ -558,6 +558,8 @@ try {
         if (holdDoomedMedia && url.includes('fail-doomed-')) await new Promise(ok => { releaseDoomedMedia = ok; });
         return route.fulfill({ status: 404, body: 'fixture failed media', headers: { 'Access-Control-Allow-Origin': '*' } });
       }
+      if (parsed.origin === 'https://fixtures.example' && /^\/(?:live-|initial-level-|quality-).*\.mp4$/.test(parsed.pathname))
+        return route.fulfill({ status: 200, contentType: 'video/mp4', body: videoMedia, headers: { 'Access-Control-Allow-Origin': '*', 'Accept-Ranges': 'bytes' } });
       if (url.startsWith('https://fixtures.example/')) return route.fulfill({ status: 200, contentType: 'audio/wav', body: media,
         headers: { 'Access-Control-Allow-Origin': '*', 'Accept-Ranges': 'bytes' } });
       return route.abort();
@@ -586,6 +588,66 @@ try {
     if (!(await panel.evaluate(element => element.open))) await panel.locator(':scope > summary').click();
     await until(() => panel.evaluate(element => element.open), `展开设置分区 ${title}`); return panel;
   }
+  async function verifyLiveRemote() {
+    const savedConfig = app.store.config(), before = app.store.list('history').length, firstError = errors.length;
+    const testChannels = ['湖南卫视', '甘肃卫视', 'CCTV1'].map((name, i) => ({
+      id: 'remote-' + i, name, category: i < 2 ? '卫视' : '央视', group: '遥控测试',
+      streams: ['主线路', '备用线路'].map((line, j) => ({ name: line, type: 'mp4', status: 'ok', url: 'https://fixtures.example/live-remote-' + i + '-' + j + '.mp4' }))
+    }));
+    const saved = channels.splice(0, channels.length, ...testChannels);
+    let isolated;
+    try {
+      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig({ ...savedConfig, liveSources: defaults.liveSources });
+      isolated = await context({ width: 1280, height: 720 }, true, false, '#live', 'VIPVideoWebTV');
+      const p = isolated.page, picture = p.locator('.live-frame video');
+      const key = value => p.keyboard.press(value);
+      const tuned = async (index, line = 0) => {
+        await until(() => picture.evaluate((v, src) => document.activeElement === v && !v.paused && v.videoWidth > 0
+          && v.currentTime > 0 && v.currentSrc.includes(src), 'live-remote-' + index + '-' + line).catch(() => false), '遥控起播并聚焦 ' + index + '/' + line);
+        assert.equal(await p.locator('.live-menu').count(), 0);
+      };
+      const focused = async (kind, text) => {
+        const selected = p.locator('.live-menu[data-kind="' + kind + '"] .live-menu-list button:focus');
+        await selected.waitFor(); assert.ok((await selected.innerText()).includes(text), '遥控焦点 ' + text);
+      };
+      const first = p.locator('.channel-card[data-channel="remote-0"]');
+      await first.focus(); await key('Enter'); await tuned(0);
+      await until(() => liveReports.some(r => r.id === 'remote-0' && r.status === 'ok'), '真实视频帧及媒体时间推进后上报');
+      await key('Enter'); await focused('channels', '湖南卫视');
+      await key('ArrowDown'); await focused('channels', '甘肃卫视'); await key('Enter'); await tuned(1);
+      await key('ArrowUp'); await tuned(0); await key('ArrowDown'); await tuned(1);
+      for (const [channelKey, index] of [['ChannelUp', 2], ['ChannelDown', 1]]) {
+        await picture.dispatchEvent('keydown', { key: channelKey, bubbles: true, cancelable: true }); await tuned(index);
+      }
+      await key('ArrowLeft'); await focused('categories', '全部频道');
+      await key('ArrowDown'); await focused('categories', '卫视'); await key('Enter');
+      await focused('channels', '甘肃卫视'); assert.equal(await p.locator('.live-menu-list button').count(), 2);
+      await key('Escape'); await tuned(1);
+      await key('3'); await key('Enter'); await tuned(2);
+      await key('1'); await key('Enter'); await tuned(0);
+      await key('ArrowRight'); await focused('lines', '主线路');
+      await key('ArrowDown'); await focused('lines', '备用线路'); await key('Enter'); await tuned(0, 1);
+      const probe = p.waitForRequest(r => new URL(r.url()).pathname === '/api/live/probe' && r.method() === 'POST');
+      await p.locator('#live-lines button').filter({ hasText: '重新检测本台' }).click();
+      assert.deepEqual((await probe).postDataJSON(), { id: 'remote-0' }); await tuned(0);
+      await key('ArrowRight'); await focused('lines', '主线路');
+      for (let i = 0; i < 3; i++) await key('ArrowDown');
+      await focused('lines', '全屏'); await key('Enter');
+      await p.waitForFunction(() => document.fullscreenElement?.matches('.live-frame'));
+      await key('ArrowDown'); await tuned(1);
+      assert.equal(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')), true, '遥控切台保留真实全屏');
+      await key('Enter'); await focused('channels', '甘肃卫视'); await key('ArrowUp'); await key('Enter'); await tuned(0);
+      assert.equal(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')), true, '全屏频道面板选台后仍保持全屏');
+      await p.evaluate(() => document.exitFullscreen());
+      assert.equal(app.store.list('history').length, before);
+      assert.deepEqual(errors.slice(firstError), []);
+      console.log('PASS 电视遥控真实视频起播、方向键及频道键、分类与线路、返回焦点、数字跨分类选台、本台重测和全屏换台');
+    } finally {
+      await isolated?.value.close(); channels.splice(0, channels.length, ...saved);
+      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig(savedConfig);
+    }
+  }
+
   async function verifyBitstreamInitialLevel() {
     const channel = { id: 'initial-level-satellite', name: '码流起始层样例', category: '卫视', group: '起始层样例', preferredLine: 0, streams: [{ name: '已验证H264动态主清单', status: 'ok', type: 'hls', url: 'https://fixtures.example/initial-level-master.m3u8?session=fixture', quality: { width: 1920, height: 1080, source: 'bitstream' } }] };
     channels.push(channel); let isolated;
@@ -4936,6 +4998,7 @@ try {
     console.log('PASS 首页平台筛选、夸克国家地区及年份标签、遥控焦点和每页100部分页');
   }
   if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
+  else if (process.argv.includes('--live-remote-only')) await verifyLiveRemote();
   else if (process.argv.includes('--home-pagination-only')) await verifyHomePagination();
   else if (process.argv.includes('--category-recovery-only')) await verifyCategoryRecovery();
   else if (process.argv.includes('--catalog-filters-only')) await verifyCatalogFilters();
@@ -5880,7 +5943,7 @@ try {
   liveProgress = null;
   console.log('PASS 直播海报/批间gap晚来频道、仅ok选项、保持既有卡片与原流URL/编号、后台失败同步、1秒/3秒/30秒巡检、播放政策与离页取消');
 
-  // 质量字段由后端清单/SPS测试证实；此处用WAV适配器只验证UI和原线路索引，不声称真实HD解码。
+  // 质量字段由后端清单/SPS测试证实；此处用固定视频样片验证UI和原线路索引，不声称真实HD解码。
   const qualityChannel = { id: 'quality-satellite', name: '卫视清晰度样例', category: '卫视', group: '上游原始分组', preferredLine: 3, streams: [
     { name: '名字HD但未核实', type: 'mp4', status: 'ok', url: 'https://fixtures.example/quality-nameHD.mp4' },
     { name: '已失败的高清线', type: 'hls', status: 'error', url: 'https://fixtures.example/quality-error.m3u8', quality: { width: 1920, height: 1080, source: 'manifest' } },
@@ -5939,6 +6002,7 @@ try {
   console.log('PASS 卫视/地方/央视入口、manifest/bitstream可信质量标记、HD名称不冒充质量、最高质量raw选线和故障720p备用、派生URL及Hls起始层、手机桌面');
   await verifyLibraryInteractions();
   await verifyBitstreamInitialLevel();
+  await verifyLiveRemote();
   await verifyHomePagination();
   await verifyAdSkipping();
   await verifyQuarantineStatus();

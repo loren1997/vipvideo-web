@@ -15,6 +15,27 @@ const PROBE_INTERVAL = 5000;
 const MANUAL_RETRY_INTERVAL = 15_000;
 const BUILTIN_URL = 'https://raw.githubusercontent.com/loren1997/vipvideo-web/main/web/live-presets.m3u';
 const adultChannel = /成人|情色|伦理|三级|限制级|\badult\b|\bxxx\b/i;
+const stableId = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
+// Only exact main-channel names may join different providers' TVG identifiers.
+// Provincial news, international and specialty channels must remain separate.
+const stations = new Map([
+  ['安徽', 'Anhui'], ['北京', 'BeijingSatellite'], ['重庆', 'Chongqing'], ['东方', 'Dragon'],
+  ['东南', 'Southeast'], ['甘肃', 'Gansu'], ['广东', 'Guangdong'], ['广西', 'Guangxi'],
+  ['贵州', 'Guizhou'], ['海南', 'Hainan'], ['河北', 'Hebei'], ['河南', 'Henan'], ['黑龙江', 'Heilongjiang'],
+  ['湖北', 'Hubei'], ['湖南', 'Hunan'], ['吉林', 'Jilin'], ['江苏', 'Jiangsu'], ['江西', 'Jiangxi'],
+  ['辽宁', 'Liaoning'], ['内蒙古', 'InnerMongolia'], ['宁夏', 'Ningxia'], ['青海', 'Qinghai'],
+  ['山东', 'Shandong'], ['山西', 'Shanxi'], ['陕西', 'Shaanxi'], ['四川', 'Sichuan'], ['天津', 'Tianjin'],
+  ['西藏', 'Tibet'], ['新疆', 'Xinjiang'], ['云南', 'Yunnan'], ['浙江', 'Zhejiang'],
+]);
+const satellites = new Map();
+for (const [region, roman] of stations) {
+  const name = region + '卫视', channel = { name, id: stableId(roman + 'TV.cn') };
+  for (const label of [name, roman + 'TV', roman + 'SatelliteTV']) satellites.set(normalize(label), channel);
+}
+function satellite(name) {
+  const key = normalize(name).replace(/衛視/g, '卫视').replace(/(?:[-_·]?(?:高清|超清|标清|fhd|hd|sd|uhd|4k|1080[pi]|720p)|\((?:\d+[pi]|hd|sd)\)|\[(?:geo-blocked|not24\/7)\])+$/i, '');
+  return satellites.get(key);
+}
 
 function channelCategory(channel) {
   const name = channel.name || '', group = channel.group || '';
@@ -29,11 +50,27 @@ function channelCategory(channel) {
 
 function trustedEvidence(record) {
   const output = {}, value = record?.quality;
+  const metrics = record?.metrics;
+  if (metrics && [1, 2].includes(metrics.samples) && Number.isSafeInteger(metrics.sampleMs) && metrics.sampleMs > 0 && metrics.sampleMs <= 8000
+    && Number.isSafeInteger(metrics.kbps) && metrics.kbps >= 0 && metrics.kbps <= 262144) {
+    output.metrics = { samples: metrics.samples, sampleMs: metrics.sampleMs, kbps: metrics.kbps, unstable: metrics.unstable === true,
+      latencyMs: Number.isSafeInteger(metrics.latencyMs) && metrics.latencyMs >= 0 ? metrics.latencyMs : metrics.sampleMs };
+  }
   if (value && ['manifest', 'bitstream'].includes(value.source) && Number.isSafeInteger(value.width) && value.width >= 32 && value.width <= 8192 && Number.isSafeInteger(value.height) && value.height >= 32 && value.height <= 4320) {
     output.quality = { width: value.width, height: value.height, source: value.source, ...(Number.isSafeInteger(value.bandwidth) && value.bandwidth > 0 && value.bandwidth <= 200_000_000 ? { bandwidth: value.bandwidth } : {}) };
   }
   if (typeof record?.playbackUrl === 'string' && record.playbackUrl.length <= 8192) try { output.playbackUrl = validateUrl(record.playbackUrl).href; } catch { /* 存储中的派生地址不能绕过公网限制。 */ }
   return output;
+}
+
+function lineCost(stream) {
+  const metrics = stream.metrics;
+  if (!metrics) return 1;
+  // The byte samples include request latency. Compare broad speed classes
+  // rather than treating a short burst as the sustained connection bitrate.
+  const ms = metrics.sampleMs / metrics.samples;
+  return (metrics.unstable ? 6 : 0) + (ms >= 1500 ? 4 : ms >= 600 ? 2 : 0)
+    + (metrics.samples < 2 ? 1 : 0) + (metrics.latencyMs >= 4000 ? 1 : 0);
 }
 
 function fairChannels(channels) {
@@ -58,7 +95,8 @@ function safeCachedChannels(rows, source) {
       const url = validateUrl(stream.url);
       let logo = '';
       try { if (typeof row.logo === 'string' && row.logo.length <= 2048 && row.logo) logo = validateUrl(row.logo).href; } catch { /* 不安全的标志不影响有效频道。 */ }
-      channels.push({ id: row.id, name: row.name, group: row.group, logo,
+      const station = satellite(row.name);
+      channels.push({ id: station?.id || row.id, name: station?.name || row.name, group: row.group, logo,
         streams: [{ url: url.href, type: /\.mp4$/i.test(url.pathname) ? 'mp4' : 'hls', name: source.name, source: source.id }] });
     } catch { /* 持久化列表必须重新经过公网链接校验，不能作为任意 URL 代理。 */ }
   }
@@ -89,10 +127,11 @@ export function parsePlaylist(body, source) {
       const group = String(attributes['group-title'] || (/^CCTV|^央视/i.test(tvg || name) ? '央视' : /CGTN|CETV/i.test(tvg || name) ? '新闻·教育' : /卫视|SatelliteTV/i.test(tvg || name) ? '卫视' : '地方及其他')).slice(0, 100);
       const cctv = /^CCTV[\s_-]*(\d{1,2})(\+|plus)?(?:[\s_-]*(?:综合|财经|综艺|中文国际|体育(?:赛事)?|电影|国防军事|军事|电视剧|纪录|科教|戏曲|社会与法|新闻|少儿|音乐|奥林匹克|农业农村|农业|高清|HD|FHD|UHD))*$/i.exec(cleanName);
       const identity = cctv && Number(cctv[1]) >= 1 && Number(cctv[1]) <= 17 ? `CCTV${Number(cctv[1])}${cctv[2] ? 'Plus' : ''}.cn` : tvg && !/^\d+$/.test(tvg) ? tvg : `${normalize(cleanName)}:${normalize(group)}`;
-      const id = createHash('sha256').update(identity).digest('hex').slice(0, 24);
+      const station = satellite(cleanName);
+      const id = station?.id || stableId(identity);
       let logo = '';
       try { if (attributes['tvg-logo']) logo = validateUrl(attributes['tvg-logo']).href; } catch { /* 无效标志不影响频道。 */ }
-      channels.push({ id, name: cleanName, group, logo, streams: [{ url: url.href, type: /\.mp4$/i.test(url.pathname) ? 'mp4' : 'hls', name: source.name, source: source.id }] });
+      channels.push({ id, name: station?.name || cleanName, group, logo, streams: [{ url: url.href, type: /\.mp4$/i.test(url.pathname) ? 'mp4' : 'hls', name: source.name, source: source.id }] });
       if (channels.length >= 2000) break;
     } catch { /* 不支持 UDP/RTSP、内网和带认证信息的地址。 */ }
   }
@@ -109,6 +148,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
   let loading = 0; const loadWaiting = [];
   let health = { sources: {}, streams: {}, cursor: 0, lastProbe: 0 };
   const playlists = new Map();
+  const targeted = new Map(), retries = new Map(), penalties = new Map();
   const localSeeds = new Map(); let seedText;
   let latestSources = new Map(), playlistsChanged = false;
   try {
@@ -122,7 +162,11 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         try {
           if (url.length > 8192 || !['ok', 'error'].includes(record?.status) || !Number.isFinite(record.checkedAt) || record.checkedAt < 0 || record.checkedAt > now()) return [];
           validateUrl(url);
-          return [[url, { status: record.status, checkedAt: record.checkedAt, ...(record.error ? { error: String(record.error).slice(0, 300) } : {}), ...trustedEvidence(record) }]];
+          const evidence = trustedEvidence(record);
+          // Pre-upgrade probes pinned a single variant, which can expire or
+          // overload the player even while the original master is healthy.
+          if (!evidence.metrics && evidence.playbackUrl !== url) delete evidence.playbackUrl;
+          return [[url, { status: record.status, checkedAt: record.checkedAt, ...(record.error ? { error: String(record.error).slice(0, 300) } : {}), ...evidence }]];
         } catch { return []; }
       }));
       if (!health.sources || typeof health.sources !== 'object' || Array.isArray(health.sources)) health.sources = {};
@@ -189,7 +233,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       for (const channel of result.channels) {
         if (!channels.has(channel.id)) channels.set(channel.id, { ...channel, streams: [] });
         const target = channels.get(channel.id);
-        for (const stream of channel.streams) if (!target.streams.some(existing => existing.url === stream.url)) target.streams.push(stream);
+        for (const stream of channel.streams) if (!target.streams.some(existing => existing.url === stream.url)) target.streams.push({ ...stream, id: stream.id || stableId(stream.url) });
         if (!target.logo && channel.logo) target.logo = channel.logo;
       }
     }
@@ -205,11 +249,12 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         if (stream.status === 'ok') Object.assign(stream, trustedEvidence(record));
       }
       const candidates = channel.streams.map((stream, line) => ({ stream, line })).filter(({ stream }) => stream.status === 'ok');
-      candidates.sort((a, b) => (b.stream.quality?.height || 0) - (a.stream.quality?.height || 0) || (b.stream.quality?.width || 0) - (a.stream.quality?.width || 0) || (b.stream.quality?.bandwidth || 0) - (a.stream.quality?.bandwidth || 0));
+      const score = stream => lineCost(stream) + (penalties.get(stream.url) > now() ? 12 : 0);
+      candidates.sort((a, b) => score(a.stream) - score(b.stream) || (b.stream.quality?.height || 0) - (a.stream.quality?.height || 0) || (b.stream.quality?.width || 0) - (a.stream.quality?.width || 0) || (b.stream.quality?.bandwidth || 0) - (a.stream.quality?.bandwidth || 0));
       if (candidates.length) channel.preferredLine = candidates[0].line;
     }
     const urls = [...new Set(copy.channels.flatMap(channel => channel.streams.map(stream => stream.url)))];
-    Object.assign(copy, { backgroundMode: lowBackground ? 'low' : 'normal', probeIntervalMs: probeInterval, probeBudget: lowBackground ? 5 : 20, probing: !!probeJob || !!cache?.promise, checkedStreams: urls.filter(url => health.streams[url]?.checkedAt <= now() && now() - health.streams[url].checkedAt < HEALTH_AGE).length, totalStreams: urls.length, lastProbe: health.lastProbe });
+    Object.assign(copy, { backgroundMode: lowBackground ? 'low' : 'normal', probeIntervalMs: probeInterval, probeBudget: lowBackground ? 5 : 20, probing: !!probeJob || !!targeted.size || !!cache?.promise, checkedStreams: urls.filter(url => health.streams[url]?.checkedAt <= now() && now() - health.streams[url].checkedAt < HEALTH_AGE).length, totalStreams: urls.length, lastProbe: health.lastProbe });
     copy.channels.sort((a, b) => Number(b.streams.some(stream => stream.status === 'ok')) - Number(a.streams.some(stream => stream.status === 'ok')));
     copy.channels = copy.channels.slice(0, PLAYLIST_LIMIT);
     return copy;
@@ -232,6 +277,39 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
   }
   async function takeSlot() { if (loading >= 2) await new Promise(done => loadWaiting.push(done)); else loading++; }
   function releaseSlot() { const next = loadWaiting.shift(); if (next) next(); else loading--; }
+  async function checkLine(url, valid, retryFailed, refresh = false) {
+    const before = health.streams[url];
+    await takeSlot();
+    try {
+      if (!valid() || health.streams[url] !== before) return;
+      const began = now();
+      const result = await playability.check({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' },
+        { live: true, retryFailed, refresh });
+      if (!valid() || health.streams[url] !== before) return;
+      const playable = result.playable && result.live !== false, latencyMs = Math.max(0, now() - began);
+      const evidence = trustedEvidence(result);
+      if (evidence.metrics) evidence.metrics.latencyMs = latencyMs;
+      health.streams[url] = { status: playable ? 'ok' : 'error', checkedAt: result.checkedAt ?? now(), latencyMs,
+        ...(playable ? evidence : { error: result.live === false ? '这是结束的点播清单，不能作为实时频道' : result.error || '线路暂不可播放' }) };
+    } catch (error) {
+      if (valid() && health.streams[url] === before) health.streams[url] = { status: 'error', checkedAt: now(), error: error.message };
+    } finally { releaseSlot(); }
+  }
+  async function probeChannel(config, id) {
+    const signature = JSON.stringify(config.liveSources);
+    const valid = () => !stopping && (!store?.config || signature === JSON.stringify(store.config().liveSources));
+    const result = await service.list(config);
+    const channel = result.channels.find(item => item.id === id);
+    if (!channel || !valid()) throw failure('直播频道已变更，请刷新列表', 409);
+    if (retries.get(id) > now()) return;
+    retries.set(id, now() + MANUAL_RETRY_INTERVAL);
+    if (retries.size > 256) retries.delete(retries.keys().next().value);
+    const lines = [...channel.streams].sort((a, b) => (health.streams[a.url]?.checkedAt || 0) - (health.streams[b.url]?.checkedAt || 0));
+    await Promise.all(lines.slice(0, 3).map(stream => checkLine(stream.url, valid, true, true)));
+    if (!valid()) return;
+    health.lastProbe = now();
+    persist();
+  }
   function schedule(delay = probeInterval) {
     if (!started || stopping) return;
     clearTimeout(timer);
@@ -323,8 +401,15 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       if (entry.result && !refresh) { entry.promise.catch(error => logger.error('直播列表后台更新失败', error)); return view(entry.result); }
       return view(await entry.promise);
     },
-    async probe(config, { background = false } = {}) {
+    async probe(config, { background = false, id } = {}) {
       if (stopping) return;
+      if (id !== undefined) {
+        if (targeted.has(id)) return targeted.get(id);
+        if (targeted.size >= 2) throw failure('正在检查其他频道，请稍后重试', 429);
+        const job = probeChannel(config, id).finally(() => targeted.delete(id));
+        targeted.set(id, job);
+        return job;
+      }
       if (probeJob) return probeJob;
       probeJob = (async () => {
         const signature = JSON.stringify((config.liveSources || []).filter(source => source.enabled !== false));
@@ -370,18 +455,8 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         let next = 0;
         await Promise.all(Array.from({ length: Math.min(lowProbe ? 1 : 2, sample.length) }, async () => {
           while (unchanged() && next < sample.length) {
-            const url = sample[next++], began = now(), before = health.streams[url];
-            await takeSlot();
-            try {
-              if (!unchanged() || health.streams[url] !== before) continue;
-              const result = await playability.check({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' },
-                { retryFailed: recover && before?.status === 'error' });
-              if (!unchanged() || health.streams[url] !== before) continue;
-              const playable = result.playable && result.live !== false;
-              health.streams[url] = { status: playable ? 'ok' : 'error', checkedAt: result.checkedAt ?? now(), latencyMs: Math.max(0, now() - began),
-                ...(playable ? trustedEvidence(result) : { error: result.live === false ? '这是结束的点播清单，不能作为实时频道' : result.error || '线路暂不可播放' }) };
-            } catch (error) { if (unchanged() && health.streams[url] === before) health.streams[url] = { status: 'error', checkedAt: now(), error: error.message }; }
-            finally { releaseSlot(); }
+            const url = sample[next++];
+            await checkLine(url, unchanged, recover && health.streams[url]?.status === 'error');
           }
         }));
         if (!unchanged()) return service.status(store?.config?.() || config);
@@ -395,8 +470,14 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       })().finally(() => { probeJob = null; });
       return probeJob;
     },
+    feedback(url, status) {
+      // One device's decoder/network failure must not blacklist the channel.
+      if (status === 'ok') { penalties.delete(url); return; }
+      penalties.set(url, now() + 5 * 60000);
+      if (penalties.size > 256) penalties.delete(penalties.keys().next().value);
+    },
     report(url, status) {
-      playability.report?.({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' }, status === 'ok');
+      playability.report?.({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' }, status === 'ok', { live: true });
       health.streams[url] = { status, checkedAt: now(), ...(status === 'ok' ? trustedEvidence(health.streams[url]) : {}) };
       health.streams = Object.fromEntries(Object.entries(health.streams).sort((a, b) => b[1].checkedAt - a[1].checkedAt).slice(0, HEALTH_LIMIT));
       persist();
@@ -406,7 +487,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       started = true; stopping = false;
       schedule(0);
     },
-    async stop() { started = false; stopping = true; clearTimeout(timer); await Promise.allSettled([probeJob, cache?.promise].filter(Boolean)); },
+    async stop() { started = false; stopping = true; clearTimeout(timer); await Promise.allSettled([probeJob, cache?.promise, ...targeted.values()].filter(Boolean)); },
   };
   return service;
 }

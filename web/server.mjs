@@ -121,6 +121,17 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   const adService = adMarkers ?? createAdMarkers();
   const discoveryService = discovery ?? createSourceDiscovery({ store, request: homeRequest, maintenance: sourceService, playability: playabilityService, logger });
   const liveService = live ?? createLive({ store, request: homeRequest, logger, playability: playabilityService });
+  function liveLine(channel, line, streamId) {
+    if (!channel || !Number.isSafeInteger(line) || line < 0) throw badRequest('请选择有效的频道和线路');
+    if (streamId !== undefined) {
+      if (typeof streamId !== 'string' || !/^[a-f0-9]{24}$/.test(streamId)) throw badRequest('直播线路标识无效');
+      const stream = channel.streams.find(row => row.id === streamId);
+      if (!stream) throw Object.assign(new Error('直播线路已变更，请刷新频道列表'), { status: 409 });
+      return stream;
+    }
+    if (!channel.streams[line]) throw badRequest('请选择有效的频道和线路');
+    return channel.streams[line];
+  }
   const ratingService = ratings ?? createRatings({ store });
   const danmakuService = danmaku ?? createDanmaku({ store });
   const transcodeService = transcoder ?? createTranscoder({ media, logger });
@@ -515,7 +526,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           } else if (body?.liveId !== undefined) {
             const result = await liveService.list(snapshot);
             const channel = result.channels.find(item => item.id === text(body.liveId, '频道标识', 200));
-            selected = channel?.streams[line];
+            selected = liveLine(channel, line, body.streamId);
             if (selected?.playbackUrl) selected = { ...selected, url: selected.playbackUrl };
             unchanged = () => JSON.stringify(snapshot.liveSources) === JSON.stringify(store.config().liveSources);
             if (position !== 0 || speed !== 1) throw badRequest('直播兼容播放不支持跳转或倍速');
@@ -573,8 +584,9 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
             ? { ...result, channels: result.channels.filter(channel => channel.streams.some(stream => stream.status === 'ok')) } : result);
         }
         if (path === '/api/live/probe' && method === 'POST') {
-          await readBody(req);
-          await liveService.probe?.(store.config());
+          const input = await readBody(req);
+          if (input?.id !== undefined && (typeof input.id !== 'string' || !/^[\w-]{1,80}$/.test(input.id))) throw badRequest('频道标识无效');
+          await liveService.probe?.(store.config(), input?.id === undefined ? undefined : { id: input.id });
           return json(res, 200, await liveService.list(store.config()));
         }
         if (path === '/api/live/playback' && method === 'GET') {
@@ -583,8 +595,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           if (JSON.stringify(snapshot.liveSources) !== JSON.stringify(store.config().liveSources)) throw Object.assign(new Error('直播源已修改，请刷新频道列表'), { status: 409 });
           const channel = result.channels.find(item => item.id === url.searchParams.get('id'));
           const line = Number(url.searchParams.get('line') ?? 0);
-          if (!channel || !Number.isSafeInteger(line) || line < 0 || !channel.streams[line]) throw badRequest('请选择有效的频道和线路');
-          const stream = channel.streams[line];
+          const stream = liveLine(channel, line, url.searchParams.get('streamId') ?? undefined);
           return json(res, 200, media.playback({ lines: [{ episodes: [{ ...stream, url: stream.playbackUrl || stream.url }] }] }, 0, 0));
         }
         if (path === '/api/live/report' && method === 'POST') {
@@ -592,9 +603,11 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const snapshot = store.config();
           const result = await liveService.list(snapshot);
           if (JSON.stringify(snapshot.liveSources) !== JSON.stringify(store.config().liveSources)) throw Object.assign(new Error('直播源已修改，请刷新频道列表'), { status: 409 });
-          const stream = result.channels.find(channel => channel.id === body?.id)?.streams[body?.line];
-          if (!stream || !Number.isSafeInteger(body.line) || !['ok', 'error'].includes(body.status)) throw badRequest('频道播放报告格式不正确');
-          liveService.report?.(stream.url, body.status);
+          if (!['ok', 'error', 'stall'].includes(body?.status)) throw badRequest('频道播放报告格式不正确');
+          const channel = result.channels.find(item => item.id === body.id);
+          const stream = liveLine(channel, body.line === undefined && body.streamId !== undefined ? 0 : body.line, body.streamId);
+          if (liveService.feedback) liveService.feedback(stream.url, body.status);
+          else liveService.report?.(stream.url, body.status);
           return json(res, 200, { ok: true });
         }
         if (path === '/api/ratings' && method === 'GET') {
