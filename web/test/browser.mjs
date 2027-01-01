@@ -812,6 +812,9 @@ try {
       isolated = await context({ width: 960, height: 540 }, true, false, '#home', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
       await checkHunanStation(isolated.page);
       await isolated.value.close(); isolated = null;
+      isolated = await context({ width: 960, height: 540 }, true, false, '#home', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
+      await checkHunanProgram(isolated.page);
+      await isolated.value.close(); isolated = null;
       for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
         isolated = await context(viewport, true, false, '#home');
         const p = isolated.page;
@@ -984,6 +987,53 @@ try {
       assert.ok(playback.every(id => id === primary.id || id === backup.id), '不请求未标台源的播放地址');
       assert.deepEqual(bypass, [], '旧电视台源始终走兼容转码');
       console.log('PASS 湖南卫视台源优先、自动 720p 转码、备用台源出画、目录重排后耗尽即停');
+    }
+
+    async function checkHunanProgram(p) {
+      // Only two usable programme feeds: the three-attempt cap must not be
+      // what stops the player from opening the station promo or a relay.
+      const streams = [
+        { name: '湖南台宣传片', stationFeed: true, height: 1080 },
+        { name: '普通混合线路', height: 720 },
+        { name: '不可用节目源', programFeed: true, status: 'error', height: 1080 },
+        { name: '节目高清', programFeed: true, height: 720 },
+        { name: '节目全高清', programFeed: true, height: 1080 }
+      ].map(({ height, ...line }, index) => ({
+        id: String(index + 1).repeat(24), type: 'hls', status: 'ok', ...line,
+        quality: { width: height === 720 ? 1280 : 1920, height, source: 'bitstream' }
+      }));
+      const channel = { id: 'hunan-tv', name: '湖南卫视', category: '卫视', preferredLine: 0, streams };
+      const plays = [], manifests = [], starts = [];
+      await p.clock.install();
+      await p.route(url => url.origin === base && ['/api/live', '/api/live/probe', '/api/live/playback'].includes(url.pathname), route => {
+        const url = new URL(route.request().url());
+        if (url.pathname !== '/api/live/playback') return route.fulfill({ json: { channels: [channel], failedSources: [], probing: false } });
+        const line = Number(url.searchParams.get('line'));
+        plays.push({ line, streamId: url.searchParams.get('streamId') });
+        return route.fulfill({ json: { type: 'hls', url: '/hunan-program-direct-' + line + '.m3u8', proxyUrl: '/hunan-program-proxy-' + line + '.m3u8' } });
+      });
+      await p.route('**/api/transcode/start', route => {
+        starts.push(route.request().postDataJSON().streamId);
+        return route.fulfill({ status: 409, json: { error: '节目源无需转码' } });
+      });
+      await p.route('**/hunan-program-*.m3u8', route => {
+        manifests.push(new URL(route.request().url()).pathname);
+        return route.fulfill({ status: 409, body: '节目已变更' });
+      });
+      await p.addScriptTag({ url: base + '/vendor/hls.min.js' });
+      await p.locator('.category-tabs').waitFor();
+      await p.locator('nav a[href="#live"]').focus(); await p.keyboard.press('Enter');
+      await p.locator('.channel-card[data-channel="hunan-tv"]').focus(); await p.keyboard.press('Enter');
+      const prompt = p.locator('.live-frame .live-play-prompt').filter({ hasText: /切换线路/ });
+      await prompt.waitFor();
+      await p.clock.fastForward(31000);
+      assert.deepEqual(plays, [4, 3].map(line => ({ line, streamId: streams[line].id })), '节目源按 1080p、720p 尝试，409 后不混入宣传片、失效节目源或普通源');
+      assert.deepEqual(manifests, ['/hunan-program-proxy-4.m3u8', '/hunan-program-proxy-3.m3u8'], '节目源每条经代理请求一次，不重试直连');
+      assert.deepEqual(starts, [], '旧电视节目源不启动兼容转码');
+      assert.ok(await prompt.evaluate(el => document.fullscreenElement?.contains(el) && el.getBoundingClientRect().height > 0), '耗尽节目源后全屏保留切线提示');
+      await p.keyboard.press('ArrowRight');
+      await p.locator('.live-frame .live-menu[data-kind="lines"] .live-menu-list button:focus').waitFor();
+      console.log('PASS 湖南卫视节目源优先、1080p 到 720p 仅代理切线、409 不混源、全屏提示与右键线路菜单');
     }
 
     async function checkBlockedStart(p) {

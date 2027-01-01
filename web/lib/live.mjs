@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { request as networkRequest, readText, validateUrl } from './network.mjs';
 import { createPlayability } from './playability.mjs';
 
@@ -73,19 +73,26 @@ function lineCost(stream) {
     + (metrics.samples < 2 ? 1 : 0) + (metrics.latencyMs >= 4000 ? 1 : 0);
 }
 
-// Derive the station from the canonical channel and actual line, never a
+// Derive feed type from the canonical channel and actual line, never a
 // subscription flag, a query parameter or an index in a merged playlist.
-function isStationFeed(channel, stream) {
-  if (channel.name !== '湖南卫视' || (stream.channelName ?? channel.name) !== channel.name) return false;
+function feedType(channel, stream) {
+  if (channel.name !== '湖南卫视' || (stream.channelName ?? channel.name) !== channel.name) return;
+  if (isHunanProgramUrl(stream.url)) {
+    if (!stream.playbackUrl || stream.playbackUrl === stream.url) return 'programFeed';
+    return;
+  }
   const matches = value => {
     const url = validateUrl(value);
     return (url.hostname === 'mgtv.com' || url.hostname.endsWith('.mgtv.com')) && url.pathname.includes('HNWSZGST');
   };
-  try { return matches(stream.url) && (!stream.playbackUrl || stream.playbackUrl === stream.url || matches(stream.playbackUrl)); }
-  catch { return false; }
+  try {
+    if (matches(stream.url) && (!stream.playbackUrl || stream.playbackUrl === stream.url || matches(stream.playbackUrl))) return 'stationFeed';
+  } catch { return; }
 }
 
-const stationFirst = (a, b) => Number(b.stationFeed === true) - Number(a.stationFeed === true);
+const feedRank = stream => stream.programFeed ? 2 : stream.stationFeed ? 1 : 0;
+const feedFirst = (a, b) => feedRank(b) - feedRank(a);
+const healthyFeedRank = stream => stream.penalized || stream.metrics?.unstable ? 0 : feedRank(stream);
 
 function fairChannels(channels) {
   const buckets = new Map(['卫视', '地方', '新闻·教育', '体育', '少儿', '央视', '其他'].map(category => [category, []]));
@@ -152,6 +159,21 @@ export function parsePlaylist(body, source) {
   return channels;
 }
 
+// Only the packaged file defines program URLs, including each port and query.
+// Remote updates and persisted playlists never expand this list.
+const bundled = (() => {
+  try {
+    const text = readFileSync(new URL('../live-presets.m3u', import.meta.url), 'utf8');
+    const rows = parsePlaylist(text, { id: 'live-presets', name: '', url: BUILTIN_URL });
+    const urls = rows.filter(channel => channel.name === '湖南卫视').map(channel => channel.streams[0].url);
+    return { text, urls };
+  } catch (error) { return { error, urls: [] }; }
+})();
+export const HUNAN_PROGRAM_URLS = Object.freeze(bundled.urls);
+export function isHunanProgramUrl(url) {
+  return HUNAN_PROGRAM_URLS.includes(url instanceof URL ? url.href : url);
+}
+
 // Catalogs retain the original line order. Playback resolves the opaque line ID
 // against the current server-side playlist, including any signed variant URL.
 export function liveCatalog(result) {
@@ -160,8 +182,9 @@ export function liveCatalog(result) {
     channels: result.channels.map(channel => ({
       ...channel,
       streams: channel.streams.map(stream => {
-        const { url, playbackUrl, stationFeed, ...line } = stream;
-        if (isStationFeed(channel, stream)) line.stationFeed = true;
+        const { url, playbackUrl, stationFeed, programFeed, ...line } = stream;
+        const feed = feedType(channel, stream);
+        if (feed) line[feed] = true;
         return line;
       }),
     })),
@@ -179,7 +202,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
   let health = { sources: {}, streams: {}, cursor: 0, lastProbe: 0 };
   const playlists = new Map();
   const targeted = new Map(), retries = new Map(), penalties = new Map();
-  const localSeeds = new Map(); let seedText;
+  const localSeeds = new Map();
   let latestSources = new Map(), playlistsChanged = false;
   try {
     const text = store?.meta('live-health');
@@ -270,8 +293,10 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
           const name = stream.channelName ?? channel.name, group = stream.group ?? channel.group;
           const line = { ...stream, id: stream.id || stableId(stream.url),
             ...(name !== target.name ? { channelName: name } : {}), ...(group !== target.group ? { group } : {}) };
-          if (isStationFeed(target, line)) line.stationFeed = true;
-          else delete line.stationFeed;
+          delete line.stationFeed;
+          delete line.programFeed;
+          const feed = feedType(target, line);
+          if (feed) line[feed] = true;
           target.streams.push(line);
         }
         if (!target.logo && channel.logo) target.logo = channel.logo;
@@ -287,16 +312,20 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         const record = health.streams[stream.url];
         stream.status = record && record.checkedAt <= now() && now() - record.checkedAt < HEALTH_AGE ? record.status : 'unknown';
         if (stream.status === 'ok') Object.assign(stream, trustedEvidence(record));
-        if (stream.stationFeed && !isStationFeed(channel, stream)) delete stream.stationFeed;
+        if (stream.playbackUrl && stream.url !== stream.playbackUrl && !feedType(channel, stream)) {
+          delete stream.stationFeed;
+          delete stream.programFeed;
+        }
         if (channel.name === '湖南卫视' && penalties.get(stream.url) > now()) stream.penalized = true;
       }
       const candidates = channel.streams.map((stream, line) => ({ stream, line })).filter(({ stream }) => stream.status === 'ok');
-      const score = stream => {
-        if (penalties.get(stream.url) > now()) return lineCost(stream) + 12;
-        // A healthy station feed beats a quicker relay even at lower resolution.
-        return stream.stationFeed && !stream.metrics?.unstable ? lineCost(stream) - 8 : lineCost(stream);
-      };
-      candidates.sort((a, b) => score(a.stream) - score(b.stream) || (b.stream.quality?.height || 0) - (a.stream.quality?.height || 0) || (b.stream.quality?.width || 0) - (a.stream.quality?.width || 0) || (b.stream.quality?.bandwidth || 0) - (a.stream.quality?.bandwidth || 0));
+      const score = stream => lineCost(stream) + (penalties.get(stream.url) > now() ? 12 : 0);
+      candidates.sort(({ stream: a }, { stream: b }) => {
+        const rank = healthyFeedRank(b) - healthyFeedRank(a);
+        const height = (b.quality?.height || 0) - (a.quality?.height || 0);
+        return rank || (a.programFeed && healthyFeedRank(a) ? height : 0) || score(a) - score(b)
+          || height || (b.quality?.width || 0) - (a.quality?.width || 0) || (b.quality?.bandwidth || 0) - (a.quality?.bandwidth || 0);
+      });
       if (candidates.length) channel.preferredLine = candidates[0].line;
     }
     const urls = [...new Set(copy.channels.flatMap(channel => channel.streams.map(stream => stream.url)))];
@@ -350,7 +379,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
     if (retries.get(id) > now()) return;
     retries.set(id, now() + MANUAL_RETRY_INTERVAL);
     if (retries.size > 256) retries.delete(retries.keys().next().value);
-    const lines = [...channel.streams].sort((a, b) => stationFirst(a, b) || (health.streams[a.url]?.checkedAt || 0) - (health.streams[b.url]?.checkedAt || 0));
+    const lines = [...channel.streams].sort((a, b) => feedFirst(a, b) || (health.streams[a.url]?.checkedAt || 0) - (health.streams[b.url]?.checkedAt || 0));
     await Promise.all(lines.slice(0, 3).map(stream => checkLine(stream.url, valid, true, true)));
     if (!valid()) return;
     health.lastProbe = now();
@@ -384,8 +413,8 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       prunePlaylists(sources);
       for (const source of sources) if (source.id === 'live-presets' && source.url === BUILTIN_URL && !localSeeds.has(source.id)) {
         try {
-          seedText ??= readFile(new URL('../live-presets.m3u', import.meta.url), 'utf8');
-          const channels = parsePlaylist(await seedText, source);
+          if (bundled.error) throw bundled.error;
+          const channels = parsePlaylist(bundled.text, source);
           if (currentSource(source)) localSeeds.set(source.id, { url: source.url, checkedAt: now(), channels, local: true });
         } catch (error) { logger.error('内置直播列表无法读取', error); }
       }
@@ -478,7 +507,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
           const index = (health.cursor + walked) % channels.length, channel = channels[index];
           const fresh = stream => { const record = health.streams[stream.url]; return record && record.checkedAt <= now() && now() - record.checkedAt < HEALTH_AGE; };
           const healthy = channel.streams.some(stream => fresh(stream) && health.streams[stream.url].status === 'ok');
-          const lines = channel.streams.some(stream => stream.stationFeed) ? [...channel.streams].sort(stationFirst) : channel.streams;
+          const lines = channel.streams.some(feedRank) ? [...channel.streams].sort(feedFirst) : channel.streams;
           const unknown = lines.find(stream => !health.streams[stream.url]) || lines.find(stream => !fresh(stream));
           const due = lines.find(stream => { const record = health.streams[stream.url]; return !record || record.checkedAt > now() || now() - record.checkedAt >= (record.status === 'ok' ? 30 * 60_000 : 10 * 60_000); });
           const candidate = unknown || due;

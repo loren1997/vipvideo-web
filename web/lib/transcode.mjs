@@ -622,7 +622,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       '-protocol_whitelist', 'http,tcp,crypto',
       // The station only keeps three six-second segments. Throttling demux
       // to realtime lets the oldest segment expire while the GPU is idle.
-      ...(task.stationFeed ? ['-live_start_index', '-2', '-http_persistent', '0', '-http_seekable', '0', '-dts_delta_threshold', '1'] : ['-readrate', String(task.speed)]),
+      ...(task.stationFeed ? ['-live_start_index', '-3', '-http_multiple', '1', '-http_persistent', '0', '-http_seekable', '0', '-dts_delta_threshold', '1'] : ['-readrate', String(task.speed)]),
       ...(task.position > 0 ? ['-ss', String(task.position)] : []),
       ...(task.type === 'hls' ? ['-f', 'hls'] : ['-format_whitelist', rawInputFormats]),
       ...(task.type === 'hls' ? ['-allowed_extensions', 'ALL'] : []), ...(task.encoderReads ? ['-reconnect', '1'] : []), '-i', task.input,
@@ -641,7 +641,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
   }
   async function ready(task, deadline, acceleration) {
     const waitForReserve = task.stationFeed || acceleration === 'vaapi' && !task.live;
-    const reserveWaitMs = task.stationFeed ? 4000 : task.quality === 2160 ? 10_000 : task.quality === 1080 ? 8000 : 2500;
+    const reserveWaitMs = task.stationFeed ? 14_000 : task.quality === 2160 ? 10_000 : task.quality === 1080 ? 8000 : 2500;
     let bufferUntil;
     while (now() < deadline) {
       assertValid(task);
@@ -659,7 +659,9 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
           // Bound the wait even when a slow input cannot fill the reserve in time.
           bufferUntil ??= Math.min(now() + reserveWaitMs, deadline - Math.max(100, pollInterval));
           if (now() >= bufferUntil) return;
-          const reserve = !task.stationFeed && task.quality >= 1080 ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
+          // Leave two upstream six-second windows plus a playlist refresh in reserve.
+          const reserve = task.stationFeed ? segmentsForReserve(lines, 14)
+            : task.quality >= 1080 ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
           if (reserve.length && (await Promise.all(reserve.map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) return;
         }
       } catch (error) { if (!['ENOENT'].includes(error.code)) throw error; }
@@ -718,7 +720,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       try {
         if (previous) await cleanup(previous);
         assertValid(task); if (!await installed()) throw failure(lastError, 503); assertValid(task);
-        task.playback = selectedMedia.playback({ live: task.live, lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
+        task.playback = selectedMedia.playback({ live: task.live, programRelays: task.live ? episode.programRelays : undefined, lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
         task.dir = await mkdtemp(join(tmpRoot, 'vipvideo-transcode-')); assertValid(task);
         task.input = await bridge(task); assertValid(task);
         let acceleration = 'software';
@@ -728,7 +730,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         }
         if (acceleration === 'software' && !allowSoftware) throw failure('软件兼容编码已关闭，请使用可用的核显或切换播放线路', 503);
         const uhdOnDemand = acceleration === 'vaapi' && quality === 2160 && !live;
-        const deadline = now() + (startupTimeout ?? (uhdOnDemand ? 30_000 : 20_000));
+        const deadline = now() + (startupTimeout ?? (uhdOnDemand || task.stationFeed ? 30_000 : 20_000));
         await checkResumeRange(task, deadline); assertValid(task);
         // Only the server's current original-file lease supplies this proof.
         if (task.type !== 'hls' && task.colorSpace === 'dolby-vision' && task.sourceColorSpace === 'dolby-vision' &&

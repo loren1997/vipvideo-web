@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { createLive, liveCatalog, parsePlaylist } from '../lib/live.mjs';
+import { createLive, HUNAN_PROGRAM_URLS, isHunanProgramUrl, liveCatalog, parsePlaylist } from '../lib/live.mjs';
 import { createStore } from '../lib/store.mjs';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -123,6 +123,78 @@ test('Hunan probes and prefers verified station feeds across subscriptions, fall
   live.report(urls[3], 'error'); live.report(urls[4], 'error');
   assert.equal((await channel()).preferredLine, 0);
   assert.equal((await channel()).streams[3].stationFeed, true);
+});
+
+test('only exact packaged Hunan program URLs receive markers; remote, cached and playback overrides cannot forge them', async t => {
+  const file = await readFile(new URL('../live-presets.m3u', import.meta.url), 'utf8');
+  const urls = parsePlaylist(file, source).filter(item => item.name === '湖南卫视').map(item => item.streams[0].url);
+  assert.equal(new Set(urls).size, 3);
+  assert.deepEqual(HUNAN_PROGRAM_URLS, urls);
+  assert.ok(Object.isFrozen(HUNAN_PROGRAM_URLS));
+  assert.ok(urls.every(url => isHunanProgramUrl(url) && isHunanProgramUrl(new URL(url))));
+  const altered = [{ hostname: 'other.example' }, { port: '54321' }, { pathname: '/other.m3u8' }, { search: '?changed=1' }]
+    .map(change => Object.assign(new URL(urls[0]), change).href);
+  assert.ok(altered.every(url => !isHunanProgramUrl(url)));
+  const config = { liveSources: [source] }, state = cacheStore(config);
+  const list = ['#EXTM3U', ...[...altered, ...urls].map(url => `#EXTINF:-1 programFeed="true",湖南卫视\n${url}`),
+    `#EXTINF:-1 programFeed="true",甘肃卫视\n${urls[0]}`].join('\n');
+  const live = createLive({ store: state.store, request: async () => response(list) });
+  t.after(() => live.stop());
+  const flags = result => result.channels.find(item => item.name === '湖南卫视').streams.map(stream => stream.programFeed);
+  const expected = [...altered.map(() => undefined), true, true, true];
+  const raw = await live.list(config);
+  assert.deepEqual(flags(raw), expected);
+  assert.equal(raw.channels.find(item => item.name === '甘肃卫视').streams[0].programFeed, undefined);
+  const hunan = raw.channels.find(item => item.name === '湖南卫视');
+  hunan.streams[0].programFeed = true;
+  assert.deepEqual(flags(liveCatalog(raw)), expected);
+  hunan.streams[altered.length].playbackUrl = urls[1];
+  assert.equal(flags(liveCatalog(raw))[altered.length], undefined);
+  const saved = JSON.parse(state.metadata.get('live-playlists-v1'));
+  for (const row of saved[source.id].channels) row.streams[0].programFeed = true;
+  state.metadata.set('live-playlists-v1', JSON.stringify(saved));
+  const reopened = createLive({ store: state.store, request: async () => response('offline', 503) });
+  t.after(() => reopened.stop());
+  assert.deepEqual(flags(await reopened.list(config)), expected);
+});
+
+test('healthy Hunan programs prefer 1080p then 720p ahead of station backups without changing line order', async t => {
+  const config = { liveSources: [source] };
+  const urls = [hunanFixture('edge.mgtv.com'), hunanFixture('other.example'), ...HUNAN_PROGRAM_URLS];
+  const list = '#EXTM3U\n' + urls.map(url => `#EXTINF:-1,湖南卫视\n${url}`).join('\n');
+  const checked = [];
+  let time = 1000, unstable = false;
+  const live = createLive({ now: () => time, request: async () => response(list), playability: { async check({ url }) {
+    const index = urls.indexOf(url);
+    checked.push(index);
+    const height = [1080, 1080, 720, 1080, 360][index];
+    return { playable: true, live: true, checkedAt: time, playbackUrl: url, programFeed: true,
+      quality: { source: 'bitstream', width: height * 16 / 9, height },
+      metrics: { samples: 2, sampleMs: index === 3 ? 3800 : 100, kbps: 3000, unstable: unstable && index === 3 } };
+  } } });
+  t.after(() => live.stop());
+  const channel = async () => (await live.list(config)).channels[0];
+  const { id } = await channel();
+  await live.probe(config, { id });
+  assert.deepEqual(checked.sort(), [2, 3, 4]);
+  await live.probe(config, { background: true });
+  await live.probe(config, { background: true });
+  const ready = await channel();
+  assert.deepEqual(ready.streams.map(item => item.url), urls);
+  assert.deepEqual(ready.streams.map(item => item.programFeed), [undefined, undefined, true, true, true]);
+  assert.equal(ready.streams[0].stationFeed, true);
+  assert.equal(ready.preferredLine, 3);
+  live.feedback(urls[3], 'stall');
+  assert.equal((await channel()).preferredLine, 2);
+  time += 5 * 60_000;
+  assert.equal((await channel()).preferredLine, 3);
+  unstable = true;
+  await live.probe(config, { id });
+  assert.equal((await channel()).preferredLine, 2);
+  for (const url of HUNAN_PROGRAM_URLS) live.report(url, 'error');
+  const failed = liveCatalog(await live.list(config)).channels[0];
+  assert.equal(failed.preferredLine, 0);
+  assert.ok(failed.streams.slice(2).every(line => line.status === 'error' && line.programFeed && !line.url && !line.playbackUrl));
 });
 
 test('gala and regular labels stay with their own lines after merging and restoring a cached playlist in either order', async t => {

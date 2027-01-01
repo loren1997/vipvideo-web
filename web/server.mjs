@@ -139,6 +139,13 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
     if (!channel.streams[line]) throw badRequest('请选择有效的频道和线路');
     return channel.streams[line];
   }
+  function liveEpisode(channel, stream) {
+    const url = stream.playbackUrl || stream.url;
+    if (!stream.programFeed) return stream.playbackUrl ? { ...stream, url } : stream;
+    const mirrors = channel.streams.filter(other => other !== stream && other.programFeed && other.status === 'ok')
+      .map(other => other.playbackUrl || other.url);
+    return { ...stream, url, programRelays: [url, ...mirrors] };
+  }
   const ratingService = ratings ?? createRatings({ store });
   const danmakuService = danmaku ?? createDanmaku({ store });
   const transcodeService = transcoder ?? createTranscoder({ media, logger });
@@ -533,8 +540,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           } else if (body?.liveId !== undefined) {
             const result = await liveService.list(snapshot);
             const channel = result.channels.find(item => item.id === text(body.liveId, '频道标识', 200));
-            selected = liveLine(channel, line, body.streamId);
-            if (selected?.playbackUrl) selected = { ...selected, url: selected.playbackUrl };
+            selected = liveEpisode(channel, liveLine(channel, line, body.streamId));
             unchanged = () => JSON.stringify(snapshot.liveSources) === JSON.stringify(store.config().liveSources);
             if (position !== 0 || speed !== 1) throw badRequest('直播兼容播放不支持跳转或倍速');
           } else {
@@ -602,8 +608,9 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           if (JSON.stringify(snapshot.liveSources) !== JSON.stringify(store.config().liveSources)) throw Object.assign(new Error('直播源已修改，请刷新频道列表'), { status: 409 });
           const channel = result.channels.find(item => item.id === url.searchParams.get('id'));
           const line = Number(url.searchParams.get('line') ?? 0);
-          const stream = liveLine(channel, line, url.searchParams.get('streamId') ?? undefined);
-          const playback = media.playback({ live: true, lines: [{ episodes: [{ ...stream, url: stream.playbackUrl || stream.url }] }] }, 0, 0);
+          const stream = liveEpisode(channel, liveLine(channel, line, url.searchParams.get('streamId') ?? undefined));
+          const playback = media.playback({ live: true, programRelays: stream.programRelays, lines: [{ episodes: [stream] }] }, 0, 0);
+          if (stream.programFeed) return json(res, 200, { ...playback, programFeed: true });
           return json(res, 200, stream.stationFeed ? { ...playback, stationFeed: true } : playback);
         }
         if (path === '/api/live/report' && method === 'POST') {

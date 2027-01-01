@@ -5,6 +5,7 @@ import { Readable, Writable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { createHmac } from 'node:crypto';
 import { createMedia } from '../lib/media.mjs';
+import { HUNAN_PROGRAM_URLS } from '../lib/live.mjs';
 import { createRequest } from '../lib/network.mjs';
 
 function response(body, statusCode = 200, headers = {}, finalUrl) { return Object.assign(Readable.from([Buffer.from(body)]), { statusCode, headers, finalUrl }); }
@@ -166,6 +167,132 @@ test('live window retention is bounded by both idle time and capacity', async t 
   for (let i = 0; i < 256; i++) await manifestThrough(media, liveProxy(media));
   number = 69746;
   await manifestThrough(media, proxy);
+});
+
+function programProxy(media, relays = HUNAN_PROGRAM_URLS, current = HUNAN_PROGRAM_URLS[0]) {
+  return media.playback({ ...detail(current), live: true, programRelays: relays }, 0, 0).proxyUrl;
+}
+function programList(first, folder = 'hnws', host = 'primary.example') {
+  const text = sliding(first).replace('DURATION:5', 'DURATION:10').replaceAll('EXTINF:5', 'EXTINF:10')
+    .replaceAll('part-', folder + '/part-');
+  return response(text, 200, {}, 'https://' + host + '/live/index.m3u8');
+}
+
+test('only signed, bounded built-in selections can switch program feeds, never segments or an unrelated playlist', async () => {
+  const [a, b, c] = HUNAN_PROGRAM_URLS;
+  assert.equal(HUNAN_PROGRAM_URLS.length, 3);
+  const calls = [];
+  const media = createMedia({ request: async url => { calls.push(url); return programList(1024); } });
+  for (const invalid of [[], [b], [a, a], [a, b, c, a], [a, 'https://other.example/hnws.m3u8'], [a, 'http://127.0.0.1/hnws'], [a, 'file:///secret']]) {
+    assert.throws(() => programProxy(media, invalid), error => [400, 403].includes(error.status));
+  }
+  const proxy = programProxy(media, [b, a]);
+  const root = payloadOf(proxy);
+  assert.deepEqual(root.programRelays, [0, 1]);
+  assert.equal(JSON.stringify(root).includes(b), false);
+  const changed = Buffer.from(JSON.stringify({ ...root, programRelays: [0, 2] })).toString('base64url');
+  await assert.rejects(manifestThrough(media, '/api/media?token=' + changed + '.' + tokenOf(proxy).split('.')[1]), { status: 403 });
+  assert.equal(calls.length, 0);
+  const child = (await manifestThrough(media, proxy)).split('\n').find(line => line.startsWith('/api/'));
+  assert.equal(payloadOf(child).programRelays, undefined);
+  assert.equal(payloadOf(liveProxy(media, a)).programRelays, undefined);
+  assert.equal(payloadOf(media.playback({ ...detail(a), programRelays: [a] }, 0, 0).proxyUrl).programRelays, undefined);
+});
+
+test('program relays reject substituted paths and mismatched overlapping files, then stick to the entire matching playlist', async () => {
+  const [a, b, c] = HUNAN_PROGRAM_URLS;
+  const calls = [];
+  const media = createMedia({ request: async (url, options) => {
+    calls.push(url);
+    assert.deepEqual(options.headers, {});
+    assert.ok(options.timeout > 0 && options.timeout <= 8000);
+    if (calls.length === 1) return programList(69746);
+    if (url === a) return response(sliding(69747).replaceAll('part-', 'hnws/part-').replace('hnws/part-69748.ts', 'ad.ts?station=hunan'));
+    if (url === b) return response(sliding(69747).replaceAll('part-', 'hunan/part-').replace('part-69748.ts', 'part-69750.ts'));
+    return programList(69747, 'pool/HUNAN', 'alternate.example');
+  } });
+  const proxy = programProxy(media);
+  await manifestThrough(media, proxy);
+  const body = await manifestThrough(media, proxy);
+  assert.deepEqual(body.split('\n').filter(line => line.startsWith('/api/')).map(line => payloadOf(line).url),
+    [69747, 69748, 69749].map(n => 'https://alternate.example/live/pool/HUNAN/part-' + n + '.ts'));
+  await manifestThrough(media, proxy);
+  assert.deepEqual(calls, [a, a, b, c, c]);
+  const separate = programProxy(media);
+  await manifestThrough(media, separate);
+  assert.deepEqual(calls.slice(-2), [a, b], 'a new playback starts at its own chosen entry');
+});
+
+test('program relays recover from network and upstream failures, while rejecting unrelated windows in both directions', async () => {
+  const [a, b, c] = HUNAN_PROGRAM_URLS;
+  const calls = [];
+  const media = createMedia({ request: async url => {
+    calls.push(url);
+    if (calls.length === 1) throw Error('private upstream details');
+    if (calls.length === 2) return response('upstream unavailable', 502);
+    if (calls.length === 3) return programList(69746);
+    return programList(url === a ? 17824 : 99000);
+  } });
+  const proxy = programProxy(media);
+  assert.match(await manifestThrough(media, proxy), /SEQUENCE:69746/);
+  await assert.rejects(manifestThrough(media, proxy), { status: 409, code: 'LIVE_PLAYLIST_SWITCH' });
+  assert.deepEqual(calls, [a, b, c, c, a, b]);
+});
+
+test('program selection does not bypass permission errors or serve cached content after refusal', async () => {
+  for (const status of [401, 403]) {
+    let reads = 0;
+    const media = createMedia({ request: async () => ++reads === 1 ? programList(1200) : response('private', status) });
+    const proxy = programProxy(media);
+    await manifestThrough(media, proxy);
+    await assert.rejects(manifestThrough(media, proxy), { status, code: 'MEDIA_SOURCE_HTTP_ERROR' });
+    assert.equal(reads, 2);
+  }
+});
+
+test('one program candidate gets one retry and a temporary rollback may reuse only the unextended ten-second window', async t => {
+  let now = Date.now(), reads = 0;
+  t.mock.method(Date, 'now', () => now);
+  const only = HUNAN_PROGRAM_URLS.slice(0, 1);
+  const media = createMedia({ request: async () => {
+    reads++;
+    if (reads === 1) return response(sliding(17824) + '#EXT-X-ENDLIST\n');
+    if (reads === 2) return programList(69746);
+    return reads % 2 ? programList(69745) : response('bad gateway', 502);
+  } });
+  const proxy = programProxy(media, only);
+  const accepted = await manifestThrough(media, proxy);
+  assert.equal(reads, 2);
+  now += 9000;
+  assert.equal(await manifestThrough(media, proxy), accepted);
+  now += 1000;
+  await assert.rejects(manifestThrough(media, proxy), { status: 409, code: 'LIVE_PLAYLIST_SWITCH' });
+  assert.equal(reads, 6);
+});
+
+test('all program candidates share eight seconds and cancellation stops the next request', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const budgets = [];
+  const slow = createMedia({ request: async (_url, { timeout }) => {
+    budgets.push(timeout); now += timeout;
+    throw new Error('simulated timeout');
+  } });
+  await assert.rejects(manifestThrough(slow, programProxy(slow)), { status: 409, code: 'LIVE_PLAYLIST_SWITCH' });
+  assert.equal(budgets.length, 3);
+  assert.equal(budgets.reduce((sum, timeout) => sum + timeout, 0), 8000);
+
+  const req = Object.assign(new EventEmitter(), { method: 'GET', headers: {} });
+  const res = new EventEmitter();
+  let reads = 0;
+  const cancelled = createMedia({ request: async (_url, { signal }) => {
+    reads++;
+    req.aborted = true; req.emit('aborted');
+    signal.throwIfAborted();
+  } });
+  await cancelled.serve(req, res, tokenOf(programProxy(cancelled)));
+  assert.equal(reads, 1);
+  assert.equal(req.listenerCount('aborted'), 0);
 });
 
 test('forwards Range and 206 headers without upstream cookies or arbitrary headers', async t => {
