@@ -5362,7 +5362,9 @@ async function loadMedia(current, message = '正在连接播放地址…', nativ
       abrBandWidthFactor: 0.8, abrBandWidthUpFactor: 0.6,
     } : {};
     if (current.live && tvMode && legacyTvWebView) {
-      Object.assign(liveBuffer, { enableWorker: false, lowLatencyMode: false, maxBufferLength: 15,
+      // WebView 74 rejects the whole MSE append if the first B-frame reorder
+      // puts DTS before zero. Shift both tracks together, including NAS HLS.
+      Object.assign(liveBuffer, { timelineOffset: 0.15, enableWorker: false, lowLatencyMode: false, maxBufferLength: 15,
         maxMaxBufferLength: 30, backBufferLength: 4, maxBufferSize: 16 * 1024 * 1024 });
     }
     hls = new window.Hls({ maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 20, maxBufferSize: 32 * 1024 * 1024, ...liveBuffer, ...(current.transcoded ? { startPosition: 0 } : {}), ...(selectLevel ? { autoStartLoad: false } : {}) }); const instance = hls; hls.loadSource(url); hls.attachMedia(video);

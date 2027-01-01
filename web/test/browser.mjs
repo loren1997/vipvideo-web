@@ -803,6 +803,9 @@ try {
       isolated = await context({ width: 960, height: 540 }, true, false, '#live', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
       await checkLegacyLive(isolated.page);
       await isolated.value.close(); isolated = null;
+      isolated = await context({ width: 960, height: 540 }, true, false, '#live', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
+      await checkLiveDecodeTime(isolated.page);
+      await isolated.value.close(); isolated = null;
       channels.pop();
       for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
         isolated = await context(viewport, true, false, '#home');
@@ -868,6 +871,42 @@ try {
       assert.equal(liveReports.slice(start).some(row => row.status === 'error'), false, '内置播放器成功不误报线路失败');
       assert.ok(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')));
       console.log('PASS 旧电视优先稳定高清、转发播放、MSE 出错后释放并单次回退内置播放、全屏持续出画');
+    }
+
+    async function checkLiveDecodeTime(p) {
+      // WebView 74 rejects negative DTS. Modern Chromium accepts it, so also
+      // check the timestamps actually produced by the bundled HLS transmuxer.
+      const ts = spawnSync(process.env.FFMPEG_PATH || 'ffmpeg', [
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30',
+        '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '4', '-threads', '1',
+        '-c:v', 'libx264', '-bf', '2', '-g', '60', '-x264-params', 'b-adapt=0:scenecut=0',
+        '-c:a', 'aac', '-f', 'mpegts', 'pipe:1'
+      ], { windowsHide: true, timeout: 30000 });
+      assert.equal(ts.status, 0, ts.error?.message || ts.stderr?.toString());
+      await p.route('**/api/media?*', route => route.fulfill({ contentType: 'application/vnd.apple.mpegurl',
+        body: '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:4,\n/live-bframes.ts\n#EXT-X-ENDLIST\n' }));
+      await p.route('**/live-bframes.ts', route => route.fulfill({ contentType: 'video/mp2t', body: ts.stdout }));
+      await p.addScriptTag({ url: base + '/vendor/hls.min.js' });
+      await p.evaluate(() => {
+        const RealHls = window.Hls;
+        window.Hls = class extends RealHls {
+          constructor(options) {
+            super(options);
+            this.once(RealHls.Events.FRAG_BUFFERED, (_, { frag }) => {
+              window.firstLiveTime = { dts: frag.startDTS, pts: frag.startPTS };
+            });
+          }
+        };
+      });
+      await p.locator('.channel-card[data-channel="legacy-hls"]').focus();
+      await p.keyboard.press('Enter');
+      await p.waitForFunction(() => {
+        const v = document.querySelector('.live-frame video');
+        return window.firstLiveTime && v?.videoWidth === 320 && v.currentTime > 0.6 && !v.paused;
+      }, null, { timeout: 12000 });
+      const { dts, pts } = await p.evaluate(() => window.firstLiveTime);
+      assert.ok(dts >= 0 && pts > dts && pts < 0.25, JSON.stringify({ dts, pts }));
+      console.log('PASS 旧电视 HLS 首段含 B 帧时解码时间非负并持续出画', { dts, pts });
     }
 
     async function checkBlockedStart(p) {
