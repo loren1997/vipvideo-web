@@ -300,8 +300,6 @@ html[data-tv="true"] .live-category-tabs .button.small {
   color:var(--muted); background:transparent; border-color:transparent;
 }
 html[data-tv="true"] .live-category-tabs .button.selected { color:var(--accent); background:var(--accent-dim); }
-html[data-tv="true"] .channel-list .live-gala-label { font-size:var(--tv-text); }
-html[data-tv="true"] .live-menu-list .live-gala-label { font-size:var(--tv-text); }
 html[data-tv="true"] .channel-panel .channel-list {
   grid-template-columns:minmax(0,1fr); grid-gap:.68vh; flex:1 1 0; max-height:none;
   padding:5px; margin:-5px; scrollbar-width:none;
@@ -344,6 +342,12 @@ html[data-tv="true"] .live-menu { background:rgba(20,21,24,.97); width:34vw; min
 html[data-tv="true"] .live-menu-list .button { min-height:7vh; padding:.55vh .9vw; }
 html[data-tv="true"] .live-menu-list .button:focus { outline-width:3px; }
 html[data-tv="true"] .live-menu small { font-size:1.4vw; }
+html[data-tv="true"] .live-play-prompt {
+  position:absolute; z-index:5; left:50%; top:40%; transform:translate(-50%,-50%);
+  width:max-content; max-width:85%; padding:1.5vh 2vw; text-align:center;
+  color:#ffca58; background:rgba(15,16,19,.95); border:2px solid currentColor; border-radius:10px;
+  font-size:var(--tv-text); font-weight:700; line-height:1.5; pointer-events:none;
+}
 html[data-tv="true"] .live-page .channel-card:focus,html[data-tv="true"] .live-page .live-category-tabs .button:focus,
 html[data-tv="true"] .live-page .browse-controls .button:focus,html[data-tv="true"] .live-page #live-lines .button:focus,
 html[data-tv="true"] .live-page .player-host > .player-toolbar .button:focus {

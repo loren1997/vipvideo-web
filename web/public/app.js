@@ -51,8 +51,10 @@ const verificationQueue = [];
 const resourceSnapshots = new Map();
 const resourceRequests = new Map();
 let liveSnapshot, livePosition, reloadLiveList, liveRemote;
+const liveTvLines = new Map();
 const liveDirectoryKey = 'vipvideo-live-directory-v1';
 function clearLiveDirectory() {
+  liveTvLines.clear();
   liveSnapshot = livePosition = undefined;
   try { sessionStorage.removeItem(liveDirectoryKey); } catch {}
 }
@@ -97,6 +99,8 @@ function saveLiveDirectory(sources, data) {
 }
 let resourceVersion = 0;
 const haquProjector = /\bVIPVideoHaQuK2Pro\b/.test(navigator.userAgent);
+// Match the Android client's legacy WebView cutoff. Keep ordinary browsers on their existing path.
+const legacyTvWebView = /\bVIPVideoWebTV\b/.test(navigator.userAgent) && Number(/Chrome\/(\d+)\./.exec(navigator.userAgent)?.[1]) < 93;
 const automaticTv = /VIPVideoWebTV|Android TV|GoogleTV|SMART-TV|SmartTV|HbbTV|NetCast/i.test(navigator.userAgent) || document.documentElement.dataset.tv === 'true';
 let tvPreference = 'auto';
 try { const saved = localStorage.getItem('vipvideo-tv-mode'); if (['auto', 'tv', 'standard'].includes(saved)) tvPreference = saved; } catch {}
@@ -115,11 +119,21 @@ function tvControls(root = document) {
 function tvFocusKey(element) {
   return `${element.closest('[data-focus-scope]')?.dataset.focusScope || ''}:${element.tagName}:${element.getAttribute('aria-label') || element.id || element.getAttribute('href') || element.textContent.trim().slice(0, 120)}`;
 }
+function revealTvShelfCard(card) {
+  const row = card?.closest('.tv-shelf .poster-grid');
+  if (!row) return;
+  // Some TV WebViews leave partially visible cards clipped after scrollIntoView.
+  const bounds = row.getBoundingClientRect(), rect = card.getBoundingClientRect();
+  const left = Math.max(0, bounds.left) + 9, right = Math.min(innerWidth, bounds.right) - 9;
+  if (rect.left < left) row.scrollLeft += Math.floor(rect.left - left);
+  else if (rect.right > right) row.scrollLeft += Math.ceil(rect.right - right);
+}
 function tvAim(element) {
   if (!element) return;
   element.focus({ preventScroll: true });
   const card = element.matches('.poster-link') && element.closest('.media-card');
   (card || element).scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (card) revealTvShelfCard(card);
   tvRoutePending = false;
 }
 function tvFocusRoute(final = false) {
@@ -789,6 +803,7 @@ function restoreTab(entry, element) {
   const focus = element?.isConnected ? element : entry.key && tvControls(content).find(item => tvFocusKey(item) === entry.key);
   if (focus) {
     focus.focus({ preventScroll: true });
+    if (tvMode) revealTvShelfCard(focus.closest('.media-card'));
     tvRoutePending = false;
   }
   window.scrollTo(...entry.scroll);
@@ -833,13 +848,46 @@ function openItem(item, resume = false, opener = document.activeElement) {
   }
 }
 
+const tvScriptSupport = new Map();
+function tvHasGlyphs(sample) {
+  if (tvScriptSupport.has(sample)) return tvScriptSupport.get(sample);
+  let supported = false;
+  try {
+    // Missing glyphs in older TV WebViews paint the same blank or square.
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 48;
+    const context = canvas.getContext('2d');
+    context.font = '24px ' + getComputedStyle(document.body).fontFamily;
+    const pixels = letter => {
+      context.clearRect(0, 0, 48, 48);
+      context.fillText(letter, 2, 32);
+      return context.getImageData(0, 0, 48, 48).data;
+    };
+    const a = pixels(sample[0]), b = pixels(sample[1]);
+    supported = a.some((value, index) => value !== b[index]);
+  } catch { /* Canvas readback can be unavailable on older TVs. */ }
+  tvScriptSupport.set(sample, supported);
+  return supported;
+}
+
+function displayTitle(item) {
+  if (!tvMode || item.source !== 'quark-library') return item.title;
+  const readable = title => (!/[\u0b80-\u0bff]/.test(title) || tvHasGlyphs('அக'))
+    && (!/[\u0c00-\u0c7f]/.test(title) || tvHasGlyphs('అక'));
+  if (readable(item.title)) return item.title;
+  const names = [...(Array.isArray(item.aliases) ? item.aliases : []), item.originalTitle]
+    .filter(name => typeof name === 'string' && name.trim() && readable(name));
+  return names.find(name => /[\u3400-\u9fff]/.test(name)) || names[0] || `影片 ${item.id}`;
+}
+
 function card(item, options = {}) {
   const element = node('article', undefined, 'media-card');
+  const title = displayTitle(item);
   element.dataset.focusScope = `film:${item.homeKey || item.key || JSON.stringify([item.source, item.id, item.title, item.year])}`;
   const cover = button('', event => openItem(item, options.resume, event.currentTarget), 'poster-link');
-  cover.setAttribute('aria-label', `${options.resume ? '继续观看' : item.source === 'quark-library' ? '查看' : '播放'} ${item.title}`);
+  cover.setAttribute('aria-label', `${options.resume ? '继续观看' : item.source === 'quark-library' ? '查看' : '播放'} ${title}`);
   const poster = posterFor(item);
-  const placeholder = node('span', item.title, 'poster-fallback');
+  const placeholder = node('span', title, 'poster-fallback');
   if (poster) {
     const image = posterImage(item, poster, options.priority);
     image.addEventListener('load', () => { placeholder.hidden = true; }, { once: true });
@@ -859,7 +907,7 @@ function card(item, options = {}) {
     progress.setAttribute('aria-label', '观看进度'); cover.append(progress);
   }
   const metadata = node('p', options.resume ? sourceName(item.source) : item.source === 'quark-library' ? `${item.year || '年份未知'} · ${(item.genres || []).slice(0, 2).join(' · ') || item.typeName || typeLabel(item.type)}` : `${item.year || '年份未知'} · ${item.typeName || typeLabel(item.type)} · ${item.items?.length || 1} 个来源`, 'card-meta'); metadata.title = (item.genres || []).join(' · ');
-  element.append(cover, node('h3', item.title, 'card-title'), metadata);
+  element.append(cover, node('h3', title, 'card-title'), metadata);
   if (item.seasonChoices?.length > 1) {
     const seasons = node('details', undefined, 'card-seasons');
     seasons.dataset.seriesKey = item.seriesKey;
@@ -876,7 +924,7 @@ function card(item, options = {}) {
   }
   if (options.releaseDates) element.append(node('p', browseReleaseDate(item) || '上映日期未知', 'card-date'));
   if (options.remove) {
-    const remove = button('×', options.remove, 'card-delete'); remove.setAttribute('aria-label', `移除 ${item.title}`); element.append(remove);
+    const remove = button('×', options.remove, 'card-delete'); remove.setAttribute('aria-label', `移除 ${title}`); element.append(remove);
   }
   return element;
 }
@@ -2091,7 +2139,15 @@ async function startCompatibility(current, position = current.seekPreview?.posit
       current.updateClock?.();
       clearTimeout(current.loadTimer); clearInterval(current.danmakuTimer); current.danmakuTimer = null;
       if (current.video) current.video.pause();
-      current.note.textContent = '正在准备兼容播放，杜比原片需先检查色彩，请稍候…'; current.note.className = 'player-note';
+      if (current.live) {
+        livePlayPrompt(current, '正在准备兼容播放…');
+        // Release the previous live decoder while the NAS prepares the new stream.
+        current.mediaVersion = (current.mediaVersion || 0) + 1;
+        clearTimeout(current.stallTimer); delete current.liveWatch;
+        if (hls) { hls.destroy(); hls = null; }
+        if (current.video?.hasAttribute('src')) { current.video.removeAttribute('src'); current.video.load(); }
+      }
+      current.note.textContent = current.live ? '正在准备兼容播放…' : '正在准备兼容播放，杜比原片需先检查色彩，请稍候…'; current.note.className = 'player-note';
       setQuarkPlaybackStatus(current, 'loading');
       if (current.compatibilityButton) current.compatibilityButton.disabled = true;
       try {
@@ -2144,6 +2200,7 @@ async function startCompatibility(current, position = current.seekPreview?.posit
           ? `兼容播放已中断。点击播放器内的“播放”重试。${error.message}`
           : `兼容播放未启动：${error.message}`;
         current.note.className = current.transcodeResumeCancelled ? 'player-note' : 'player-note error-message'; console.warn('兼容播放启动失败', error.message);
+        if (current.live) showLiveFailure(current, '兼容播放未启动');
         if (!current.transcodeResumeCancelled) setQuarkPlaybackStatus(current, 'error');
         if (current.catalog) { renderSources(current.detail, current.detail.candidates || []); renderEpisodes(current.detail); }
       } finally {
@@ -2316,7 +2373,7 @@ function renderDetail(data, candidates) {
   const posterUrl = posterFor(data);
   if (posterUrl) summary.append(posterImage(data, posterUrl, true, 'detail-poster'));
   const info = node('div', undefined, 'detail-info');
-  info.append(node('h2', data.title), node('p', `${data.year || '年份未知'} · ${data.typeName || typeLabel(data.type)} · ${sourceName(data.source)}`, 'meta'));
+  info.append(node('h2', displayTitle(data)), node('p', `${data.year || '年份未知'} · ${data.typeName || typeLabel(data.type)} · ${sourceName(data.source)}`, 'meta'));
   const ratings = node('div', '正在读取评分…', 'film-ratings'); ratings.setAttribute('aria-live', 'polite'); info.append(ratings);
   if (data.description && data.description.length > 160) {
     const description = node('details', undefined, 'detail-description');
@@ -2477,46 +2534,6 @@ async function switchSource(oldDetail, candidate, flow = { tried: new Set(), qua
   }
 }
 
-const galaPattern = /跨年|春晚|春节(?:联欢)?晚会|元宵(?:节)?晚会|新年音乐会|迎新晚会|中秋晚会|元旦晚会|春节联欢|除夕晚会|新春晚会|春節聯歡|元宵晚會|跨越新年|new year.s? eve/i;
-const galaMainChannels = /^(?:CCTV[-\s]?(?:1|3|4|8|13|15)(?!\d)|央视(?:综合|综艺|中文国际|音乐))/i;
-
-function galaLineKind(channel, stream) {
-  const label = [stream.channelName ?? channel.name, stream.group ?? channel.group, stream.name].filter(value => galaPattern.test(value)).join(' ');
-  if (!label) return 'regular';
-  const years = label.match(/(?:19[89]|20[0-9])\d/g);
-  const year = new Date(Date.now() + 8 * 3600000).getUTCFullYear();
-  return /回看|回放|重播|往届|历届|经典回顾|录播/.test(label) || (years && years.every(value => Number(value) < year)) ? 'archive' : 'special';
-}
-
-function galaKind(channel) {
-  const kinds = channel.streams.filter(stream => stream.status === 'ok').map(stream => galaLineKind(channel, stream));
-  if (kinds.includes('special')) return 'special';
-  return kinds.includes('regular') ? 'regular' : 'archive';
-}
-
-function galaChannels(channels) {
-  const special = [], candidates = [], archives = [], seen = new Set();
-  for (const channel of channels) {
-    if (seen.has(channel.id)) continue;
-    seen.add(channel.id);
-    const kind = galaKind(channel);
-    if (kind === 'special') special.push(channel);
-    else if (kind === 'archive') archives.push(channel);
-    else if (galaMainChannels.test(channel.name) || channel.category === '卫视' || /卫视$/.test(channel.name)) candidates.push(channel);
-  }
-  const height = channel => liveQuality(channel.streams[preferredLiveLine(channel)])?.height || 0;
-  special.sort((a, b) => height(b) - height(a));
-  candidates.sort((a, b) => Number(galaMainChannels.test(b.name)) - Number(galaMainChannels.test(a.name)) || height(b) - height(a));
-  archives.sort((a, b) => height(b) - height(a));
-  return special.concat(candidates, archives);
-}
-
-function galaLabel(channel) {
-  const kind = galaKind(channel);
-  if (kind === 'archive') return '往届晚会与回放';
-  return kind === 'special' ? '晚会专线' : '常规频道 · 节目以实际播出为准';
-}
-
 async function renderLive(params, stamp) {
   const page = section('电视直播');
   page.classList.add('live-page');
@@ -2543,7 +2560,7 @@ async function renderLive(params, stamp) {
   const lines = node('div', undefined, 'source-row'); lines.id = 'live-lines'; watch.append(host, lines);
   const panel = node('aside', undefined, 'episode-panel channel-panel');
   const heading = node('h3', '频道'); panel.append(heading);
-  const categoryChoices = ['', '晚会直播', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
+  const categoryChoices = ['', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
   const previous = (!params.has('category') || params.get('category') === livePosition?.category) && !params.has('id') ? livePosition : null;
   let liveCategory = categoryChoices.includes(params.get('category')) ? params.get('category') : previous?.category || '';
   const categories = node('div', undefined, 'live-category-tabs'); categories.setAttribute('aria-label', '直播频道分类');
@@ -2567,7 +2584,7 @@ async function renderLive(params, stamp) {
   let firstList = true;
   let channels = [], loadingVersion = 0;
   let lastCard, directorySources, retryTimer, selectedCard, rows = [], cards = new Map();
-  const byId = new Map(), numbers = new Map(), sectionLabels = new Map();
+  const byId = new Map(), numbers = new Map();
   function showPreview(id) {
     if (!tvMode || !preview.isConnected) return;
     const channel = byId.get(id);
@@ -2591,7 +2608,6 @@ async function renderLive(params, stamp) {
   const visibleChannels = () => {
     const selectedGroup = group.value;
     const available = selectedGroup ? channels.filter(item => item.group === selectedGroup) : channels;
-    if (liveCategory === '晚会直播') return galaChannels(available.filter(item => rank(item) === 0));
     return liveCategory ? available.filter(item => item.category === liveCategory || liveCategory === '央视' && /^CCTV[-\s]*\d/i.test(item.name)) : available;
   };
   function markSelected(id) {
@@ -2616,6 +2632,7 @@ async function renderLive(params, stamp) {
     if (line < 0) void probeChannel(id, fullscreen);
     else if (fullscreen && player?.live && player.channel.id === id && player.video && !player.failed && !player.video.error) {
       tvAim(player.video);
+      if (player.liveWatch?.needsGesture) attemptPlay(player, player.mediaVersion);
       void enterLiveFullscreen(player.liveFrame);
     } else void startLiveChannel(channel, line, stamp, undefined, fullscreen);
   }
@@ -2688,13 +2705,7 @@ async function renderLive(params, stamp) {
     const focused = document.activeElement?.closest('.channel-card')?.dataset.channel;
     const focusIndex = cards.get(focused)?.index;
     const nextCards = new Map(), ordered = [];
-    let lastSection;
     for (const channel of visible) {
-      if (liveCategory === '晚会直播' && lastSection !== galaLabel(channel)) {
-        lastSection = galaLabel(channel);
-        if (!sectionLabels.has(lastSection)) sectionLabels.set(lastSection, node('div', lastSection, 'live-gala-label'));
-        ordered.push(sectionLabels.get(lastSection));
-      }
       let card = cards.get(channel.id);
       if (!card || card.name !== channel.name || !tvMode && (card.group !== channel.group || card.logo !== channel.logo)) card = makeCard(channel);
       const stream = channel.streams[preferredLiveLine(channel)];
@@ -2870,18 +2881,13 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     tvAim(card);
     return true;
   }
-  function adjacentItem(target, up) {
-    const side = up ? 'previousElementSibling' : 'nextElementSibling';
-    const next = target[side];
-    return next?.matches('.live-gala-label') ? next[side] : next;
-  }
   function moveInList(key, target) {
     const down = key === 'ArrowDown', up = key === 'ArrowUp', left = key === 'ArrowLeft';
     const active = player?.video || frame();
     if (target.matches('.channel-card')) {
       if (left) tvAim(liveAnchor());
-      else if (up) tvAim(adjacentItem(target, true) || $('.live-category-tabs .selected'));
-      else if (down) tvAim(adjacentItem(target, false));
+      else if (up) tvAim(target.previousElementSibling || $('.live-category-tabs .selected'));
+      else if (down) tvAim(target.nextElementSibling);
       else if (active) tvAim(active);
       else playCard(target.dataset.channel, false);
       return true;
@@ -2952,12 +2958,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         add(value || '全部频道', () => { selectCategory(value); open('channels'); }, getCategory() === value);
       }
     } else if (kind === 'channels') {
-      let lastSection;
       for (const channel of visibleChannels()) {
-        if (getCategory() === '晚会直播' && lastSection !== galaLabel(channel)) {
-          lastSection = galaLabel(channel);
-          list.append(node('div', lastSection, 'live-gala-label'));
-        }
         add(numbers.get(channel.id) + '　' + channel.name, () => tune(channel.id), current.channel.id === channel.id);
       }
       if (!list.childElementCount) add('暂无频道，选择其他分类', () => open('categories'));
@@ -3032,8 +3033,16 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         open(key === 'ArrowLeft' ? (mode === 'lines' ? 'channels' : 'categories') : (mode === 'categories' ? 'channels' : 'lines'));
       } else {
         const up = key === 'ArrowUp', list = $('.live-menu-list', menu);
-        const next = target.parentElement === list && adjacentItem(target, up);
+        const next = target.parentElement === list && (up ? target.previousElementSibling : target.nextElementSibling);
         tvAim(next || (up ? list.lastElementChild : $('button', list)));
+      }
+      return consume();
+    }
+    if (picture && confirm && (player.liveWatch?.needsGesture || player.failed)) {
+      // Call play() in the actual remote event. Fetching the URL again would lose activation.
+      if (!event.repeat) {
+        if (player.failed) playCard(player.channel.id, false);
+        else attemptPlay(player, player.mediaVersion);
       }
       return consume();
     }
@@ -3054,7 +3063,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     }
     return false;
   }
-  return { open, message, back, keydown, clear, retry, focusList, getCategory, remember, getCard, markSelected };
+  return { open, message, back, keydown, clear, retry, focusList, remember, getCard, markSelected };
 }
 
 function liveQuality(stream) {
@@ -3085,13 +3094,23 @@ function hlsInitialLevel(levels, quality) {
 
 function preferredLiveLine(channel, tried = new Set()) {
   const allowed = index => Number.isInteger(index) && channel.streams[index]?.status === 'ok' && !tried.has(index);
-  const kind = liveRemote?.getCategory() === '晚会直播' ? galaKind(channel) : null;
-  if (allowed(channel.preferredLine) && (!kind || (kind === 'regular' && galaLineKind(channel, channel.streams[channel.preferredLine]) === kind))) return channel.preferredLine;
+  if (tvMode) {
+    const last = liveTvLines.get(channel.id);
+    if (last && last.expires > Date.now()) {
+      const index = channel.streams.findIndex(stream => stream.id === last.id);
+      if (allowed(index) && !channel.streams[index].metrics?.unstable) return index;
+    }
+    if (legacyTvWebView) {
+      const stableHD = index => allowed(index) && !channel.streams[index].metrics?.unstable && liveQuality(channel.streams[index])?.height === 720;
+      if (!stableHD(channel.preferredLine)) {
+        const index = channel.streams.findIndex((_, i) => stableHD(i));
+        if (index >= 0) return index;
+      }
+    }
+  }
+  if (allowed(channel.preferredLine)) return channel.preferredLine;
   const choices = channel.streams.map((stream, index) => ({ index, quality: liveQuality(stream) })).filter(value => allowed(value.index));
-  const penalty = item => {
-    const stream = channel.streams[item.index];
-    return (kind && galaLineKind(channel, stream) !== kind ? 2 : 0) + (stream.metrics?.unstable ? 1 : 0);
-  };
+  const penalty = item => channel.streams[item.index].metrics?.unstable ? 1 : 0;
   choices.sort((first, second) => penalty(first) - penalty(second) || (second.quality?.width * second.quality?.height || 0) - (first.quality?.width * first.quality?.height || 0) || (second.quality?.bandwidth || 0) - (first.quality?.bandwidth || 0));
   return choices[0]?.index ?? -1;
 }
@@ -3099,6 +3118,10 @@ function preferredLiveLine(channel, tried = new Set()) {
 function reportLive(current, status) {
   if (player !== current || !current.channel.streams[current.line] || current.transcoded || current.staleLiveLines?.has(current.line) || current.liveReported === status) return;
   current.liveReported = status;
+  if (tvMode && current.liveStreamId) {
+    if (status === 'ok') liveTvLines.set(current.channel.id, { id: current.liveStreamId, expires: Date.now() + 30 * 60 * 1000 });
+    else if (liveTvLines.get(current.channel.id)?.id === current.liveStreamId) liveTvLines.delete(current.channel.id);
+  }
   if (status === 'ok' && tvMode) {
     try { localStorage.setItem('vipvideo-live-channel', current.channel.id); } catch {}
   }
@@ -3186,7 +3209,10 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
     const playback = await api(`/api/live/playback?${params}`, { signal: current.liveRequest.signal, timeoutMs: 12000 });
     if (stamp !== routeVersion || request !== playVersion || player !== current) return;
     const pendingMenu = frame.querySelector('.live-menu')?.dataset.kind;
-    Object.assign(current, playback, { started: true }); mountPlayer(current, audio);
+    Object.assign(current, playback, { started: true });
+    // Older TV clients often cannot fetch cross-origin playlists or their segments directly.
+    if (tvMode && legacyTvWebView && playback.type === 'hls' && playback.proxyUrl) current.usedProxy = true;
+    mountPlayer(current, audio);
     if (pendingMenu) liveRemote.open(pendingMenu);
     else if (tvMode && (document.activeElement === frame || document.fullscreenElement === frame)) {
       tvAim(current.video); liveRemote.message(channel.name);
@@ -3202,10 +3228,14 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
 async function recoverLive(current) {
   if (player !== current || current.recovering || current.failed || current.stamp !== routeVersion || current.request !== playVersion) return;
   current.recovering = true;
-  if (current.proxyUrl && !current.usedProxy && current.video && current.liveReported !== 'stall') {
-    current.usedProxy = true; current.recovering = false;
-    if (current.proxyButton) { current.proxyButton.textContent = '切回直连'; current.proxyButton.classList.add('selected'); }
-    loadMedia(current, '直连失败，正在尝试兼容转发…'); return;
+  if (current.proxyUrl && !current.liveAlternateTried && current.video && current.liveReported !== 'stall') {
+    current.liveAlternateTried = true;
+    current.usedProxy = !current.usedProxy; current.recovering = false;
+    if (current.proxyButton) {
+      current.proxyButton.textContent = current.usedProxy ? '切回直连' : '兼容转发';
+      current.proxyButton.classList.toggle('selected', current.usedProxy);
+    }
+    loadMedia(current, current.usedProxy ? '直连失败，正在尝试兼容转发…' : '转发失败，正在尝试直连…'); return;
   }
   reportLive(current, 'error');
   const next = preferredLiveLine(current.channel, new Set([...current.flow.tried, ...(current.staleLiveLines || [])]));
@@ -3213,6 +3243,27 @@ async function recoverLive(current) {
   if (!current.flow.transcodeTried && ['hls', 'mp4'].includes(current.type)) { current.recovering = false; await startCompatibility(current, 0, true); return; }
   current.failed = true; current.recovering = false;
   current.note.textContent = '当前频道暂时无法播放。请切换线路或选择其他频道。'; current.note.className = 'player-note error-message';
+  showLiveFailure(current, '当前频道暂时无法播放');
+}
+
+function livePlayPrompt(current, text) {
+  if (!tvMode || !current.liveFrame || player !== current) return;
+  current.livePrompt?.remove();
+  current.livePrompt = undefined;
+  if (!text) return;
+  const prompt = node('div', text, 'live-play-prompt');
+  prompt.setAttribute('role', 'status');
+  current.liveFrame.append(prompt);
+  current.livePrompt = prompt;
+}
+
+function showLiveFailure(current, reason) {
+  livePlayPrompt(current, reason + '。按确定重试，按右键切换线路');
+}
+
+function canUseNativeLive(current) {
+  return current.live && tvMode && legacyTvWebView && current.type === 'hls' &&
+    (current.usedProxy || current.transcoded) && current.video?.canPlayType('application/vnd.apple.mpegurl');
 }
 
 function formatTime(seconds) {
@@ -3909,7 +3960,7 @@ async function playQuark(current, assetId, valid = () => true, flow, compatibili
 function mountQuark(current) {
   const host = $('#quark-resources'); if (!host || !current.quarkOnly) return;
   current.cancelQuarkSearch?.();
-  const panel = node('section', undefined, 'quark-resources'); panel.append(node('h3', `夸克 · ${current.detail.title}`));
+  const panel = node('section', undefined, 'quark-resources'); panel.append(node('h3', `夸克 · ${displayTitle(current.detail)}`));
   const feedback = node('p', '正在按作品名称查找夸克分享…', 'muted'); feedback.setAttribute('aria-live', 'polite');
   const choices = node('div', undefined, 'quark-choices'), result = node('div', undefined, 'quark-ready'); panel.append(feedback, choices, result); host.replaceChildren(panel);
   const state = current.quarkState ||= { resources: [], files: [], version: 0 };
@@ -4753,12 +4804,14 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     playerAds(current, host); mountDanmaku(current, surface, host);
   }
   if (current.proxyUrl) {
-    const proxy = button('兼容转发', () => {
+    const proxy = button(current.usedProxy ? '切回直连' : '兼容转发', () => {
       if (current.transcoded) return;
       current.request = ++playVersion; current.flow = { tried: new Set([current.live ? current.line : current.detail.source]) }; current.failed = false; current.recovering = false;
       current.position = current.live ? 0 : playPosition(current); current.usedProxy = !current.usedProxy;
+      if (current.live) current.liveAlternateTried = true;
       proxy.textContent = current.usedProxy ? '切回直连' : '兼容转发'; proxy.classList.toggle('selected', current.usedProxy); loadMedia(current);
     }); proxy.title = '跨域或直连失败时，尝试服务器受限转发'; current.proxyButton = proxy; toolbar.append(proxy);
+    proxy.classList.toggle('selected', Boolean(current.usedProxy));
   }
   toolbar.append(externalLink('原链接 ↗', current.quarkAsset ? current.quarkUrl : current.originalUrl || current.url));
   const clock = node('div', undefined, 'player-clock');
@@ -5019,7 +5072,10 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   video.addEventListener('play', () => {
     if (player !== current) return;
     if (current.transcodePause) { if (!video.paused) resumeVideo(current); return; }
-    if (current.live && current.liveWatch?.paused && !video.paused) watchMediaStartup(current, current.mediaVersion);
+    if (current.live && current.liveWatch?.paused && !video.paused) {
+      livePlayPrompt(current);
+      watchMediaStartup(current, current.mediaVersion);
+    }
     if (current.quarkAsset && !current.transcoded && playingGeneration === current.mediaVersion && video.readyState < 2) {
       watchMediaStartup(current, current.mediaVersion);
     }
@@ -5089,6 +5145,14 @@ function playbackError(current, hlsError) {
   clearTimeout(current.loadTimer); clearTimeout(current.stallTimer); current.stallTimer = null;
   if (current.transcodeLoading) return;
   const status = Number(hlsError?.response?.code || hlsError?.response?.status) || 0;
+  // Some Android TV decoders reject a MediaSource buffer but accept the same
+  // stream through the system HLS player. Only retry NAS-served media once.
+  if (hls && status < 400 && canUseNativeLive(current) &&
+      (hlsError?.type === 'mediaError' || [3, 4].includes(current.video.error?.code) ||
+       hlsError?.details === 'startupTimeout' && current.video.readyState >= 2 && !hasVideoFrame(current.video))) {
+    void loadMedia(current, '正在尝试电视内置播放器…', true);
+    return;
+  }
   if (current.transcoded) {
     // An expired local playlist can leave a frozen last frame while video.paused is false.
     // Reopen the same asset once, retaining the selected quality, subtitles and absolute time.
@@ -5125,6 +5189,7 @@ function playbackError(current, hlsError) {
       current.showFilmControls?.();
     }
     current.note.textContent = `${failure}，请点击“重新兼容播放”重试。`; current.note.className = 'player-note error-message';
+    if (current.live) showLiveFailure(current, failure);
     setQuarkPlaybackStatus(current, 'error'); return;
   }
   if (current.quarkAsset) {
@@ -5178,7 +5243,15 @@ function attemptPlay(current, generation) {
     if (player !== current || generation !== current.mediaVersion) return;
     if (error.name === 'NotAllowedError') {
       clearTimeout(current.loadTimer);
-      if (current.liveWatch) { current.liveWatch.paused = true; clearTimeout(current.stallTimer); }
+      if (current.liveWatch) {
+        current.liveWatch.paused = true; clearTimeout(current.stallTimer);
+        if (tvMode) {
+          current.liveWatch.needsGesture = true;
+          livePlayPrompt(current, '按确定播放');
+          current.note.textContent = '电视需要确认才能起播，请按遥控器确定键。';
+          return;
+        }
+      }
       current.note.textContent = '视频已准备好，浏览器需要你点击播放器的播放按钮开始。';
     }
     else if (error.name !== 'AbortError') playbackError(current);
@@ -5204,6 +5277,7 @@ function liveVideoProgress(current) {
   current.stallTimer = setTimeout(() => recoverLiveStall(current, watch), 4000);
   if (watch.ready && !watch.buffering) return false;
   watch.ready = true; watch.buffering = false;
+  livePlayPrompt(current);
   if (current.transcoded) current.transcodeReady = true;
   else reportLive(current, 'ok');
   return true;
@@ -5246,14 +5320,14 @@ function watchMediaStartup(current, generation) {
   }, current.live && !current.transcoded ? 10000 : 15000);
 }
 
-async function loadMedia(current, message = '正在连接播放地址…') {
+async function loadMedia(current, message = '正在连接播放地址…', nativeLive = false) {
   // Ignore queued pause events from the previous media until this load actually plays.
   current.mediaPlayed = false;
-  if (current.live) { clearTimeout(current.stallTimer); delete current.liveWatch; }
+  if (current.live) { clearTimeout(current.stallTimer); delete current.liveWatch; livePlayPrompt(current); }
   if (!current.transcoded) delete current.compatibilityPhase;
+  const generation = (current.mediaVersion || 0) + 1; current.mediaVersion = generation;
   if (hls) { hls.destroy(); hls = null; }
   clearTimeout(current.loadTimer);
-  const generation = (current.mediaVersion || 0) + 1; current.mediaVersion = generation;
   applySubtitleTrack(current);
   const url = mediaUrl(current.usedProxy ? current.proxyUrl : current.url);
   if (!url) return playbackError(current);
@@ -5262,25 +5336,35 @@ async function loadMedia(current, message = '正在连接播放地址…') {
   const video = current.video;
   current.updateClock?.();
   current.qualityLevels = []; refreshPlaybackQuality(current);
-  if (current.type === 'hls') {
+  if (current.type === 'hls' && !nativeLive) {
     try { await ensureHls(); }
     catch (error) {
       if (player === current && generation === current.mediaVersion) {
+        if (canUseNativeLive(current)) return loadMedia(current, '正在尝试电视内置播放器…', true);
         if (current.seekPreview) { current.position = current.seekPreview.from; delete current.seekPreview; }
         current.failed = true; current.updateClock?.(); current.note.textContent = error.message; current.note.className = 'player-note error-message'; setQuarkPlaybackStatus(current, 'error');
+        if (current.live) showLiveFailure(current, '播放器组件加载失败');
       }
       return;
     }
     if (player !== current || generation !== current.mediaVersion) return;
   }
   watchMediaStartup(current, generation);
-  if (current.type === 'hls' && window.Hls?.isSupported()) {
+  if (current.live && tvMode) {
+    const connecting = current.transcoded ? '正在连接兼容播放…' : '正在连接 ' + current.channel.name + '…';
+    livePlayPrompt(current, nativeLive || current.liveAlternateTried && !current.transcoded ? message : connecting);
+  }
+  if (!nativeLive && current.type === 'hls' && window.Hls?.isSupported()) {
     const quality = current.live && !current.transcoded ? liveQuality(current.channel.streams[current.line]) : null;
     const selectLevel = Boolean(quality) || !current.live;
     const liveBuffer = current.live && !current.transcoded ? {
       lowLatencyMode: false, liveSyncDurationCount: 4, liveMaxLatencyDurationCount: 10,
       abrBandWidthFactor: 0.8, abrBandWidthUpFactor: 0.6,
     } : {};
+    if (current.live && tvMode && legacyTvWebView) {
+      Object.assign(liveBuffer, { enableWorker: false, lowLatencyMode: false, maxBufferLength: 15,
+        maxMaxBufferLength: 30, backBufferLength: 4, maxBufferSize: 16 * 1024 * 1024 });
+    }
     hls = new window.Hls({ maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 20, maxBufferSize: 32 * 1024 * 1024, ...liveBuffer, ...(current.transcoded ? { startPosition: 0 } : {}), ...(selectLevel ? { autoStartLoad: false } : {}) }); const instance = hls; hls.loadSource(url); hls.attachMedia(video);
     hls.on(window.Hls.Events.ERROR, (_event, data) => { if (player === current && generation === current.mediaVersion && data.fatal) playbackError(current, data); });
     hls.on(window.Hls.Events.MANIFEST_PARSED, (_event, data) => {
