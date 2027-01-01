@@ -660,10 +660,12 @@ try {
       assert.deepEqual(plays, [], '仅浏览、恢复和刷新目录不会起播');
       mode = 'normal'; await card(0).focus(); await p.keyboard.press('Enter');
       await until(() => Boolean(release), '确定后优先检测本台');
+      await p.waitForFunction(() => document.fullscreenElement?.matches('.live-frame'));
       assert.deepEqual(probes, [{ method: 'POST', body: { id: 'dir-0' } }]);
       assert.deepEqual(plays, [], '未通过检测前不发起播放');
       directory[0].streams[0].status = 'ok'; release(); release = undefined;
       await until(() => p.locator('.live-frame video').evaluate(v => v.videoWidth > 0 && !v.paused && v.currentTime > 0).catch(() => false), '检测成功后自动起播');
+      assert.equal(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')), true, '待检测频道起播后仍处于全屏');
       assert.deepEqual(plays, [{ id: 'dir-0', line: '0', streamId: 'stream-0' }], '只播放选中频道已验证的线路');
       assert.deepEqual(errors.slice(firstError), []);
       console.log('PASS 直播目录先显示、跨30秒恢复焦点与滚动、延迟刷新保留卡片、重载断网保留列表、单台优先检测后起播');
@@ -671,6 +673,106 @@ try {
       release?.(); await isolated?.value.close();
       if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig(savedConfig);
     }
+  }
+  async function verifyTvLounge() {
+    const savedConfig = app.store.config(), firstError = errors.length;
+    const tvOutput = resolve(process.env.TV_TEST_OUTPUT || '.test-output');
+    await mkdir(tvOutput, { recursive: true });
+    const films = [movie, moviePage2, ...facetFilms];
+    const names = ['安徽卫视', '东方卫视', '河北卫视', '北京卫视', '浙江卫视', '湖南卫视', '甘肃卫视', '江苏卫视'];
+    app.store.setConfig({ ...savedConfig, liveSources: defaults.liveSources,
+      sources: [{ id: 'first', name: '第一源', api: 'https://api.example.com/first', enabled: true }] });
+    try {
+      for (const width of [960, 1280, 1920]) {
+        const { page: p, value } = await context({ width, height: width * 9 / 16 }, true, false, '#search', 'VIPVideoWebTV');
+        const capture = name => p.screenshot({ path: join(tvOutput, `tv-lounge-${width}-${name}.png`) });
+        const key = name => p.keyboard.press(name);
+        const directory = Array.from({ length: 500 }, (_, i) => ({
+          id: 'lounge-' + i, name: names[i] || '测试频道 ' + (i + 1), category: '卫视', group: '高清频道',
+          streams: [{ id: 'stream-' + i, name: '主线路', status: 'ok', type: 'mp4',
+            quality: { source: 'bitstream', width: 1920, height: 1080 } }]
+        }));
+        try {
+          if (width === 960) {
+            // Exercise the compatibility bundle in the Xiaomi TV's CSS viewport.
+            await p.addInitScript(() => { delete Object.hasOwn; });
+            await p.reload();
+            await p.locator('script[src^="/app-legacy.js"]').waitFor({ state: 'attached' });
+          }
+          await p.locator('.search-form input').waitFor();
+          await p.route('**/api/state', route => route.fulfill({ json: { history: [], favorites: [] } }));
+          await p.route('**/api/browse?*', route => route.fulfill({ json: {
+            category: 'movie', page: 1, groups: films, complete: true, hasMore: false,
+            failedSources: [{ name: '第二源', error: '读取超时' }]
+          } }));
+          await p.route('**/api/live?*', route => route.fulfill({ json: {
+            channels: directory, backgroundMode: 'low', failedSources: [], probing: false,
+            checkedStreams: directory.length, totalStreams: directory.length
+          } }));
+          const home = p.locator('nav a[href="#home"]'), rail = p.locator('.sidebar');
+          await home.focus(); await key('Enter');
+          await p.locator('#browse-results .poster-link').first().waitFor();
+          const folded = () => rail.evaluate(el => el.getBoundingClientRect().width <= innerWidth * .12);
+          await until(folded, '焦点进入内容区时收起侧栏');
+          await capture('home');
+          const firstRow = await p.locator('#browse-results .card-title').evaluateAll(elements => {
+            const rects = elements.map(el => el.getBoundingClientRect());
+            const row = rects.filter(rect => Math.abs(rect.top - rects[0].top) < 2 && rect.left < innerWidth);
+            return scrollY === 0 && row.length >= 3 && row.every(r => r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1);
+          });
+          assert.ok(firstRow, width + ' 首屏在部分片源失败时仍能看到第一排片名');
+          await p.locator('.category-tabs .selected').focus(); await key('ArrowDown'); await key('ArrowLeft');
+          await until(() => home.evaluate(el => document.activeElement === el && el.closest('.sidebar').getBoundingClientRect().width > innerWidth * .14), '左键展开主导航');
+          await capture('nav');
+          await key('ArrowDown');
+          assert.equal(await p.evaluate(() => document.activeElement.hash), '#live');
+          await p.clock.install();
+          await key('Enter');
+          const cards = p.locator('.channel-list .channel-card');
+          await cards.nth(499).waitFor({ state: 'attached' });
+          await until(folded, '频道列表出现后收起侧栏');
+          await until(() => cards.first().evaluate(el => el === document.activeElement), '直播首台获得焦点');
+          await capture('live');
+          const layout = await cards.evaluateAll(items => {
+            const box = items[0].closest('.channel-list').getBoundingClientRect();
+            const rows = [...document.querySelectorAll('.live-category-tabs button')].map(el => el.offsetTop);
+            return {
+              categories: rows.length, lines: new Set(rows).size, overflow: document.documentElement.scrollWidth - innerWidth,
+              complete: items.slice(0, 20).filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.height > 0 && r.top >= Math.max(0, box.top) - 1 && r.bottom <= Math.min(innerHeight, box.bottom) + 1;
+              }).length
+            };
+          });
+          assert.ok(layout.complete >= 7 && layout.categories === 9 && layout.lines === 1 && layout.overflow <= 1,
+            width + ' 频道至少显示七台，分类只有一行 ' + JSON.stringify(layout));
+          await p.evaluate(() => {
+            window.__channelRectReads = 0;
+            const read = Element.prototype.getClientRects;
+            Element.prototype.getClientRects = function () {
+              if (this.matches('.channel-card')) window.__channelRectReads++;
+              return read.call(this);
+            };
+          });
+          for (let i = 0; i < 20; i++) await key('ArrowDown');
+          const reads = await p.evaluate(() => window.__channelRectReads);
+          assert.ok(reads < directory.length, `500 台移动 20 次不做全表布局读取，实际 ${reads} 次`);
+          const anchor = p.locator('[data-channel="lounge-20"].channel-card');
+          const inView = () => anchor.evaluate(el => {
+            const r = el.getBoundingClientRect(), box = el.closest('.channel-list').getBoundingClientRect();
+            return document.activeElement === el && r.top >= Math.max(0, box.top) - 1 && r.bottom <= Math.min(innerHeight, box.bottom) + 1;
+          });
+          await until(inView, '连按 20 次后焦点可见');
+          assert.equal(await p.locator('.live-frame video').count(), 0, '快速浏览不会起播');
+          directory[20].streams[0].status = 'unknown';
+          await p.clock.fastForward(31000);
+          await until(() => cards.last().evaluate(el => el.dataset.channel === 'lounge-20'), '后台重新排序待检测频道');
+          await until(inView, '重排到列表末尾后焦点仍在原台且可见');
+          console.log('PASS ' + width + ' 电视首页、导航、直播可见 ' + layout.complete + ' 台，500 台移动 20 次布局读取 ' + reads + ' 次，后台重排保留可见焦点');
+        } finally { await value.close(); }
+      }
+      assert.deepEqual(errors.slice(firstError), []);
+    } finally { app.store.setConfig(savedConfig); }
   }
   async function verifyLiveRemote() {
     const savedConfig = app.store.config(), before = app.store.list('history').length, firstError = errors.length;
@@ -769,6 +871,7 @@ try {
       await key('ArrowUp'); await expectFocus(card(0));
       assert.equal(await picture.count(), 0, '仅移动列表焦点不换台');
       await key('ArrowRight'); await tuned(0);
+      assert.equal(await p.evaluate(() => document.fullscreenElement === null), true, '频道右键仅在列表旁预览');
       await until(() => liveReports.slice(reportStart).some(r => r.id === 'remote-0' && r.status === 'ok'), '真实视频帧及媒体时间推进后上报');
       const layout = await p.evaluate(() => {
         const cards = [...document.querySelectorAll('.channel-card')].map(el => el.getBoundingClientRect());
@@ -788,6 +891,9 @@ try {
       await key('ArrowRight'); await tuned(0);
       await back(); await expectFocus(card(0)); await key('ArrowLeft'); await expectFocus(entry);
       await key('ArrowRight'); await expectFocus(card(0)); await key('Enter'); await tuned(0);
+      await p.waitForFunction(() => document.fullscreenElement?.matches('.live-frame'));
+      await back(); await p.waitForFunction(() => !document.fullscreenElement); await expectFocus(card(0));
+      await key('ArrowRight'); await tuned(0);
       await key('Enter'); await focused('channels', '湖南卫视');
       await key('ArrowDown'); await focused('channels', '甘肃卫视'); await key('Enter'); await tuned(1);
       await key('ArrowUp'); await tuned(0); await key('ArrowDown'); await tuned(1);
@@ -820,7 +926,7 @@ try {
       await key('Enter'); await focused('channels', '湖南卫视'); await back(); await tuned(0, 1);
       assert.equal(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')), true, '返回只收起全屏菜单');
       await p.evaluate(() => document.exitFullscreen());
-      await back(); await expectFocus(card(0));
+      await expectFocus(card(0));
       console.log('PASS ' + viewport.height + 'p 直播独立导航、单列频道与大画面、方向键与频道键、分类及数字选台、本台重测、全屏换台换线和返回焦点');
     }
   }
@@ -4700,6 +4806,9 @@ try {
       await p.evaluate(() => { delete window.Hls; }); await p.locator('nav a[href="#live"]').focus(); await p.keyboard.press('Enter'); const channel = p.locator('.channel-card[data-channel="tv-remote-fixture"]'); await channel.waitFor(); await channel.focus(); await p.keyboard.press('Enter');
       await until(() => p.locator('video').evaluate(video => video.readyState >= 2 && !video.paused && video.currentSrc.includes('/tv-remote.mp4')).catch(() => false), 'TV频道列表确定后直接播放');
       assert.ok(await channel.locator('.channel-caption strong').evaluate(element => parseFloat(getComputedStyle(element).fontSize)) >= 18, '直播频道名称保持电视端可读字号');
+      await p.waitForFunction(() => document.fullscreenElement?.matches('.live-frame'));
+      assert.equal(await p.evaluate(() => window.__vipTvBack()), true, '电视遥控返回退出直播全屏');
+      await until(() => channel.evaluate(el => !document.fullscreenElement && el === document.activeElement), '退出全屏回到本台');
       const captureLayout = async name => {
         const layout = await p.evaluate(() => {
           const active = document.activeElement, focus = active.getBoundingClientRect(), style = getComputedStyle(active);
@@ -4717,11 +4826,13 @@ try {
         await p.setViewportSize(viewport);
         await p.locator('nav a[href="#home"]').focus(); await p.keyboard.press('Enter');
         const toggle = p.locator('.tv-filter-toggle');
-        const firstHome = p.locator('#browse-results .poster-link').first();
+        // The previous viewport ends in Quark, which also uses .tv-catalog.
+        const firstHome = p.locator('.home-page .tv-catalog .poster-link').first();
         await firstHome.waitFor();
         assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
         await p.locator('.category-tabs .selected').focus(); await p.keyboard.press('ArrowDown');
-        assert.ok(await firstHome.evaluate(el => el === document.activeElement), '分类下一步直达海报');
+        assert.ok(await firstHome.evaluate(el => el === document.activeElement),
+          `${viewport.width} 分类下一步直达海报，当前焦点 ${await p.evaluate(() => document.activeElement.className)}`);
         await captureLayout(`tv-${viewport.width}-home`);
         await p.keyboard.press('ArrowLeft');
         assert.equal(await p.evaluate(() => document.activeElement.getAttribute('href')), '#home');
@@ -5038,6 +5149,21 @@ try {
         await p.locator('nav a[href="#home"]').click();
         await showPage('movie', 1);
         if (tv) {
+          const recent = p.locator('.tv-shelf[data-collection="recent"] .poster-link');
+          const saved = p.locator('.tv-shelf[data-collection="favorites"] .poster-link');
+          await recent.nth(8).waitFor({ state: 'attached' });
+          await categoryTab('movie').focus(); await p.keyboard.press('ArrowDown');
+          assert.ok(await recent.first().evaluate(el => el === document.activeElement), '分类下一步到继续观看');
+          for (let i = 0; i < 8; i++) await p.keyboard.press('ArrowRight');
+          const visible = el => {
+            const rect = el.getBoundingClientRect(), row = el.closest('.poster-grid');
+            return el === document.activeElement && row.scrollLeft > 0 && rect.left >= 0 && rect.right <= innerWidth + 1;
+          };
+          await until(() => recent.nth(8).evaluate(visible), '向右移动时继续观看横排跟随焦点滚动');
+          await p.keyboard.press('ArrowDown');
+          await until(() => saved.nth(8).evaluate(visible), '向下直达收藏同一列并保持可见');
+          await p.keyboard.press('ArrowDown');
+          assert.ok(await listing.locator('.poster-link').first().evaluate(el => el === document.activeElement), '收藏下一步进入当前影片列表');
           await listing.locator('.poster-link').last().focus(); await p.keyboard.press('ArrowDown');
           assert.ok(await nextBrowse(p).evaluate(el => el === document.activeElement), '从最后一行海报下移到下一页');
           await p.keyboard.press('Enter');
@@ -5267,6 +5393,7 @@ try {
   if (process.argv.includes('--tab-memory-only')) await verifyTabMemory();
   else if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
   else if (process.argv.includes('--live-directory-only')) await verifyLiveDirectory();
+  else if (process.argv.includes('--tv-lounge-only')) await verifyTvLounge();
   else if (process.argv.includes('--live-remote-only')) await verifyLiveRemote();
   else if (process.argv.includes('--home-pagination-only')) await verifyHomePagination();
   else if (process.argv.includes('--category-recovery-only')) await verifyCategoryRecovery();
@@ -6282,6 +6409,7 @@ try {
   await verifyLibraryInteractions();
   await verifyBitstreamInitialLevel();
   await verifyLiveDirectory();
+  await verifyTvLounge();
   await verifyLiveRemote();
   await verifyHomePagination();
   await verifyAdSkipping();
