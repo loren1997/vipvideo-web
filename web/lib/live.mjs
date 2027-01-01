@@ -73,6 +73,20 @@ function lineCost(stream) {
     + (metrics.samples < 2 ? 1 : 0) + (metrics.latencyMs >= 4000 ? 1 : 0);
 }
 
+// Derive the station from the canonical channel and actual line, never a
+// subscription flag, a query parameter or an index in a merged playlist.
+function isStationFeed(channel, stream) {
+  if (channel.name !== '湖南卫视' || (stream.channelName ?? channel.name) !== channel.name) return false;
+  const matches = value => {
+    const url = validateUrl(value);
+    return (url.hostname === 'mgtv.com' || url.hostname.endsWith('.mgtv.com')) && url.pathname.includes('HNWSZGST');
+  };
+  try { return matches(stream.url) && (!stream.playbackUrl || stream.playbackUrl === stream.url || matches(stream.playbackUrl)); }
+  catch { return false; }
+}
+
+const stationFirst = (a, b) => Number(b.stationFeed === true) - Number(a.stationFeed === true);
+
 function fairChannels(channels) {
   const buckets = new Map(['卫视', '地方', '新闻·教育', '体育', '少儿', '央视', '其他'].map(category => [category, []]));
   for (const channel of channels) buckets.get(channelCategory(channel)).push(channel);
@@ -145,7 +159,11 @@ export function liveCatalog(result) {
     ...result,
     channels: result.channels.map(channel => ({
       ...channel,
-      streams: channel.streams.map(({ url, playbackUrl, ...line }) => line),
+      streams: channel.streams.map(stream => {
+        const { url, playbackUrl, stationFeed, ...line } = stream;
+        if (isStationFeed(channel, stream)) line.stationFeed = true;
+        return line;
+      }),
     })),
   };
 }
@@ -250,8 +268,11 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
           // A station may have both a regular feed and a separately labelled event feed.
           // Keep the original labels across both the playlist and cross-provider merges.
           const name = stream.channelName ?? channel.name, group = stream.group ?? channel.group;
-          target.streams.push({ ...stream, id: stream.id || stableId(stream.url),
-            ...(name !== target.name ? { channelName: name } : {}), ...(group !== target.group ? { group } : {}) });
+          const line = { ...stream, id: stream.id || stableId(stream.url),
+            ...(name !== target.name ? { channelName: name } : {}), ...(group !== target.group ? { group } : {}) };
+          if (isStationFeed(target, line)) line.stationFeed = true;
+          else delete line.stationFeed;
+          target.streams.push(line);
         }
         if (!target.logo && channel.logo) target.logo = channel.logo;
       }
@@ -266,9 +287,15 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         const record = health.streams[stream.url];
         stream.status = record && record.checkedAt <= now() && now() - record.checkedAt < HEALTH_AGE ? record.status : 'unknown';
         if (stream.status === 'ok') Object.assign(stream, trustedEvidence(record));
+        if (stream.stationFeed && !isStationFeed(channel, stream)) delete stream.stationFeed;
+        if (channel.name === '湖南卫视' && penalties.get(stream.url) > now()) stream.penalized = true;
       }
       const candidates = channel.streams.map((stream, line) => ({ stream, line })).filter(({ stream }) => stream.status === 'ok');
-      const score = stream => lineCost(stream) + (penalties.get(stream.url) > now() ? 12 : 0);
+      const score = stream => {
+        if (penalties.get(stream.url) > now()) return lineCost(stream) + 12;
+        // A healthy station feed beats a quicker relay even at lower resolution.
+        return stream.stationFeed && !stream.metrics?.unstable ? lineCost(stream) - 8 : lineCost(stream);
+      };
       candidates.sort((a, b) => score(a.stream) - score(b.stream) || (b.stream.quality?.height || 0) - (a.stream.quality?.height || 0) || (b.stream.quality?.width || 0) - (a.stream.quality?.width || 0) || (b.stream.quality?.bandwidth || 0) - (a.stream.quality?.bandwidth || 0));
       if (candidates.length) channel.preferredLine = candidates[0].line;
     }
@@ -323,7 +350,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
     if (retries.get(id) > now()) return;
     retries.set(id, now() + MANUAL_RETRY_INTERVAL);
     if (retries.size > 256) retries.delete(retries.keys().next().value);
-    const lines = [...channel.streams].sort((a, b) => (health.streams[a.url]?.checkedAt || 0) - (health.streams[b.url]?.checkedAt || 0));
+    const lines = [...channel.streams].sort((a, b) => stationFirst(a, b) || (health.streams[a.url]?.checkedAt || 0) - (health.streams[b.url]?.checkedAt || 0));
     await Promise.all(lines.slice(0, 3).map(stream => checkLine(stream.url, valid, true, true)));
     if (!valid()) return;
     health.lastProbe = now();
@@ -451,8 +478,9 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
           const index = (health.cursor + walked) % channels.length, channel = channels[index];
           const fresh = stream => { const record = health.streams[stream.url]; return record && record.checkedAt <= now() && now() - record.checkedAt < HEALTH_AGE; };
           const healthy = channel.streams.some(stream => fresh(stream) && health.streams[stream.url].status === 'ok');
-          const unknown = channel.streams.find(stream => !health.streams[stream.url]) || channel.streams.find(stream => !fresh(stream));
-          const due = channel.streams.find(stream => { const record = health.streams[stream.url]; return !record || record.checkedAt > now() || now() - record.checkedAt >= (record.status === 'ok' ? 30 * 60_000 : 10 * 60_000); });
+          const lines = channel.streams.some(stream => stream.stationFeed) ? [...channel.streams].sort(stationFirst) : channel.streams;
+          const unknown = lines.find(stream => !health.streams[stream.url]) || lines.find(stream => !fresh(stream));
+          const due = lines.find(stream => { const record = health.streams[stream.url]; return !record || record.checkedAt > now() || now() - record.checkedAt >= (record.status === 'ok' ? 30 * 60_000 : 10 * 60_000); });
           const candidate = unknown || due;
           if (!candidate) {
             if (recover && !healthy && channel.streams.length) {

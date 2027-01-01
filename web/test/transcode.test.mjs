@@ -266,6 +266,49 @@ test('only verified image subtitles are burned and VAAPI video decode and encode
   } finally { await f.close(); }
 });
 
+test('live transcoding refuses to keep serving a frozen playlist after an upstream station switch', async () => {
+  const playlist = seq => [`#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:${seq}\n#EXTINF:6,\nsegment.ts\n`, 'application/vnd.apple.mpegurl'];
+  const files = new Map([[url, playlist(69746)]]);
+  const f = await fixture({ files });
+  try {
+    const live = await start(f.service, { live: true });
+    const args = f.calls.at(-1).args, input = args[args.indexOf('-i') + 1];
+    const initial = await fetch(input);
+    assert.equal(initial.status, 200);
+    assert.match(await initial.text(), /MEDIA-SEQUENCE:69746/);
+    files.set(url, playlist(17824));
+    const switched = await fetch(input);
+    assert.equal(switched.status, 409);
+    await switched.text();
+    assert.equal(f.requests.length, 3);
+    await assert.rejects(f.service.serve({ method: 'GET' }, {}, live.id, 'index.m3u8'),
+      error => error.status === 409 && error.code === 'LIVE_PLAYLIST_SWITCH');
+  } finally { await f.close(); }
+});
+
+test('only a verified live station uses upstream pacing, gap correction and a startup reserve', async () => {
+  const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, run: async ({ args, write }) => {
+    await write();
+    if (!args.includes('-live_start_index')) return;
+    await new Promise(done => setTimeout(done, 40));
+    for (const id of [1, 2]) await writeFile(join(args.at(-1), '..', `segment00000${id}.ts`), Buffer.alloc(752, 0x47));
+    await writeFile(args.at(-1), manifest + '#EXTINF:2,\nsegment000001.ts\n#EXTINF:2,\nsegment000002.ts\n');
+  } });
+  try {
+    const station = { ...episode, stationFeed: true };
+    await start(f.service, { episode: station, live: true });
+    const args = f.calls.at(-1).args;
+    assert.equal(args.includes('-readrate'), false);
+    for (const [option, value] of [['-live_start_index', '-2'], ['-http_persistent', '0'], ['-dts_delta_threshold', '1'], ['-bf', '0'], ['-af', 'aresample=async=1:first_pts=0']]) {
+      assert.equal(args[args.indexOf(option) + 1], value);
+    }
+    assert.match(await readFile(args.at(-1), 'utf8'), /segment000002/);
+    await start(f.service, { live: true });
+    assert.ok(f.calls.at(-1).args.includes('-readrate'));
+    assert.ok(!f.calls.at(-1).args.includes('-live_start_index'));
+  } finally { await f.close(); }
+});
+
 test('hardware video can begin with three buffered fragments while live playback can start with one', async () => {
   let starts = 0;
   const f = await fixture({ gpu: true, env: { TRANSCODE_ACCEL: 'vaapi' }, run: async ({ args, write }) => {

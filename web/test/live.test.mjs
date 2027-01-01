@@ -43,6 +43,88 @@ test('satellite aliases share lines, targeted checks are bounded and temporary p
   assert.equal(calls.length, 4);
 });
 
+function hunanFixture(hostname, path = '/channel/HNWSZGST/master.m3u8') {
+  const url = new URL(path, source.url);
+  url.hostname = hostname;
+  return url.href;
+}
+
+test('Hunan feed markers require the station, real hostname boundary and pathname even after restoring the cache', async t => {
+  const config = { liveSources: [source] }, state = cacheStore(config);
+  const urls = [
+    hunanFixture('mgtv.com'), hunanFixture('player.cdn.mgtv.com'),
+    hunanFixture('mgtv.com.example'), hunanFixture('notmgtv.com'),
+    hunanFixture('cdn.mgtv.com', '/other.m3u8?channel=HNWSZGST'),
+  ];
+  const list = ['#EXTM3U', ...urls.map(url => `#EXTINF:-1 stationFeed="true",Hunan TV (1080p)\n${url}`),
+    `#EXTINF:-1 stationFeed="true",甘肃卫视\n${urls[0]}`].join('\n');
+  const live = createLive({ store: state.store, request: async () => response(list) });
+  t.after(() => live.stop());
+  const flags = result => result.channels.find(channel => channel.name === '湖南卫视').streams.map(stream => stream.stationFeed);
+  const expected = [true, true, undefined, undefined, undefined];
+  const raw = await live.list(config);
+  assert.deepEqual(flags(raw), expected);
+  assert.equal(raw.channels.find(channel => channel.name === '甘肃卫视').streams[0].stationFeed, undefined);
+  raw.channels[0].streams[2].stationFeed = true;
+  const catalog = liveCatalog(raw);
+  assert.deepEqual(flags(catalog), expected);
+  assert.ok(catalog.channels.every(channel => channel.streams.every(line => !('url' in line) && !('playbackUrl' in line))));
+  raw.channels[0].streams[1].playbackUrl = urls[2];
+  assert.equal(flags(liveCatalog(raw))[1], undefined);
+  const saved = JSON.parse(state.metadata.get('live-playlists-v1'));
+  for (const row of saved[source.id].channels) row.streams[0].stationFeed = true;
+  state.metadata.set('live-playlists-v1', JSON.stringify(saved));
+  const reopened = createLive({ store: state.store, request: async () => response('offline', 503) });
+  t.after(() => reopened.stop());
+  assert.deepEqual(flags(await reopened.list(config)), expected);
+});
+
+test('Hunan probes and prefers verified station feeds across subscriptions, falling back while unstable, penalized or unavailable', async t => {
+  const second = { ...source, id: 'alternate', url: new URL('/second.m3u', source.url).href };
+  const config = { liveSources: [source, second] };
+  const urls = ['one.example', 'two.example', 'three.example', 'a.mgtv.com', 'b.mgtv.com'].map(host => hunanFixture(host));
+  let time = 1000, unstable = false;
+  const checked = [];
+  const live = createLive({ now: () => time, request: async target => {
+    const lines = target === source.url ? urls.slice(0, 4) : urls.slice(4);
+    return response('#EXTM3U\n' + lines.map(url => `#EXTINF:-1,湖南卫视\n${url}`).join('\n'));
+  }, playability: { async check({ url }) {
+    const index = urls.indexOf(url);
+    checked.push(index);
+    return { playable: true, live: true, checkedAt: time, stationFeed: true,
+      quality: index < 3 ? { source: 'bitstream', width: 1920, height: 1080 } : { source: 'bitstream', width: 1280, height: 720 },
+      metrics: { samples: 2, sampleMs: index < 3 ? 100 : 3500, kbps: 3000, unstable: unstable && index >= 3 } };
+  } } });
+  t.after(() => live.stop());
+  const channel = async () => (await live.list(config)).channels[0];
+  await live.probe(config, { background: true });
+  assert.deepEqual(checked, [3]);
+  const { id } = await channel();
+  await live.probe(config, { id });
+  assert.deepEqual(checked.slice(1).sort(), [0, 3, 4]);
+  const first = await channel();
+  assert.deepEqual(first.streams.map(stream => stream.url), urls);
+  assert.deepEqual(first.streams.map(stream => stream.stationFeed), [undefined, undefined, undefined, true, true]);
+  assert.equal(first.preferredLine, 3);
+  live.feedback(urls[3], 'stall');
+  assert.equal((await channel()).preferredLine, 4);
+  const stalled = liveCatalog(await live.list(config)).channels[0].streams[3];
+  assert.equal(stalled.penalized, true);
+  assert.equal(stalled.stationFeed, true);
+  live.feedback(urls[4], 'error');
+  assert.equal((await channel()).preferredLine, 0);
+  time += 5 * 60_000;
+  assert.equal((await channel()).preferredLine, 3);
+  assert.equal((await channel()).streams[3].penalized, undefined);
+  unstable = true;
+  await live.probe(config, { id });
+  assert.equal((await channel()).preferredLine, 0);
+  assert.equal((await channel()).streams[3].stationFeed, true);
+  live.report(urls[3], 'error'); live.report(urls[4], 'error');
+  assert.equal((await channel()).preferredLine, 0);
+  assert.equal((await channel()).streams[3].stationFeed, true);
+});
+
 test('gala and regular labels stay with their own lines after merging and restoring a cached playlist in either order', async t => {
   const rows = [
     '#EXTINF:-1 tvg-id="same" group-title="常规",综合频道\nhttps://tv.example/main.m3u8',

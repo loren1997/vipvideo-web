@@ -800,13 +800,18 @@ try {
           url: 'https://fixtures.example/old-' + index + '.m3u8'
         }))
       });
-      isolated = await context({ width: 960, height: 540 }, true, false, '#live', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
-      await checkLegacyLive(isolated.page);
-      await isolated.value.close(); isolated = null;
+      for (const conflict of [false, true]) {
+        isolated = await context({ width: 960, height: 540 }, true, false, '#live', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
+        await checkLegacyLive(isolated.page, conflict);
+        await isolated.value.close(); isolated = null;
+      }
       isolated = await context({ width: 960, height: 540 }, true, false, '#live', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
       await checkLiveDecodeTime(isolated.page);
       await isolated.value.close(); isolated = null;
       channels.pop();
+      isolated = await context({ width: 960, height: 540 }, true, false, '#home', 'Android 10; wv Chrome/74.0.3729.186 VIPVideoWebTV/1.1.13');
+      await checkHunanStation(isolated.page);
+      await isolated.value.close(); isolated = null;
       for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
         isolated = await context(viewport, true, false, '#home');
         const p = isolated.page;
@@ -840,12 +845,12 @@ try {
       await isolated?.value.close(); channels.splice(0, channels.length, ...saved);
       if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig(savedConfig);
     }
-    async function checkLegacyLive(p) {
-      const start = liveReports.length;
+    async function checkLegacyLive(p, conflict) {
+      const start = liveReports.length, requests = liveRequests.length;
       await p.route('**/api/media?*', route => route.fulfill({ contentType: 'video/mp4', body: videoMedia }));
       // Simulate an Android TV where the MSE decoder rejects a stream. The
       // native-path fixture uses an actual MP4 to verify picture progress.
-      await p.evaluate(() => {
+      await p.evaluate(rejectFirst => {
         window.__liveDecoders = [];
         const canPlayType = HTMLMediaElement.prototype.canPlayType;
         HTMLMediaElement.prototype.canPlayType = function(type) {
@@ -858,19 +863,26 @@ try {
           loadSource(url) { this.row.path = new URL(url).pathname; }
           attachMedia() {}
           on(event, handler) {
-            if (event === 'error') setTimeout(() => handler(event, { type: 'mediaError', fatal: true }), 0);
+            if (event !== 'error') return;
+            const error = rejectFirst && window.__liveDecoders.length === 1
+              ? { type: 'networkError', details: 'manifestLoadError', response: { code: 409 }, fatal: true }
+              : { type: 'mediaError', fatal: true };
+            setTimeout(() => handler(event, error), 0);
           }
           destroy() { this.row.released = true; }
         };
-      });
+      }, conflict);
       const item = p.locator('.channel-card[data-channel="legacy-hls"]');
       await item.focus(); await p.keyboard.press('Enter');
-      await until(() => liveReports.slice(start).some(row => row.id === 'legacy-hls' && row.line === 1 && row.status === 'ok'), '旧电视 720p 转发回退后真实视频帧推进');
-      assert.deepEqual(await p.evaluate(() => window.__liveDecoders), [{ worker: false, path: '/api/media', released: true }]);
+      const expected = conflict ? [1, 0] : [1];
+      await until(() => liveReports.slice(start).some(row => row.id === 'legacy-hls' && row.line === expected.at(-1) && row.status === 'ok'), '旧电视转发回退后真实视频帧推进');
+      const plays = liveRequests.slice(requests).map(url => new URL(url)).filter(url => url.pathname === '/api/live/playback');
+      assert.deepEqual(plays.map(url => Number(url.searchParams.get('line'))), expected, '优先稳定 720p，409 后仅换一次备用线路');
+      assert.deepEqual(await p.evaluate(() => window.__liveDecoders), expected.map(() => ({ worker: false, path: '/api/media', released: true })), '转发 409 不尝试直连同一异常源');
       assert.equal(await p.locator('.live-play-prompt').count(), 0);
-      assert.equal(liveReports.slice(start).some(row => row.status === 'error'), false, '内置播放器成功不误报线路失败');
+      assert.equal(liveReports.slice(start).some(row => row.line === expected.at(-1) && row.status === 'error'), false, '内置播放器成功不误报线路失败');
       assert.ok(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')));
-      console.log('PASS 旧电视优先稳定高清、转发播放、MSE 出错后释放并单次回退内置播放、全屏持续出画');
+      console.log(conflict ? 'PASS 旧电视普通线路转发 409 跳过异常直连，备用线路全屏出画' : 'PASS 旧电视优先稳定高清、转发播放、MSE 出错后释放并单次回退内置播放、全屏持续出画');
     }
 
     async function checkLiveDecodeTime(p) {
@@ -907,6 +919,71 @@ try {
       const { dts, pts } = await p.evaluate(() => window.firstLiveTime);
       assert.ok(dts >= 0 && pts > dts && pts < 0.25, JSON.stringify({ dts, pts }));
       console.log('PASS 旧电视 HLS 首段含 B 帧时解码时间非负并持续出画', { dts, pts });
+    }
+
+    async function checkHunanStation(p) {
+      const [ordinary, primary, backup] = ['普通高清', '湖南主台源', '湖南备用台源'].map((name, i) => ({
+        id: String(i + 1).repeat(24), name, type: 'hls', status: 'ok', ...(i ? { stationFeed: true } : {}),
+        quality: { width: i ? 1920 : 1280, height: i ? 1080 : 720, source: 'bitstream' }
+      }));
+      const channel = { id: 'hunan-tv', name: '湖南卫视', category: '卫视', preferredLine: 0, streams: [ordinary, primary, backup] };
+      const starts = [], playback = [], bypass = [];
+      let reads = 0;
+      await p.clock.install();
+      await p.route(url => url.origin === base && ['/api/live', '/api/live/probe', '/api/live/playback'].includes(url.pathname), route => {
+        const url = new URL(route.request().url());
+        if (url.pathname === '/api/live/playback') {
+          const stream = channel.streams[Number(url.searchParams.get('line'))];
+          playback.push(url.searchParams.get('streamId') || stream?.id);
+          return route.fulfill({ json: { type: 'hls', url: '/hunan-direct.m3u8', proxyUrl: '/hunan-proxy.m3u8' } });
+        }
+        reads++;
+        return route.fulfill({ json: { channels: [channel], failedSources: [], probing: false } });
+      });
+      await p.route('**/hunan-*.m3u8', route => {
+        bypass.push(new URL(route.request().url()).pathname);
+        return route.fulfill({ status: 409, body: '' });
+      });
+      await p.route('**/api/transcode/start', route => {
+        const body = route.request().postDataJSON();
+        starts.push({ id: body.liveId, stream: body.streamId, quality: body.quality });
+        if (body.streamId !== backup.id || starts.length !== 2) return route.fulfill({ status: 409, json: { error: '台源暂不可用' } });
+        return route.fulfill({ json: { id: 'fixture-720', type: 'hls', url: '/api/transcode/fixture-720/index.mp4', quality: 720, acceleration: 'vaapi' } });
+      });
+      // Use the fixture MP4 for actual picture progression on the native fallback.
+      await p.evaluate(() => {
+        const canPlay = HTMLMediaElement.prototype.canPlayType;
+        HTMLMediaElement.prototype.canPlayType = function(type) {
+          return type === 'application/vnd.apple.mpegurl' ? 'maybe' : canPlay.call(this, type);
+        };
+      });
+      await p.locator('.category-tabs').waitFor();
+      await p.locator('nav a[href="#live"]').focus(); await p.keyboard.press('Enter');
+      await p.locator('.channel-card[data-channel="hunan-tv"]').focus(); await p.keyboard.press('Enter');
+      await p.waitForFunction(() => {
+        const v = document.querySelector('.live-frame video');
+        return v && document.fullscreenElement?.contains(v) && !v.paused && v.videoWidth > 0 && v.currentTime > 0.6;
+      });
+      const expected = [primary, backup].map(line => ({ id: channel.id, stream: line.id, quality: 720 }));
+      assert.deepEqual(starts, expected, '旧电视跳过普通 720p，主台源失败后自动转码备用台源');
+      const refresh = p.locator('.live-page .browse-controls button');
+      for (const streams of [[ordinary, backup], [ordinary, backup, primary]]) {
+        const before = reads;
+        channel.streams = streams;
+        await refresh.evaluate(button => button.click());
+        await until(async () => reads > before && await refresh.isEnabled(), '后台刷新时已尝试台源消失再重新排列');
+      }
+      await p.locator('.live-frame video').evaluate(video => {
+        Object.defineProperty(video, 'error', { configurable: true, value: { code: 4 } });
+        video.dispatchEvent(new Event('error')); delete video.error;
+      });
+      await p.locator('.live-frame .live-play-prompt').filter({ hasText: /重试|换台|切换线路/ }).waitFor();
+      await p.clock.fastForward(31000);
+      await until(() => reads >= 4, '失败后仍按时刷新直播目录');
+      assert.deepEqual(starts, expected, '台源耗尽后不重试曾消失的源，也不降级到普通源');
+      assert.ok(playback.every(id => id === primary.id || id === backup.id), '不请求未标台源的播放地址');
+      assert.deepEqual(bypass, [], '旧电视台源始终走兼容转码');
+      console.log('PASS 湖南卫视台源优先、自动 720p 转码、备用台源出画、目录重排后耗尽即停');
     }
 
     async function checkBlockedStart(p) {

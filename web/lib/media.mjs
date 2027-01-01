@@ -6,13 +6,41 @@ function failure(message, status = 502, cause) {
   return Object.assign(new Error(message, cause ? { cause } : undefined), { status });
 }
 
+// Compare complete sliding media windows only. A partial update does not describe
+// the same sequence range as a full playlist, even at the same playback instant.
+function liveWindow(lines) {
+  let first, count = 0, segments = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^#EXT-X-(?:STREAM-INF:|I-FRAME-STREAM-INF:|IMAGE-STREAM-INF:|MEDIA:|ENDLIST|PLAYLIST-TYPE:\s*VOD|SKIP:|PART:|PRELOAD-HINT:|I-FRAMES-ONLY)/.test(line)) return;
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      const match = /^#EXT-X-MEDIA-SEQUENCE:\s*(\d+)$/.exec(line);
+      if (!match || first !== undefined) return;
+      first = Number(match[1]);
+    } else if (line.startsWith('#EXTINF:')) count++;
+    else if (line && !line.startsWith('#')) segments++;
+  }
+  if (!count || count !== segments || !Number.isSafeInteger(first + count)) return;
+  return { first, last: first + count - 1 };
+}
+
+function switchedWindow(previous, next, now) {
+  // Allow overlapping windows, repeated responses and substantial ordinary
+  // movement while a player is paused, even for half-second segments.
+  const margin = Math.max(32, 2 * (previous.last - previous.first + 1));
+  const elapsed = Math.max(0, now - previous.at);
+  return next.last < previous.first - margin || next.first > previous.last + margin + Math.ceil(elapsed / 500);
+}
+
 export function createMedia({ request = networkRequest, secret = randomBytes(32), proxyPath = '/api/media' } = {}) {
   if (typeof proxyPath !== 'string' || !/^\/api\/[a-z0-9/_-]{1,120}$/i.test(proxyPath)) throw failure('媒体转发路径无效', 400);
   // shortcut: 媒体凭证两小时后需重新打开影片，需要连续长时播放时增加自动续签。
   const lifetime = 2 * 60 * 60 * 1000;
+  const windows = new Map(), idle = 120_000, maxWindows = 256;
+  let serial = 0;
   const sign = value => createHmac('sha256', secret).update(value).digest('base64url');
-  function proxyUrl(url, type, expires = Date.now() + lifetime) {
-    const payload = Buffer.from(JSON.stringify({ url: validateUrl(url).href, type, expires })).toString('base64url');
+  function proxyUrl(url, type, expires = Date.now() + lifetime, liveId) {
+    const payload = Buffer.from(JSON.stringify({ url: validateUrl(url).href, type, expires, liveId: type === 'hls' ? liveId : undefined })).toString('base64url');
     return `${proxyPath}?token=${payload}.${sign(payload)}`;
   }
   function verify(token) {
@@ -24,23 +52,23 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
     try { data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); } catch (cause) { throw failure('媒体凭证无效', 403, cause); }
     if (!Number.isSafeInteger(data.expires) || data.expires <= Date.now()) throw failure('媒体凭证已过期，请重新打开影片', 403);
     if (!['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts', 'auto'].includes(data.type)) throw failure('媒体凭证无效', 403);
+    if (data.liveId !== undefined && (data.type !== 'hls' || !/^[a-f0-9]{32}$/.test(data.liveId))) throw failure('媒体凭证无效', 403);
     data.url = validateUrl(data.url).href;
     return data;
   }
-  function rewriteManifest(text, baseUrl, expires) {
-    if (!text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) throw failure('影视源返回的内容不是有效 HLS 清单');
+  function rewriteManifest(lines, baseUrl, expires, liveId) {
     let nextIsManifest = false;
-    return text.split(/\r?\n/).map(line => {
+    return lines.map(line => {
       const trimmed = line.trim();
       if (!trimmed) return line;
       if (trimmed.startsWith('#')) {
         if (trimmed.startsWith('#EXT-X-STREAM-INF:')) nextIsManifest = true;
         const type = /^#EXT-X-(MEDIA|I-FRAME-STREAM-INF|IMAGE-STREAM-INF):/.test(trimmed) ? 'hls' : 'auto';
-        return line.replace(/URI="([^"]+)"/g, (_match, value) => `URI="${proxyUrl(new URL(value, baseUrl), type, expires)}"`);
+        return line.replace(/URI="([^"]+)"/g, (_match, value) => `URI="${proxyUrl(new URL(value, baseUrl), type, expires, liveId)}"`);
       }
       const type = nextIsManifest || /\.m3u8(?:$|[?#])/i.test(trimmed) ? 'hls' : 'auto';
       nextIsManifest = false;
-      return proxyUrl(new URL(trimmed, baseUrl), type, expires);
+      return proxyUrl(new URL(trimmed, baseUrl), type, expires, liveId);
     }).join('\n');
   }
 
@@ -52,7 +80,8 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
       const url = validateUrl(episode.url).href;
       if (episode.type === 'page') return { url, type: 'page' };
       if (!['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts'].includes(episode.type)) throw failure('不支持的媒体类型', 400);
-      return { url, type: episode.type, proxyUrl: proxyUrl(url, episode.type) };
+      const liveId = detail.live === true && episode.type === 'hls' ? randomBytes(16).toString('hex') : undefined;
+      return { url, type: episode.type, proxyUrl: proxyUrl(url, episode.type, undefined, liveId) };
     },
 
     async serve(req, res, token, { retrySlowRange = false } = {}) {
@@ -78,22 +107,57 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
       req.once('aborted', cancel);
       res.once('close', cancel);
       try {
-        if (req.aborted || res.destroyed) { cancel(); return; }
-        upstream = await request(data.url, { headers, method: req.method || 'GET', timeout: 8000, signal: controller.signal, ...(retrySlowRange ? { retrySlowRange } : {}) });
-        if (req.aborted || res.destroyed) { cancel(); return; }
-        if (![200, 206, 304, 416].includes(upstream.statusCode)) {
-          const status = Number.isInteger(upstream.statusCode) && upstream.statusCode >= 400 && upstream.statusCode <= 599 ? upstream.statusCode : 502;
-          throw Object.assign(failure(`媒体源返回 HTTP ${status}`, status), { code: 'MEDIA_SOURCE_HTTP_ERROR' });
+        // The verified signature covers the playback nonce and the exact variant
+        // URL (including its query). Audio, video and different viewers never share a window.
+        const key = data.liveId && req.method !== 'HEAD' ? token.slice(-43) : undefined;
+        const started = Date.now(), order = key ? ++serial : 0;
+        if (key) for (const [id, entry] of windows) {
+          if (entry.until <= started) windows.delete(id);
         }
-        const finalUrl = upstream.finalUrl || data.url;
-        const manifest = data.type === 'hls' || /mpegurl/i.test(String(upstream.headers['content-type'] || '')) || /\.m3u8$/i.test(new URL(finalUrl).pathname);
-        if (manifest && upstream.statusCode === 206) throw failure('HLS 清单必须完整返回，请重新加载', 502);
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Cache-Control', 'private, no-store');
-        if (manifest) res.setHeader('Accept-Ranges', 'none');
-        if (manifest && upstream.statusCode === 200 && req.method !== 'HEAD') {
+        let address = windows.get(key)?.address || data.url, manifest;
+        for (let attempt = 0; ; attempt++) {
+          if (req.aborted || res.destroyed) { cancel(); return; }
+          const timeout = attempt ? started + 8000 - Date.now() : 8000;
+          if (timeout <= 0) throw failure('直播清单复查超时', 504);
+          upstream = await request(address, { headers, method: req.method || 'GET', timeout, signal: controller.signal, ...(retrySlowRange ? { retrySlowRange } : {}) });
+          if (req.aborted || res.destroyed) { cancel(); return; }
+          if (![200, 206, 304, 416].includes(upstream.statusCode)) {
+            const status = Number.isInteger(upstream.statusCode) && upstream.statusCode >= 400 && upstream.statusCode <= 599 ? upstream.statusCode : 502;
+            if (!attempt && address !== data.url && [401, 403, 404, 410].includes(status)) {
+              // A temporary redirect may have expired. Renew only at the signed entry point.
+              upstream.destroy(); address = data.url; continue;
+            }
+            throw Object.assign(failure(`媒体源返回 HTTP ${status}`, status), { code: 'MEDIA_SOURCE_HTTP_ERROR' });
+          }
+          const finalUrl = upstream.finalUrl || address;
+          manifest = data.type === 'hls' || /mpegurl/i.test(String(upstream.headers['content-type'] || '')) || /\.m3u8$/i.test(new URL(finalUrl).pathname);
+          if (manifest && upstream.statusCode === 206) throw failure('HLS 清单必须完整返回，请重新加载', 502);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, no-store');
+          if (manifest) res.setHeader('Accept-Ranges', 'none');
+          if (!manifest || upstream.statusCode !== 200 || req.method === 'HEAD') break;
           const text = await readText(upstream, 2 * 1024 * 1024);
-          const body = rewriteManifest(text, finalUrl, data.expires);
+          if (req.aborted || res.destroyed) { cancel(); return; }
+          if (!text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) throw failure('影视源返回的内容不是有效 HLS 清单');
+          const lines = text.split(/\r?\n/);
+          const body = rewriteManifest(lines, finalUrl, data.expires, data.liveId);
+          const next = key && liveWindow(lines);
+          if (next) {
+            const previous = windows.get(key), at = Date.now();
+            if (previous && switchedWindow(previous, next, at)) {
+              if (!attempt) { address = data.url; continue; }
+              throw Object.assign(failure('直播清单序号跳变，请切换线路', 409), { code: 'LIVE_PLAYLIST_SWITCH' });
+            }
+            if (!previous || previous.order < order) {
+              // Keep only same-origin redirects in memory. All subsequent requests
+              // still go through URL and public DNS validation, never a saved socket/IP.
+              const target = validateUrl(finalUrl);
+              const pin = target.origin === new URL(data.url).origin && target.href !== data.url && target.href.length <= 8192;
+              windows.delete(key);
+              windows.set(key, { ...next, order, at, until: Math.min(at + idle, data.expires), address: pin ? target.href : undefined });
+              if (windows.size > maxWindows) windows.delete(windows.keys().next().value);
+            }
+          }
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
           res.setHeader('Content-Length', Buffer.byteLength(body));

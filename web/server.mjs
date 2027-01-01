@@ -603,7 +603,8 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           const channel = result.channels.find(item => item.id === url.searchParams.get('id'));
           const line = Number(url.searchParams.get('line') ?? 0);
           const stream = liveLine(channel, line, url.searchParams.get('streamId') ?? undefined);
-          return json(res, 200, media.playback({ lines: [{ episodes: [{ ...stream, url: stream.playbackUrl || stream.url }] }] }, 0, 0));
+          const playback = media.playback({ live: true, lines: [{ episodes: [{ ...stream, url: stream.playbackUrl || stream.url }] }] }, 0, 0);
+          return json(res, 200, stream.stationFeed ? { ...playback, stationFeed: true } : playback);
         }
         if (path === '/api/live/report' && method === 'POST') {
           const body = await readBody(req);
@@ -822,7 +823,7 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
     } catch (error) {
       const status = error.status ?? 500;
       if (status >= 500) logger.error(error);
-      if (!res.headersSent) json(res, status, { error: status === 500 ? '服务发生错误，请查看后台日志' : error.message, ...(status === 401 && error.quarkSafe === true && error.quarkAuth === true ? { quarkAuth: true } : {}), ...(status === 409 && error.code === 'TRANSCODE_INPUT_NOT_SEEKABLE' ? { code: error.code } : {}) });
+      if (!res.headersSent) json(res, status, { error: status === 500 ? '服务发生错误，请查看后台日志' : error.message, ...(status === 401 && error.quarkSafe === true && error.quarkAuth === true ? { quarkAuth: true } : {}), ...(status === 409 && ['TRANSCODE_INPUT_NOT_SEEKABLE', 'LIVE_PLAYLIST_SWITCH'].includes(error.code) ? { code: error.code } : {}) });
       else res.destroy(error);
     }
   });

@@ -12,6 +12,22 @@ function detail(url, type = 'hls') { return { source: 'fixture', lines: [{ name:
 function tokenOf(url) { return new URL(url, 'http://test.example').searchParams.get('token'); }
 function payloadOf(url) { return JSON.parse(Buffer.from(tokenOf(url).split('.')[0], 'base64url').toString('utf8')); }
 
+function liveProxy(media, url = 'https://cdn.example/live.m3u8') {
+  return media.playback({ ...detail(url), live: true }, 0, 0).proxyUrl;
+}
+function sliding(first, tag = '') {
+  return '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:' + first + '\n' + tag +
+    [first, first + 1, first + 2].map(n => '#EXTINF:5,\npart-' + n + '.ts\n').join('');
+}
+async function manifestThrough(media, proxyUrl) {
+  const req = Object.assign(new EventEmitter(), { method: 'GET', headers: {} });
+  let body;
+  const res = Object.assign(new EventEmitter(), { setHeader() {}, end(text) { body = text; } });
+  await media.serve(req, res, tokenOf(proxyUrl));
+  assert.equal(res.statusCode, 200);
+  return body;
+}
+
 async function serverFor(t, media) {
   const server = createServer(async (req, res) => {
     try { await media.serve(req, res, new URL(req.url, 'http://test.example').searchParams.get('token')); }
@@ -48,6 +64,108 @@ test('rewrites master variants and child playlist key/map/segment URIs with sign
   assert.deepEqual(uris, ['https://keys.example/key?token=key', 'https://cdn.example/final/child/init.mp4?token=map']);
   assert.equal(payloadOf(childText.split('\n').find(line => line.startsWith('/api/media?'))).url, 'https://cdn.example/final/segment.ts?token=segment');
   assert.equal(calls.length, 2);
+});
+
+test('live windows roll normally, recheck one large jump and reject a persistent switch without replacing the last good window', async () => {
+  const sequences = [69746, 69746, 69747, 17824, 69748, 17825, 17826, 69749, 183018, 183020];
+  let reads = 0;
+  const media = createMedia({ request: async () => response(sliding(sequences[reads++])) });
+  const proxy = liveProxy(media);
+  for (const n of [69746, 69746, 69747]) assert.ok((await manifestThrough(media, proxy)).includes('SEQUENCE:' + n));
+  assert.equal(reads, 3);
+  const recovered = await manifestThrough(media, proxy);
+  assert.match(recovered, /MEDIA-SEQUENCE:69748/);
+  assert.deepEqual(recovered.split('\n').filter(line => line.startsWith('/api/')).map(line => payloadOf(line).url),
+    [69748, 69749, 69750].map(n => 'https://cdn.example/part-' + n + '.ts'));
+  assert.equal(reads, 5);
+  const switched = { status: 409, code: 'LIVE_PLAYLIST_SWITCH' };
+  await assert.rejects(manifestThrough(media, proxy), switched);
+  assert.equal(reads, 7);
+  assert.match(await manifestThrough(media, proxy), /MEDIA-SEQUENCE:69749/);
+  await assert.rejects(manifestThrough(media, proxy), switched);
+  assert.equal(reads, 10);
+});
+
+test('live playback sessions and signed audio/video variants are isolated, including HEVC init and media fragments', async t => {
+  const master = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",URI="part.m3u8?track=a"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="hvc1.1.6.L93.B0,mp4a.40.2",AUDIO="aud"\npart.m3u8?track=v\n';
+  let sequence = 69746;
+  const media = createMedia({ request: async url => {
+    if (url.endsWith('live.m3u8')) return response(master);
+    if (url.endsWith('track=a')) return response(sliding(8));
+    if (url.endsWith('track=v')) return response(sliding(sequence, '#EXT-X-MAP:URI="init.mp4"\n').replaceAll('.ts', '.m4s'));
+    return response('fragment', 200, { 'content-type': 'video/mp4' });
+  } });
+  const base = await serverFor(t, media);
+  const first = liveProxy(media), second = liveProxy(media);
+  assert.notEqual(payloadOf(first).liveId, payloadOf(second).liveId);
+  const playlist = await manifestThrough(media, first);
+  assert.match(playlist, /CODECS="hvc1\.1\.6\.L93\.B0,mp4a\.40\.2"/);
+  const audio = playlist.match(/URI="([^"]+)"/)[1];
+  const video = playlist.split('\n').find(line => line.startsWith('/api/'));
+  for (const proxy of [audio, video]) {
+    assert.equal(payloadOf(proxy).liveId, payloadOf(first).liveId);
+    assert.equal(payloadOf(proxy).expires, payloadOf(first).expires);
+  }
+  const child = await manifestThrough(media, video);
+  for (const proxy of [child.match(/URI="([^"]+)"/)[1], child.split('\n').find(line => line.startsWith('/api/'))]) {
+    assert.equal(payloadOf(proxy).liveId, undefined);
+    assert.equal(await (await fetch(base + proxy)).text(), 'fragment');
+  }
+  assert.match(await manifestThrough(media, audio), /SEQUENCE:8/);
+  sequence = 17824;
+  const secondVideo = (await manifestThrough(media, second)).split('\n').find(line => line.startsWith('/api/'));
+  assert.match(await manifestThrough(media, secondVideo), /SEQUENCE:17824/);
+  assert.equal((await fetch(base + video)).status, 409);
+});
+
+test('only same-origin live media redirects are reused and expired destinations can renew at the original entry', async () => {
+  const entry = 'https://cdn.example/live.m3u8', pinned = 'https://cdn.example/a/index.m3u8?key=fixture';
+  const cross = 'https://other.example/b/index.m3u8', calls = [];
+  const media = createMedia({ request: async (url, options) => {
+    calls.push(url);
+    assert.deepEqual(options.headers, {});
+    if (calls.length === 3) return response('expired', 403);
+    return response(sliding(1234 + calls.length), 200, {}, calls.length < 3 ? pinned : cross);
+  } });
+  const proxy = liveProxy(media, entry);
+  const playlist = await manifestThrough(media, proxy);
+  assert.equal(payloadOf(playlist.split('\n').find(line => line.startsWith('/api/'))).url, 'https://cdn.example/a/part-1235.ts');
+  for (let i = 0; i < 3; i++) await manifestThrough(media, proxy);
+  assert.deepEqual(calls, [entry, pinned, pinned, entry, entry]);
+});
+
+test('live checks leave ordinary playback, masters, VOD, delta and unnumbered playlists alone', async () => {
+  const other = [
+    '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=123\nchild.m3u8\n',
+    sliding(88000) + '#EXT-X-ENDLIST\n',
+    sliding(88000, '#EXT-X-PLAYLIST-TYPE:VOD\n'),
+    sliding(88000, '#EXT-X-SKIP:SKIPPED-SEGMENTS=5\n'),
+    sliding(88000, '#EXT-X-PART:DURATION=0.3,URI="piece.m4s"\n'),
+    '#EXTM3U\n#EXTINF:5,\npart.ts\n',
+  ];
+  let reads = 0, content;
+  const media = createMedia({ request: async () => { reads++; return response(content); } });
+  const ordinary = media.playback(detail('https://cdn.example/live.m3u8'), 0, 0).proxyUrl;
+  assert.equal(payloadOf(ordinary).liveId, undefined);
+  for (const number of [69746, 17824]) { content = sliding(number); await manifestThrough(media, ordinary); }
+  const live = liveProxy(media);
+  content = sliding(12); await manifestThrough(media, live);
+  for (content of other) await manifestThrough(media, live);
+  assert.equal(reads, other.length + 3);
+});
+
+test('live window retention is bounded by both idle time and capacity', async t => {
+  let now = Date.now(), number = 69746;
+  t.mock.method(Date, 'now', () => now);
+  const media = createMedia({ request: async () => response(sliding(number)) });
+  const proxy = liveProxy(media);
+  await manifestThrough(media, proxy);
+  now += 121000; number = 17824;
+  await manifestThrough(media, proxy);
+  for (let i = 0; i < 256; i++) await manifestThrough(media, liveProxy(media));
+  number = 69746;
+  await manifestThrough(media, proxy);
 });
 
 test('forwards Range and 206 headers without upstream cookies or arbitrary headers', async t => {

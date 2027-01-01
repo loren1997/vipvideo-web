@@ -52,7 +52,7 @@ const resourceSnapshots = new Map();
 const resourceRequests = new Map();
 let liveSnapshot, livePosition, reloadLiveList, liveRemote;
 const liveTvLines = new Map();
-const liveDirectoryKey = 'vipvideo-live-directory-v1';
+const liveDirectoryKey = 'vipvideo-live-directory-v2';
 function clearLiveDirectory() {
   liveTvLines.clear();
   liveSnapshot = livePosition = undefined;
@@ -90,8 +90,8 @@ function saveLiveDirectory(sources, data) {
   try {
     const channels = data.channels.map(({ id, name, category, group, preferredLine, streams }) => ({
       id, name, category, group, preferredLine,
-      streams: streams.map(({ id, name, channelName, group, type, status, quality, metrics }) =>
-        ({ id, name, channelName, group, type, status, quality, metrics })),
+      streams: streams.map(({ id, name, channelName, group, type, status, quality, metrics, stationFeed, penalized }) =>
+        ({ id, name, channelName, group, type, status, quality, metrics, stationFeed, penalized })),
     }));
     sessionStorage.setItem(liveDirectoryKey, JSON.stringify({ tag: liveSourceTag(sources), at: liveSnapshot.at, channels }));
     liveSnapshot.savedAt = liveSnapshot.at;
@@ -2200,6 +2200,12 @@ async function startCompatibility(current, position = current.seekPreview?.posit
           ? `兼容播放已中断。点击播放器内的“播放”重试。${error.message}`
           : `兼容播放未启动：${error.message}`;
         current.note.className = current.transcodeResumeCancelled ? 'player-note' : 'player-note error-message'; console.warn('兼容播放启动失败', error.message);
+        if (current.live && current.stationFeed && !current.transcodeResumeCancelled) {
+          current.failed = false;
+          current.flow.transcodeTried = true;
+          void recoverLive(current);
+          return;
+        }
         if (current.live) showLiveFailure(current, '兼容播放未启动');
         if (!current.transcodeResumeCancelled) setQuarkPlaybackStatus(current, 'error');
         if (current.catalog) { renderSources(current.detail, current.detail.candidates || []); renderEpisodes(current.detail); }
@@ -2782,7 +2788,7 @@ async function renderLive(params, stamp) {
       if (updated) {
         if (active.liveStreamId && updated.streams.every(stream => stream.id)) {
           const index = updated.streams.findIndex(stream => stream.id === active.liveStreamId);
-          const tried = new Set([...active.flow.tried].map(line => active.channel.streams[line]?.id));
+          const tried = active.flow.seenIds || new Set([...active.flow.tried].map(line => active.channel.streams[line]?.id));
           active.flow.tried = new Set(updated.streams.flatMap((s, i) => tried.has(s.id) ? [i] : []));
           active.channel = updated;
           active.line = index;
@@ -2828,7 +2834,9 @@ async function renderLive(params, stamp) {
         if (channel && preferredLiveLine(channel) >= 0) {
           const savedLine = params.has('streamId') ? channel.streams.findIndex(s => s.id === params.get('streamId')) : Number(params.get('line'));
           restoredChannel = true;
-          void startLiveChannel(channel, params.has('line') && channel.streams[savedLine]?.status === 'ok' ? savedLine : preferredLiveLine(channel), stamp);
+          const best = preferredLiveLine(channel);
+          const restore = params.has('line') && channel.streams[savedLine]?.status === 'ok' && !channel.streams[best]?.stationFeed;
+          void startLiveChannel(channel, restore ? savedLine : best, stamp);
         }
       }
       if (content.getAttribute('aria-busy') !== 'false') content.setAttribute('aria-busy', 'false');
@@ -3092,8 +3100,17 @@ function hlsInitialLevel(levels, quality) {
   return compatible.length === 1 ? compatible[0].index : -1;
 }
 
-function preferredLiveLine(channel, tried = new Set()) {
+function preferredLiveLine(channel, tried = new Set(), stationOnly = false) {
   const allowed = index => Number.isInteger(index) && channel.streams[index]?.status === 'ok' && !tried.has(index);
+  // A remembered 720p relay can switch to a different programme while its
+  // decoder keeps producing frames. Keep automatic retries within the station.
+  const feeds = channel.streams.map((stream, index) => ({ stream, index }))
+    .filter(({ stream, index }) => stream.stationFeed && allowed(index));
+  if (feeds.length) {
+    const cost = ({ stream, index }) => (stream.penalized ? 4 : 0) + (stream.metrics?.unstable ? 2 : 0) + (index === channel.preferredLine ? 0 : 1);
+    return feeds.sort((a, b) => cost(a) - cost(b))[0].index;
+  }
+  if (stationOnly) return -1;
   if (tvMode) {
     const last = liveTvLines.get(channel.id);
     if (last && last.expires > Date.now()) {
@@ -3116,7 +3133,7 @@ function preferredLiveLine(channel, tried = new Set()) {
 }
 
 function reportLive(current, status) {
-  if (player !== current || !current.channel.streams[current.line] || current.transcoded || current.staleLiveLines?.has(current.line) || current.liveReported === status) return;
+  if (player !== current || !current.channel.streams[current.line] || (current.transcoded && !current.stationFeed) || current.staleLiveLines?.has(current.line) || current.liveReported === status) return;
   current.liveReported = status;
   if (tvMode && current.liveStreamId) {
     if (status === 'ok') liveTvLines.set(current.channel.id, { id: current.liveStreamId, expires: Date.now() + 30 * 60 * 1000 });
@@ -3189,7 +3206,11 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
   const audio = player?.live && player.video ? { muted: player.video.muted, volume: player.video.volume } : player?.liveAudio;
   const request = ++playVersion; void stopPlayer(false);
   const current = { live: true, liveFrame: frame, liveStreamId: selected.id, liveAudio: audio, catalog: false, channel, line, flow, request, stamp, started: false, position: 0, mode: 'direct', detail: { title: channel.name, source: 'live', id: channel.id }, url: selected.url, type: selected.type };
-  flow.tried.add(line); player = current;
+  flow.tried.add(line);
+  flow.seenIds ||= new Set();
+  flow.seenIds.add(selected.id || selected.url || line);
+  current.stationFeed = selected.stationFeed === true;
+  player = current;
   if (!frame.isConnected) host.replaceChildren(frame);
   else for (const child of [...host.children]) if (child !== frame) child.remove();
   frame.replaceChildren(node('div', `正在连接 ${channel.name}…`, 'player-surface loading'));
@@ -3211,7 +3232,13 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
     const pendingMenu = frame.querySelector('.live-menu')?.dataset.kind;
     Object.assign(current, playback, { started: true });
     // Older TV clients often cannot fetch cross-origin playlists or their segments directly.
-    if (tvMode && legacyTvWebView && playback.type === 'hls' && playback.proxyUrl) current.usedProxy = true;
+    if ((current.stationFeed || tvMode && legacyTvWebView) && playback.type === 'hls' && playback.proxyUrl) current.usedProxy = true;
+    if (current.stationFeed && playback.type === 'hls' && tvMode && legacyTvWebView) {
+      // This feed carries 1080p HEVC. Old Android WebViews cannot append
+      // HEVC over MSE even on TVs with a hardware HEVC decoder.
+      current.requiresCompatibility = true;
+      current.transcodeQuality = 720;
+    }
     mountPlayer(current, audio);
     if (pendingMenu) liveRemote.open(pendingMenu);
     else if (tvMode && (document.activeElement === frame || document.fullscreenElement === frame)) {
@@ -3228,7 +3255,7 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
 async function recoverLive(current) {
   if (player !== current || current.recovering || current.failed || current.stamp !== routeVersion || current.request !== playVersion) return;
   current.recovering = true;
-  if (current.proxyUrl && !current.liveAlternateTried && current.video && current.liveReported !== 'stall') {
+  if (current.proxyUrl && !current.stationFeed && !current.playlistSwitched && !current.transcoded && !current.liveAlternateTried && current.video && current.liveReported !== 'stall') {
     current.liveAlternateTried = true;
     current.usedProxy = !current.usedProxy; current.recovering = false;
     if (current.proxyButton) {
@@ -3238,9 +3265,9 @@ async function recoverLive(current) {
     loadMedia(current, current.usedProxy ? '直连失败，正在尝试兼容转发…' : '转发失败，正在尝试直连…'); return;
   }
   reportLive(current, 'error');
-  const next = preferredLiveLine(current.channel, new Set([...current.flow.tried, ...(current.staleLiveLines || [])]));
-  if (current.flow.tried.size < 3 && next >= 0) { await startLiveChannel(current.channel, next, current.stamp, current.flow); return; }
-  if (!current.flow.transcodeTried && ['hls', 'mp4'].includes(current.type)) { current.recovering = false; await startCompatibility(current, 0, true); return; }
+  const next = preferredLiveLine(current.channel, new Set([...current.flow.tried, ...(current.staleLiveLines || [])]), current.stationFeed);
+  if ((current.flow.seenIds || current.flow.tried).size < 3 && next >= 0) { await startLiveChannel(current.channel, next, current.stamp, current.flow); return; }
+  if (!current.playlistSwitched && !current.transcoded && !current.requiresCompatibility && !current.flow.transcodeTried && ['hls', 'mp4'].includes(current.type)) { current.recovering = false; await startCompatibility(current, 0, true); return; }
   current.failed = true; current.recovering = false;
   current.note.textContent = '当前频道暂时无法播放。请切换线路或选择其他频道。'; current.note.className = 'player-note error-message';
   showLiveFailure(current, '当前频道暂时无法播放');
@@ -5082,7 +5109,12 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     playingGeneration = current.mediaVersion;
     current.quarkPaused = false;
   });
-  video.addEventListener('ended', () => { if (player === current) { void saveHistory(current, true); if (current.catalog && !current.quarkOnly && current.preferences.autoNext && !current.nextPending) { current.nextPending = true; void nextEpisode(current); } } });
+  video.addEventListener('ended', () => {
+    if (player !== current) return;
+    if (current.live && current.stationFeed) { void recoverLive(current); return; }
+    void saveHistory(current, true);
+    if (current.catalog && !current.quarkOnly && current.preferences.autoNext && !current.nextPending) { current.nextPending = true; void nextEpisode(current); }
+  });
   video.addEventListener('loadeddata', () => { if (player === current && !current.transcodePause && !current.transcodeLoading) { if (!current.live && (!current.quarkAsset || hasVideoFrame(video))) { clearTimeout(current.loadTimer); if (current.transcoded) current.transcodeReady = true; if (current.catalog) reportPlayback(current, 'ok'); } if (current.qualitySwitch?.paused) { clearTimeout(current.loadTimer); current.quarkPaused = true; video.pause(); note.textContent = '已暂停'; } delete current.qualitySwitch; updateClock(); resetDanmaku(current); } });
   const markPlaying = () => {
     if (player !== current || current.transcodePause || current.transcodeLoading || current.quarkRefreshing || current.quarkPlaybackRequest || current.quarkAsset && (current.quarkSelectedAsset && current.quarkSelectedAsset !== current.quarkAsset || video.paused || !hasVideoFrame(video))) return;
@@ -5145,12 +5177,21 @@ function playbackError(current, hlsError) {
   clearTimeout(current.loadTimer); clearTimeout(current.stallTimer); current.stallTimer = null;
   if (current.transcodeLoading) return;
   const status = Number(hlsError?.response?.code || hlsError?.response?.status) || 0;
+  if (current.live && status === 409) {
+    current.playlistSwitched = true;
+    void recoverLive(current);
+    return;
+  }
   // Some Android TV decoders reject a MediaSource buffer but accept the same
   // stream through the system HLS player. Only retry NAS-served media once.
   if (hls && status < 400 && canUseNativeLive(current) &&
       (hlsError?.type === 'mediaError' || [3, 4].includes(current.video.error?.code) ||
        hlsError?.details === 'startupTimeout' && current.video.readyState >= 2 && !hasVideoFrame(current.video))) {
     void loadMedia(current, '正在尝试电视内置播放器…', true);
+    return;
+  }
+  if (current.live && current.stationFeed && current.transcoded) {
+    void recoverLive(current);
     return;
   }
   if (current.transcoded) {
@@ -5279,7 +5320,7 @@ function liveVideoProgress(current) {
   watch.ready = true; watch.buffering = false;
   livePlayPrompt(current);
   if (current.transcoded) current.transcodeReady = true;
-  else reportLive(current, 'ok');
+  if (!current.transcoded || current.stationFeed) reportLive(current, 'ok');
   return true;
 }
 
@@ -5297,7 +5338,7 @@ function recoverLiveStall(current, watch) {
   watch.repairedAt = now; watch.buffering = true;
   current.note.textContent = '直播画面停顿，正在恢复…';
   current.stallTimer = setTimeout(() => recoverLiveStall(current, watch), 4000);
-  if (!current.transcoded) {
+  if (!current.transcoded || current.stationFeed) {
     reportLive(current, 'stall');
     if (hls?.autoLevelEnabled && hls.levels?.length > 1) hls.nextAutoLevel = 0;
     const sync = hls?.liveSyncPosition;
@@ -5317,7 +5358,7 @@ function watchMediaStartup(current, generation) {
     if (player === current && generation === current.mediaVersion && pending) {
       playbackError(current, { type: 'networkError', details: 'startupTimeout' });
     }
-  }, current.live && !current.transcoded ? 10000 : 15000);
+  }, current.live && current.stationFeed ? 20000 : current.live && !current.transcoded ? 10000 : 15000);
 }
 
 async function loadMedia(current, message = '正在连接播放地址…', nativeLive = false) {
@@ -5363,12 +5404,16 @@ async function loadMedia(current, message = '正在连接播放地址…', nativ
     } : {};
     if (current.live && tvMode && legacyTvWebView) {
       // WebView 74 rejects the whole MSE append if the first B-frame reorder
-      // puts DTS before zero. Shift both tracks together, including NAS HLS.
-      Object.assign(liveBuffer, { timelineOffset: 0.15, enableWorker: false, lowLatencyMode: false, maxBufferLength: 15,
+      // puts DTS before zero. Station transcodes already disable B-frames.
+      Object.assign(liveBuffer, { timelineOffset: current.stationFeed && current.transcoded ? 0 : 0.15, enableWorker: false, lowLatencyMode: false, maxBufferLength: 15,
         maxMaxBufferLength: 30, backBufferLength: 4, maxBufferSize: 16 * 1024 * 1024 });
     }
+    if (current.stationFeed && current.transcoded) Object.assign(liveBuffer, { lowLatencyMode: false, liveSyncDurationCount: 5, maxBufferHole: 0.5 });
     hls = new window.Hls({ maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 20, maxBufferSize: 32 * 1024 * 1024, ...liveBuffer, ...(current.transcoded ? { startPosition: 0 } : {}), ...(selectLevel ? { autoStartLoad: false } : {}) }); const instance = hls; hls.loadSource(url); hls.attachMedia(video);
-    hls.on(window.Hls.Events.ERROR, (_event, data) => { if (player === current && generation === current.mediaVersion && data.fatal) playbackError(current, data); });
+    hls.on(window.Hls.Events.ERROR, (_event, data) => {
+      const switched = current.live && (data.response?.code || data.response?.status) === 409;
+      if (player === current && generation === current.mediaVersion && (data.fatal || switched)) playbackError(current, data);
+    });
     hls.on(window.Hls.Events.MANIFEST_PARSED, (_event, data) => {
       if (player !== current || generation !== current.mediaVersion) return;
       const levels = data?.levels || instance.levels || [];

@@ -371,6 +371,10 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         if (res.destroyed) return;
         if (!valid(task) || req.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') { res.destroy(); return; }
         if (sourceFailed?.(error)) return;
+        if (task.live && error.code === 'LIVE_PLAYLIST_SWITCH') {
+          task.inputError = error;
+          recordRuntimeFailure(task, 'live-playlist-switch', error.message);
+        }
         if (error.code === 'MEDIA_SOURCE_HTTP_ERROR' && Number.isInteger(error.status) && error.status >= 400 && error.status <= 599) {
           // Upstream 401/500 must not become a site logout or a masked internal error.
           task.inputError = Object.assign(failure(`媒体源返回 HTTP ${error.status}，请重试播放以刷新地址，或选择其他版本`, [401, 500].includes(error.status) ? 502 : error.status), { code: 'TRANSCODE_SOURCE_HTTP_ERROR' });
@@ -615,7 +619,11 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     return ['-hide_banner', '-loglevel', 'info', '-nostats', '-nostdin', '-threads', dolby && !hardware ? '4' : '1', '-filter_threads', '1',
       ...(dolby || hardware && burn ? ['-init_hw_device', hardware ? `vaapi=va:${device}` : 'vulkan=vk:0', '-filter_hw_device', hardware ? 'va' : 'vk'] : []),
       ...(hardware ? ['-hwaccel', 'vaapi', '-hwaccel_device', dolby || burn ? 'va' : device, '-hwaccel_output_format', 'vaapi'] : []),
-      '-protocol_whitelist', 'http,tcp,crypto', '-readrate', String(task.speed), ...(task.position > 0 ? ['-ss', String(task.position)] : []),
+      '-protocol_whitelist', 'http,tcp,crypto',
+      // The station only keeps three six-second segments. Throttling demux
+      // to realtime lets the oldest segment expire while the GPU is idle.
+      ...(task.stationFeed ? ['-live_start_index', '-2', '-http_persistent', '0', '-http_seekable', '0', '-dts_delta_threshold', '1'] : ['-readrate', String(task.speed)]),
+      ...(task.position > 0 ? ['-ss', String(task.position)] : []),
       ...(task.type === 'hls' ? ['-f', 'hls'] : ['-format_whitelist', rawInputFormats]),
       ...(task.type === 'hls' ? ['-allowed_extensions', 'ALL'] : []), ...(task.encoderReads ? ['-reconnect', '1'] : []), '-i', task.input,
       ...(burn ? ['-filter_complex_threads', '1', '-filter_complex', captionFilter, '-map', '[video]'] : ['-map', '0:v:0', '-vf', videoFilter]),
@@ -625,12 +633,15 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       '-maxrate', `${maxrate}k`, '-bufsize', `${maxrate * 2}k`,
       // The Dolby filter already caps the frame rate. A second 30 fps conversion duplicates film frames.
       ...(dolby ? ['-fps_mode', 'passthrough'] : ['-r', '30']),
+      // Keep AAC aligned across short timestamp gaps. Old WebViews require
+      // non-negative video DTS and stall on fragments missing the audio track.
+      ...(task.stationFeed ? ['-bf', '0', '-af', 'aresample=async=1:first_pts=0'] : []),
       '-threads', '1', '-force_key_frames', 'expr:gte(t,n_forced*2)', '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
       '-f', 'hls', '-hls_time', '2', '-hls_list_size', task.quality === 2160 ? '15' : '30', '-hls_flags', 'delete_segments+temp_file', '-hls_segment_filename', join(task.dir, 'segment%06d.ts'), join(task.dir, 'index.m3u8')];
   }
   async function ready(task, deadline, acceleration) {
-    const bufferHardwareVideo = acceleration === 'vaapi' && !task.live;
-    const reserveWaitMs = task.quality === 2160 ? 10_000 : task.quality === 1080 ? 8000 : 2500;
+    const waitForReserve = task.stationFeed || acceleration === 'vaapi' && !task.live;
+    const reserveWaitMs = task.stationFeed ? 4000 : task.quality === 2160 ? 10_000 : task.quality === 1080 ? 8000 : 2500;
     let bufferUntil;
     while (now() < deadline) {
       assertValid(task);
@@ -644,11 +655,11 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         const required = task.colorSpace === 'dolby-vision' && !(buffered.length === 1 && ended) ? 2 : 1;
         if (buffered.length >= required && (await Promise.all(buffered.slice(0, required).map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) {
           task.produced = true;
-          if (!bufferHardwareVideo || ended) return;
+          if (!waitForReserve || ended) return;
           // Bound the wait even when a slow input cannot fill the reserve in time.
           bufferUntil ??= Math.min(now() + reserveWaitMs, deadline - Math.max(100, pollInterval));
           if (now() >= bufferUntil) return;
-          const reserve = task.quality >= 1080 ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
+          const reserve = !task.stationFeed && task.quality >= 1080 ? segmentsForReserve(lines, 12) : buffered.length >= 3 ? buffered.slice(0, 3) : [];
           if (reserve.length && (await Promise.all(reserve.map(file => stat(join(task.dir, file))))).every(file => file.size > 0)) return;
         }
       } catch (error) { if (!['ENOENT'].includes(error.code)) throw error; }
@@ -702,11 +713,12 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
         if (current && !current.stopped && current.owner !== owner) throw failure('另一台设备正在使用兼容播放，请稍后再试', 409);
       }
       const previous = current, task = { id: randomBytes(16).toString('hex'), owner, valid: isValid, position, speed, quality, type: episode.type, colorSpace: episode.colorSpace, sourceColorSpace: episode.sourceColorSpace ?? 'unknown', duration: null, stopped: false, media: selectedMedia, proxyPath, bitmapSubtitle, live };
+      task.stationFeed = live && episode.type === 'hls' && episode.stationFeed === true;
       current = task;
       try {
         if (previous) await cleanup(previous);
         assertValid(task); if (!await installed()) throw failure(lastError, 503); assertValid(task);
-        task.playback = selectedMedia.playback({ lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
+        task.playback = selectedMedia.playback({ live: task.live, lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
         task.dir = await mkdtemp(join(tmpRoot, 'vipvideo-transcode-')); assertValid(task);
         task.input = await bridge(task); assertValid(task);
         let acceleration = 'software';
@@ -761,6 +773,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (!task || task.id !== id || !/^[a-f0-9]{32}$/.test(id) || typeof file !== 'string' || !assetName.test(file)) throw failure('兼容播放资源不存在', 404);
       if (!valid(task)) { await cleanup(task); throw failure('播放会话或资源配置已变更', 409); }
       if (!['GET', 'HEAD'].includes(req.method || 'GET')) throw failure('不支持的媒体请求方法', 400);
+      if (task.live && task.inputError?.code === 'LIVE_PLAYLIST_SWITCH') throw task.inputError;
       const path = join(task.dir, file);
       let info;
       try { const canonical = await realpath(path); if (!canonical.startsWith(resolve(task.dir) + sep)) throw failure('媒体文件路径无效', 403); info = await stat(canonical); }
