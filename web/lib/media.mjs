@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
-import { HUNAN_PROGRAM_URLS, isHunanProgramUrl } from './live.mjs';
+import { iptvUrl, IPTV_URL } from './iptv.mjs';
 import { request as networkRequest, readText, validateUrl } from './network.mjs';
 
 function failure(message, status = 502, cause) {
@@ -33,58 +33,28 @@ function switchedWindow(previous, next, now) {
   return next.last < previous.first - margin || next.first > previous.last + margin + Math.ceil(elapsed / 500);
 }
 
-// Sign only indices into the fixed server list. Neither the alternate source
-// URLs nor the selection itself should travel with a segment or key request.
-function programSelection(urls, current) {
-  const invalid = () => failure('直播节目线路无效', 400);
-  if (!Array.isArray(urls) || !urls.length || urls.length > 3) throw invalid();
-  const indices = [];
-  for (const value of urls) {
-    if (typeof value !== 'string' || value.length > 8192) throw invalid();
-    const url = validateUrl(value).href;
-    if (!isHunanProgramUrl(url)) throw invalid();
-    const index = HUNAN_PROGRAM_URLS.indexOf(url);
-    if (index < 0 || indices.includes(index)) throw invalid();
-    if (url === current) indices.unshift(index);
-    else indices.push(index);
-  }
-  if (HUNAN_PROGRAM_URLS[indices[0]] !== current) throw invalid();
-  return indices;
-}
-
-function programWindow(lines, base) {
-  const window = liveWindow(lines);
-  if (!window || window.last - window.first >= 128) return;
-  const files = [];
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const { pathname } = validateUrl(new URL(line, base));
-    const name = pathname.slice(pathname.lastIndexOf('/') + 1);
-    if (!/hnws|hunan/i.test(pathname) || !name || name.length > 512) return;
-    files.push(name);
-  }
-  return { ...window, files };
-}
-
-function sameProgram(previous, next) {
-  const first = Math.max(previous.first, next.first), last = Math.min(previous.last, next.last);
-  if (first > last) return false;
-  for (let seq = first; seq <= last; seq++) {
-    if (previous.files[seq - previous.first] !== next.files[seq - next.first]) return false;
-  }
-  return true;
-}
-
-export function createMedia({ request = networkRequest, secret = randomBytes(32), proxyPath = '/api/media' } = {}) {
+export function createMedia({ request = networkRequest, secret = randomBytes(32), proxyPath = '/api/media', managed = false } = {}) {
   if (typeof proxyPath !== 'string' || !/^\/api\/[a-z0-9/_-]{1,120}$/i.test(proxyPath)) throw failure('媒体转发路径无效', 400);
   // shortcut: 媒体凭证两小时后需重新打开影片，需要连续长时播放时增加自动续签。
   const lifetime = 2 * 60 * 60 * 1000;
   const windows = new Map(), idle = 120_000, maxWindows = 256;
   let serial = 0;
   const sign = value => createHmac('sha256', secret).update(value).digest('base64url');
-  function proxyUrl(url, type, expires = Date.now() + lifetime, liveId, programRelays) {
-    const payload = Buffer.from(JSON.stringify({ url: validateUrl(url).href, type, expires, liveId: type === 'hls' ? liveId : undefined, programRelays })).toString('base64url');
+  // The IPTV service may return short-lived upstream credentials in paths
+  // and queries. Expose opaque, bounded references even for nested HLS assets.
+  const validate = managed ? iptvUrl : validateUrl;
+  const references = new Map();
+  function proxyUrl(url, type, expires = Date.now() + lifetime, liveId) {
+    const target = validate(url);
+    const data = { type, expires, liveId: type === 'hls' ? liveId : undefined };
+    if (managed) {
+      data.ref = sign('iptv:' + target.href);
+      data.suffix = target.pathname.match(/\.(m3u8|mp4|m4s|ts|aac|vtt|key)$/i)?.[1]?.toLowerCase();
+      references.delete(data.ref);
+      references.set(data.ref, target.href);
+      if (references.size > 4096) references.delete(references.keys().next().value);
+    } else data.url = target.href;
+    const payload = Buffer.from(JSON.stringify(data)).toString('base64url');
     return `${proxyPath}?token=${payload}.${sign(payload)}`;
   }
   function verify(token) {
@@ -97,16 +67,21 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
     if (!Number.isSafeInteger(data.expires) || data.expires <= Date.now()) throw failure('媒体凭证已过期，请重新打开影片', 403);
     if (!['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts', 'auto'].includes(data.type)) throw failure('媒体凭证无效', 403);
     if (data.liveId !== undefined && (data.type !== 'hls' || !/^[a-f0-9]{32}$/.test(data.liveId))) throw failure('媒体凭证无效', 403);
-    data.url = validateUrl(data.url).href;
-    if (data.programRelays !== undefined) {
-      const indices = data.programRelays;
-      if (!data.liveId || !Array.isArray(indices) || !indices.length || indices.length > 3 || new Set(indices).size !== indices.length ||
-          indices.some(index => !Number.isInteger(index) || !HUNAN_PROGRAM_URLS[index]) ||
-          HUNAN_PROGRAM_URLS[indices[0]] !== data.url) throw failure('媒体凭证无效', 403);
+    if (managed) {
+      if (!references.has(data.ref)) throw failure('直播凭证已失效，请重新选择频道', 403);
+      data.url = references.get(data.ref);
+      references.delete(data.ref);
+      references.set(data.ref, data.url);
     }
+    data.url = validate(data.url).href;
     return data;
   }
   function rewriteManifest(lines, baseUrl, expires, liveId) {
+    const asset = value => {
+      const url = new URL(value, baseUrl);
+      if (managed && url.origin + '/' === IPTV_URL && new URL(baseUrl).origin !== url.origin) throw failure('直播资源地址无效', 403);
+      return url;
+    };
     let nextIsManifest = false;
     return lines.map(line => {
       const trimmed = line.trim();
@@ -114,11 +89,11 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
       if (trimmed.startsWith('#')) {
         if (trimmed.startsWith('#EXT-X-STREAM-INF:')) nextIsManifest = true;
         const type = /^#EXT-X-(MEDIA|I-FRAME-STREAM-INF|IMAGE-STREAM-INF):/.test(trimmed) ? 'hls' : 'auto';
-        return line.replace(/URI="([^"]+)"/g, (_match, value) => `URI="${proxyUrl(new URL(value, baseUrl), type, expires, liveId)}"`);
+        return line.replace(/URI="([^"]+)"/g, (_match, value) => `URI="${proxyUrl(asset(value), type, expires, liveId)}"`);
       }
       const type = nextIsManifest || /\.m3u8(?:$|[?#])/i.test(trimmed) ? 'hls' : 'auto';
       nextIsManifest = false;
-      return proxyUrl(new URL(trimmed, baseUrl), type, expires, liveId);
+      return proxyUrl(asset(trimmed), type, expires, liveId);
     }).join('\n');
   }
 
@@ -127,65 +102,6 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
     windows.set(key, entry);
     if (windows.size > maxWindows) windows.delete(windows.keys().next().value);
   }
-  async function programManifest(data, key, order, started, signal) {
-    const last = windows.get(key)?.relay;
-    const choices = data.programRelays.filter(index => index !== last);
-    if (last !== undefined) choices.unshift(last);
-    if (choices.length === 1) choices.push(choices[0]);
-    let temporary = false;
-    for (const [i, relay] of choices.entries()) {
-      signal.throwIfAborted();
-      const remaining = Math.min(started + 8000, data.expires) - Date.now();
-      if (remaining <= 0) break;
-      const timeout = Math.ceil(remaining / (choices.length - i));
-      const attempt = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
-      const url = HUNAN_PROGRAM_URLS[relay];
-      let source;
-      const cancel = () => source?.destroy();
-      try {
-        source = await request(url, { method: 'GET', headers: {}, timeout, signal: attempt });
-        attempt.throwIfAborted();
-        attempt.addEventListener('abort', cancel, { once: true });
-        const status = source.statusCode;
-        if (status >= 400 && status < 500) throw failure('直播节目线路请求被拒绝', status);
-        if (status !== 200) { temporary ||= status >= 500; continue; }
-        const text = await readText(source, 2 * 1024 * 1024);
-        attempt.throwIfAborted();
-        if (!text.replace(/^\uFEFF/, '').trimStart().startsWith('#EXTM3U')) continue;
-        const base = validateUrl(source.finalUrl || url), lines = text.split(/\r?\n/);
-        const next = programWindow(lines, base), previous = windows.get(key);
-        if (!next || previous && !sameProgram(previous, next)) continue;
-        if (previous && (next.first < previous.first || next.last < previous.last)) {
-          temporary ||= previous.last - next.last <= 2 && previous.first - next.first <= 2;
-          continue;
-        }
-        // Always return one entire verified manifest. Never splice two hosts'
-        // fragments, keys or initialization maps into a synthetic playlist.
-        const body = rewriteManifest(lines, base, data.expires, data.liveId);
-        const at = Date.now();
-        if (at >= started + 8000 || at >= data.expires) break;
-        if (!previous || previous.order < order) {
-          const fresh = previous?.last === next.last ? previous.fresh : at;
-          remember(key, { ...next, order, relay, fresh, until: Math.min(at + idle, data.expires),
-            body: Buffer.byteLength(body) <= 64 * 1024 ? body : undefined });
-        }
-        return body;
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error.status >= 400 && error.status < 500) {
-          throw Object.assign(failure(`媒体源返回 HTTP ${error.status}`, error.status), { code: 'MEDIA_SOURCE_HTTP_ERROR' });
-        }
-        temporary = true;
-      } finally {
-        attempt.removeEventListener('abort', cancel);
-        if (source && !source.readableEnded) source.destroy();
-      }
-    }
-    const previous = windows.get(key), now = Date.now();
-    if (temporary && previous?.body && now < previous.until && now - previous.fresh < 10_000) return previous.body;
-    throw Object.assign(failure('直播节目清单不可用，请切换线路', 409), { code: 'LIVE_PLAYLIST_SWITCH' });
-  }
-
   function sendManifest(res, body) {
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -198,12 +114,13 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
       if (!Number.isInteger(lineIndex) || !Number.isInteger(episodeIndex)) throw failure('请选择有效的线路和剧集', 400);
       const episode = detail?.lines?.[lineIndex]?.episodes?.[episodeIndex];
       if (!episode) throw failure('所选剧集不存在', 400);
-      const url = validateUrl(episode.url).href;
+      if (managed && !detail.live) throw failure('IPTV 只支持直播频道', 400);
+      const url = validate(episode.url).href;
       if (episode.type === 'page') return { url, type: 'page' };
       if (!['hls', 'mp4', 'mkv', 'webm', 'avi', 'mpegts'].includes(episode.type)) throw failure('不支持的媒体类型', 400);
       const liveId = detail.live === true && episode.type === 'hls' ? randomBytes(16).toString('hex') : undefined;
-      const relays = liveId && detail.programRelays !== undefined ? programSelection(detail.programRelays, url) : undefined;
-      return { url, type: episode.type, proxyUrl: proxyUrl(url, episode.type, undefined, liveId, relays) };
+      const proxy = proxyUrl(url, episode.type, undefined, liveId);
+      return { url: managed ? proxy : url, type: episode.type, proxyUrl: proxy };
     },
 
     async serve(req, res, token, { retrySlowRange = false } = {}) {
@@ -235,14 +152,6 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
         const started = Date.now(), order = key ? ++serial : 0;
         if (key) for (const [id, entry] of windows) {
           if (entry.until <= started) windows.delete(id);
-        }
-        if (key && data.programRelays) {
-          const body = await programManifest(data, key, order, started, controller.signal);
-          if (req.aborted || res.destroyed) return;
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Cache-Control', 'private, no-store');
-          res.setHeader('Accept-Ranges', 'none');
-          return sendManifest(res, body);
         }
         let address = windows.get(key)?.address || data.url, manifest;
         for (let attempt = 0; ; attempt++) {
@@ -281,7 +190,7 @@ export function createMedia({ request = networkRequest, secret = randomBytes(32)
             if (!previous || previous.order < order) {
               // Keep only same-origin redirects in memory. All subsequent requests
               // still go through URL and public DNS validation, never a saved socket/IP.
-              const target = validateUrl(finalUrl);
+              const target = validate(finalUrl);
               const pin = target.origin === new URL(data.url).origin && target.href !== data.url && target.href.length <= 8192;
               remember(key, { ...next, order, at, until: Math.min(at + idle, data.expires), address: pin ? target.href : undefined });
             }

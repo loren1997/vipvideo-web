@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { createLive, HUNAN_PROGRAM_URLS, isHunanProgramUrl, liveCatalog, parsePlaylist } from '../lib/live.mjs';
+import { createLive, liveCatalog, parsePlaylist } from '../lib/live.mjs';
 import { createStore } from '../lib/store.mjs';
-import { DatabaseSync } from 'node:sqlite';
 
 const source = { id: 'one', name: '公开电视源', url: 'https://tv.example/channels/list.m3u', enabled: true };
 const response = (body, statusCode = 200) => Object.assign(Readable.from([body]), { statusCode, headers: {}, finalUrl: source.url });
@@ -125,76 +124,19 @@ test('Hunan probes and prefers verified station feeds across subscriptions, fall
   assert.equal((await channel()).streams[3].stationFeed, true);
 });
 
-test('only exact packaged Hunan program URLs receive markers; remote, cached and playback overrides cannot forge them', async t => {
-  const file = await readFile(new URL('../live-presets.m3u', import.meta.url), 'utf8');
-  const urls = parsePlaylist(file, source).filter(item => item.name === '湖南卫视').map(item => item.streams[0].url);
-  assert.equal(new Set(urls).size, 3);
-  assert.deepEqual(HUNAN_PROGRAM_URLS, urls);
-  assert.ok(Object.isFrozen(HUNAN_PROGRAM_URLS));
-  assert.ok(urls.every(url => isHunanProgramUrl(url) && isHunanProgramUrl(new URL(url))));
-  const altered = [{ hostname: 'other.example' }, { port: '54321' }, { pathname: '/other.m3u8' }, { search: '?changed=1' }]
-    .map(change => Object.assign(new URL(urls[0]), change).href);
-  assert.ok(altered.every(url => !isHunanProgramUrl(url)));
+test('remote Hunan metadata cannot opt an unrelated channel into a privileged relay set', async t => {
   const config = { liveSources: [source] }, state = cacheStore(config);
-  const list = ['#EXTM3U', ...[...altered, ...urls].map(url => `#EXTINF:-1 programFeed="true",湖南卫视\n${url}`),
-    `#EXTINF:-1 programFeed="true",甘肃卫视\n${urls[0]}`].join('\n');
+  const list = '#EXTM3U\n#EXTINF:-1 programFeed="true" stationFeed="true",湖南卫视\nhttps://tv.example/hn.m3u8';
   const live = createLive({ store: state.store, request: async () => response(list) });
   t.after(() => live.stop());
-  const flags = result => result.channels.find(item => item.name === '湖南卫视').streams.map(stream => stream.programFeed);
-  const expected = [...altered.map(() => undefined), true, true, true];
-  const raw = await live.list(config);
-  assert.deepEqual(flags(raw), expected);
-  assert.equal(raw.channels.find(item => item.name === '甘肃卫视').streams[0].programFeed, undefined);
-  const hunan = raw.channels.find(item => item.name === '湖南卫视');
-  hunan.streams[0].programFeed = true;
-  assert.deepEqual(flags(liveCatalog(raw)), expected);
-  hunan.streams[altered.length].playbackUrl = urls[1];
-  assert.equal(flags(liveCatalog(raw))[altered.length], undefined);
-  const saved = JSON.parse(state.metadata.get('live-playlists-v1'));
-  for (const row of saved[source.id].channels) row.streams[0].programFeed = true;
-  state.metadata.set('live-playlists-v1', JSON.stringify(saved));
-  const reopened = createLive({ store: state.store, request: async () => response('offline', 503) });
-  t.after(() => reopened.stop());
-  assert.deepEqual(flags(await reopened.list(config)), expected);
-});
-
-test('healthy Hunan programs prefer 1080p then 720p ahead of station backups without changing line order', async t => {
-  const config = { liveSources: [source] };
-  const urls = [hunanFixture('edge.mgtv.com'), hunanFixture('other.example'), ...HUNAN_PROGRAM_URLS];
-  const list = '#EXTM3U\n' + urls.map(url => `#EXTINF:-1,湖南卫视\n${url}`).join('\n');
-  const checked = [];
-  let time = 1000, unstable = false;
-  const live = createLive({ now: () => time, request: async () => response(list), playability: { async check({ url }) {
-    const index = urls.indexOf(url);
-    checked.push(index);
-    const height = [1080, 1080, 720, 1080, 360][index];
-    return { playable: true, live: true, checkedAt: time, playbackUrl: url, programFeed: true,
-      quality: { source: 'bitstream', width: height * 16 / 9, height },
-      metrics: { samples: 2, sampleMs: index === 3 ? 3800 : 100, kbps: 3000, unstable: unstable && index === 3 } };
-  } } });
-  t.after(() => live.stop());
-  const channel = async () => (await live.list(config)).channels[0];
-  const { id } = await channel();
-  await live.probe(config, { id });
-  assert.deepEqual(checked.sort(), [2, 3, 4]);
-  await live.probe(config, { background: true });
-  await live.probe(config, { background: true });
-  const ready = await channel();
-  assert.deepEqual(ready.streams.map(item => item.url), urls);
-  assert.deepEqual(ready.streams.map(item => item.programFeed), [undefined, undefined, true, true, true]);
-  assert.equal(ready.streams[0].stationFeed, true);
-  assert.equal(ready.preferredLine, 3);
-  live.feedback(urls[3], 'stall');
-  assert.equal((await channel()).preferredLine, 2);
-  time += 5 * 60_000;
-  assert.equal((await channel()).preferredLine, 3);
-  unstable = true;
-  await live.probe(config, { id });
-  assert.equal((await channel()).preferredLine, 2);
-  for (const url of HUNAN_PROGRAM_URLS) live.report(url, 'error');
-  const failed = liveCatalog(await live.list(config)).channels[0];
-  assert.equal(failed.preferredLine, 0);
-  assert.ok(failed.streams.slice(2).every(line => line.status === 'error' && line.programFeed && !line.url && !line.playbackUrl));
+  const result = await live.list(config);
+  const raw = result.channels[0].streams[0];
+  assert.equal(raw.programFeed, undefined);
+  assert.equal(raw.stationFeed, undefined);
+  raw.programFeed = true;
+  const [line] = liveCatalog(result).channels[0].streams;
+  assert.equal(line.programFeed, undefined);
+  assert.equal(line.url, undefined);
 });
 
 test('gala and regular labels stay with their own lines after merging and restoring a cached playlist in either order', async t => {
@@ -781,17 +723,14 @@ test('playlist refresh and stream probes share the same two live work slots', as
   } finally { releases.forEach(done => done()); await live.stop(); }
 });
 
-test('only the unchanged built-in source uses its packaged seed and every seed line remains unverified', async () => {
-  const builtin = { id: 'live-presets', name: '内置', url: 'https://raw.githubusercontent.com/loren1997/vipvideo-web/main/web/live-presets.m3u', enabled: true };
-  const config = { liveSources: [builtin] }, state = cacheStore(config); let release;
-  const live = createLive({ store: state.store, request: async () => new Promise(done => { release = () => done(response('offline', 503)); }) });
-  try {
-    const first = await Promise.race([live.list(config), new Promise(done => setTimeout(() => done(null), 100))]);
-    assert.ok(first?.channels.length); assert.ok(first.channels.every(channel => channel.streams.every(stream => stream.status === 'unknown'))); release();
-    const offline = await live.list(config, { refresh: true }); assert.match(offline.failedSources[0].error, /内置频道列表/);
-    state.setConfig({ liveSources: [{ ...builtin, enabled: false }] }); assert.equal((await live.list(state.store.config())).channels.length, 0);
-    assert.equal(state.metadata.get('live-playlists-v1'), undefined);
-  } finally { release?.(); await live.stop(); }
+test('an empty directory does not restore packaged channels after a failed subscription', async t => {
+  const config = { liveSources: [source] };
+  const live = createLive({ request: async () => response('offline', 503) });
+  t.after(() => live.stop());
+  const offline = await live.list(config);
+  assert.equal(offline.channels.length, 0);
+  assert.equal(offline.failedSources.length, 1);
+  assert.equal((await live.list({ liveSources: [] })).channels.length, 0);
 });
 
 test('reliable CCTV names share existing canonical IDs across subscriptions while unrelated numeric TVG IDs stay distinct', async () => {
@@ -800,20 +739,15 @@ test('reliable CCTV names share existing canonical IDs across subscriptions whil
   assert.equal(left[0].id, right[0].id); assert.notEqual(right[0].id, right[1].id);
 });
 
-test('new live defaults migrate once without restoring removed, disabled or tombstoned user sources', async () => {
+test('reopening a database does not reinstall removed live defaults or modify non-live settings', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'vipvideo-live-migration-'));
-  const additions = [{ ...source, id: 'vbskycn-ipv4', url: 'https://tv.example/new-one.m3u' }, { ...source, id: 'tvbox-live', url: 'https://tv.example/new-two.m3u' }];
-  const original = { showAdult: false, sources: [{ id: 'user-source' }], liveSources: [{ ...additions[0], enabled: false }] };
+  const original = { showAdult: false, sources: [{ id: 'user-source' }], liveSources: [] };
   let store;
-  const clearMigrationMarker = () => { const db = new DatabaseSync(join(directory, 'app.sqlite')); db.prepare('DELETE FROM meta WHERE key=?').run('builtin-live-sources-v2'); db.close(); };
   try {
-    store = createStore(directory, original); store.close(); clearMigrationMarker();
-    store = createStore(directory, { ...original, liveSources: additions });
-    assert.equal(store.config().liveSources.length, 2); assert.equal(store.config().liveSources[0].enabled, false); assert.deepEqual(store.config().sources, original.sources);
-    store.setConfig({ ...store.config(), liveSources: [store.config().liveSources[0]] }); store.close();
-    store = createStore(directory, { ...original, liveSources: additions }); assert.equal(store.config().liveSources.length, 1);
-    store.setMeta('source-discovery-v1', JSON.stringify({ managed: { [additions[1].url]: { blocked: true } } })); store.close(); clearMigrationMarker();
-    store = createStore(directory, { ...original, liveSources: additions }); assert.equal(store.config().liveSources.length, 1);
+    store = createStore(directory, original);
+    store.close();
+    store = createStore(directory, { ...original, liveSources: [{ ...source, id: 'vbskycn-ipv4' }, { ...source, id: 'tvbox-live' }] });
+    assert.deepEqual(store.config(), original);
   } finally { store?.close(); const target = resolve(directory), root = resolve(tmpdir()); assert.ok(target.startsWith(root + sep) && target.split(sep).at(-1).startsWith('vipvideo-live-migration-')); await rm(target, { recursive: true, force: true }); }
 });
 
@@ -866,24 +800,5 @@ test('quality selects the best verified original line, ignores fabricated metada
     const reopened = createLive({ store: state.store, now: () => 1000, request: async () => response('offline', 503) });
     try { const restored = await reopened.list(config); assert.equal(restored.channels[0].streams[0].quality, undefined); assert.equal(restored.channels[0].streams[0].playbackUrl, undefined); }
     finally { await reopened.stop(); }
-  } finally { await live.stop(); }
-});
-
-test('packaged seed upgrades an old builtin SQLite playlist and preserves old and new backup indices when GitHub is offline', async () => {
-  const builtin = { id: 'live-presets', name: '内置', url: 'https://raw.githubusercontent.com/loren1997/vipvideo-web/main/web/live-presets.m3u', enabled: true };
-  const config = { liveSources: [builtin] }, state = cacheStore(config), oldUrl = 'https://tv.example/old-hebei.m3u8';
-  state.metadata.set('live-playlists-v1', JSON.stringify({ 'live-presets': { url: builtin.url, checkedAt: 1000, channels: parsePlaylist(`#EXTM3U\n#EXTINF:-1 tvg-id="HebeiTV.cn" group-title="卫视",河北卫视\n${oldUrl}`, builtin) } }));
-  const live = createLive({ store: state.store, now: () => 2000, request: async () => response('GitHub offline', 503), playability: { async check({ url }) { return { playable: true, live: true, checkedAt: 2000, quality: { width: url === oldUrl ? 640 : 1920, height: url === oldUrl ? 360 : 1080, source: 'bitstream' }, playbackUrl: url }; } } });
-  try {
-    const cached = await live.list(config), heb = cached.channels.find(channel => channel.name === '河北卫视');
-    const hunan = cached.channels.filter(channel => channel.name === '湖南卫视');
-    assert.equal(hunan.length, 1);
-    assert.equal(new Set(hunan[0].streams.map(row => row.url)).size, 3);
-    assert.deepEqual(cached.channels.find(channel => channel.name === '甘肃卫视').streams.map(row => row.url),
-      ['https://live.gstv.com.cn/live/oxfhvoy.m3u8', 'http://shangyan-livod-cdn.cmsrict.com/gitv_live/G_GANSU-HQ/G_GANSU-HQ.m3u8']);
-    assert.ok(cached.channels.some(channel => channel.name === '安徽卫视')); assert.ok(cached.channels.some(channel => channel.name === '浙江卫视')); assert.equal(heb.streams[0].url, oldUrl); assert.ok(heb.streams.some(stream => stream.url === 'http://204.12.221.218:8181/3m1080p/hews.m3u8'));
-    await live.list(config, { refresh: true }); await live.probe(config); await live.probe(config);
-    const upgraded = (await live.list(config)).channels.find(channel => channel.name === '河北卫视'); assert.equal(upgraded.streams[0].url, oldUrl); assert.ok(upgraded.preferredLine > 0); assert.equal(upgraded.streams[upgraded.preferredLine].quality.height, 1080);
-    state.setConfig({ liveSources: [{ ...builtin, url: 'https://tv.example/user-edited.m3u' }] }); assert.equal((await live.list(state.store.config(), { refresh: true })).channels.length, 0);
   } finally { await live.stop(); }
 });

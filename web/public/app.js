@@ -53,6 +53,18 @@ const resourceRequests = new Map();
 let liveSnapshot, livePosition, reloadLiveList, liveRemote;
 const liveTvLines = new Map();
 const liveDirectoryKey = 'vipvideo-live-directory-v3';
+const managedIptv = () => config.liveSources?.length === 1 && config.liveSources[0].id === 'iptv-manager';
+const iptvKeys = { favorites: 'vipvideo-iptv-favorites', recent: 'vipvideo-iptv-recent', resume: 'vipvideo-iptv-resume' };
+function iptvSavedIds(key) {
+  try {
+    const ids = JSON.parse(localStorage.getItem(key));
+    if (Array.isArray(ids)) return ids.filter(id => typeof id === 'string');
+  } catch { /* local storage can be disabled on a TV */ }
+  return [];
+}
+function iptvResumeEnabled() {
+  try { return localStorage.getItem(iptvKeys.resume) === '1'; } catch { return false; }
+}
 function clearLiveDirectory() {
   liveTvLines.clear();
   liveSnapshot = livePosition = undefined;
@@ -88,8 +100,8 @@ function saveLiveDirectory(sources, data) {
     return;
   }
   try {
-    const channels = data.channels.map(({ id, name, category, group, preferredLine, streams }) => ({
-      id, name, category, group, preferredLine,
+    const channels = data.channels.map(({ id, name, category, group, groups, number, preferredLine, streams }) => ({
+      id, name, category, group, groups, number, preferredLine,
       streams: streams.map(({ id, name, channelName, group, type, status, quality, metrics, programFeed, stationFeed, penalized }) =>
         ({ id, name, channelName, group, type, status, quality, metrics, programFeed, stationFeed, penalized })),
     }));
@@ -752,7 +764,15 @@ function applyConfig(next) {
   if (sourcesChanged || changed) { clearTabMemory(); resourceVersion++; sourceSuccess.clear(); playabilityCache.clear(); resourceSnapshots.clear(); }
   if ((liveSnapshot || livePosition) && JSON.stringify(config.liveSources) !== JSON.stringify(next.liveSources)) clearLiveDirectory();
   const adultScreen = detail?.category === 'adult' || detailTarget?.category === 'adult' || openingItem?.category === 'adult' || location.hash.startsWith('#home?') && new URLSearchParams(location.hash.split('?')[1]).get('category') === 'adult';
+  const wasManaged = managedIptv();
   config = next;
+  if (!wasManaged && managedIptv()) {
+    try {
+      localStorage.removeItem('vipvideo-live-channel');
+      const saved = JSON.parse(sessionStorage.getItem(liveDirectoryKey));
+      if (saved && saved.tag !== liveSourceTag(JSON.stringify(config.liveSources))) sessionStorage.removeItem(liveDirectoryKey);
+    } catch { /* A denied browser cache must not prevent live playback. */ }
+  }
   if (changed) {
     browseGroups = []; lastSearch = { q: '', groups: [] }; openingItem = null;
     if (!config.showAdult && adultScreen) { leaveAdultScreen(); return true; }
@@ -2541,8 +2561,10 @@ async function switchSource(oldDetail, candidate, flow = { tried: new Set(), qua
 }
 
 async function renderLive(params, stamp) {
+  const managed = managedIptv(), iptv = managed && tvMode;
   const page = section('电视直播');
   page.classList.add('live-page');
+  if (iptv) page.classList.add('iptv-live');
   const controls = node('div', undefined, 'browse-controls');
   const refresh = button('刷新频道', () => void loadChannels(true), 'button small'); controls.append(refresh); page.append(controls);
   const feedback = node('div', undefined, 'live-feedback'); page.append(feedback);
@@ -2564,19 +2586,34 @@ async function renderLive(params, stamp) {
   }
   host.append(preview);
   const lines = node('div', undefined, 'source-row'); lines.id = 'live-lines'; watch.append(host, lines);
+  const guide = node('div', undefined, 'iptv-guide');
+  const guideTitle = node('strong'), guideNow = node('span'), guideNext = node('span'), logo = node('img');
+  if (iptv) {
+    logo.alt = ''; logo.hidden = true; logo.addEventListener('error', () => { logo.hidden = true; });
+    guide.append(logo, guideTitle, guideNow, guideNext);
+    watch.append(guide);
+  }
   const panel = node('aside', undefined, 'episode-panel channel-panel');
   const heading = node('h3', '频道'); panel.append(heading);
-  const categoryChoices = ['', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
+  const favorites = new Set(iptv ? iptvSavedIds(iptvKeys.favorites) : []);
+  let recent = iptv ? iptvSavedIds(iptvKeys.recent) : [];
+  const categoryChoices = managed ? ['', '收藏', '最近'] : ['', '卫视', '央视', '地方', '体育', '少儿', '新闻·教育', '其他'];
   const previous = (!params.has('category') || params.get('category') === livePosition?.category) && !params.has('id') ? livePosition : null;
-  let liveCategory = categoryChoices.includes(params.get('category')) ? params.get('category') : previous?.category || '';
-  const categories = node('div', undefined, 'live-category-tabs'); categories.setAttribute('aria-label', '直播频道分类');
-  for (const category of categoryChoices) {
+  let liveCategory = iptv ? params.get('category') || previous?.category || '' : !managed && categoryChoices.includes(params.get('category')) ? params.get('category') : previous?.category || '';
+  const categories = node('div', undefined, iptv ? 'live-category-tabs iptv-groups' : 'live-category-tabs');
+  categories.setAttribute('aria-label', iptv ? '频道分组' : '直播频道分类');
+  function makeCategory(category) {
     const tab = button(category || '全部', () => {
       liveCategory = category; group.value = ''; lastCard = undefined; updateCategories(); drawChannels();
+      if (iptv) {
+        list.scrollTop = 0;
+        if (!document.fullscreenElement) tvAim($('.channel-card', list) || tab);
+      }
       const query = new URLSearchParams(location.hash.split('?')[1] || ''); if (category) query.set('category', category); else query.delete('category');
       history.replaceState(null, '', `#live${query.toString() ? `?${query}` : ''}`);
     }, 'button small'); tab.dataset.category = category; categories.append(tab);
   }
+  if (!managed || iptv) categoryChoices.forEach(makeCategory);
   function updateCategories() {
     for (const tab of categories.children) {
       const selected = tab.dataset.category === liveCategory;
@@ -2586,14 +2623,42 @@ async function renderLive(params, stamp) {
   }
   updateCategories();
   const group = node('select'); group.setAttribute('aria-label', '频道分组');
-  const list = node('div', undefined, 'channel-list'); list.setAttribute('aria-label', '可播放直播频道'); panel.append(categories, group, list); layout.append(watch, panel); page.append(layout); content.replaceChildren(page);
+  const list = node('div', undefined, 'channel-list'); list.setAttribute('aria-label', '可播放直播频道');
+  if (iptv) {
+    layout.append(categories);
+    const hints = node('div', '← 分组　→ 预览　确定 全屏　长按确定 收藏', 'iptv-hints');
+    page.append(hints);
+  } else {
+    if (!managed) panel.append(categories);
+    panel.append(group);
+  }
+  panel.append(list); layout.append(watch, panel); page.append(layout); content.replaceChildren(page);
   let firstList = true;
   let channels = [], loadingVersion = 0;
   let lastCard, directorySources, retryTimer, selectedCard, rows = [], cards = new Map();
   const byId = new Map(), numbers = new Map();
   function showPreview(id) {
-    if (!tvMode || !preview.isConnected) return;
+    if (!tvMode) return;
     const channel = byId.get(id);
+    if (iptv) {
+      const current = channel || player?.channel;
+      guide.hidden = !current;
+      if (current) {
+        const label = (player?.channel.id === current.id ? '正在播放 · ' : '') + current.name;
+        const now = '正在播出　' + (current.now || '暂无节目单');
+        const next = '接下来　　' + (current.next || '暂无预告');
+        if (guideTitle.textContent !== label) guideTitle.textContent = label;
+        if (guideNow.textContent !== now) guideNow.textContent = now;
+        if (guideNext.textContent !== next) guideNext.textContent = next;
+        const icon = current.logo?.startsWith('/api/live/logo?') ? current.logo : '';
+        if (icon !== (logo.getAttribute('src') || '')) {
+          logo.hidden = !icon;
+          if (icon) logo.src = icon;
+          else logo.removeAttribute('src');
+        }
+      }
+    }
+    if (!preview.isConnected) return;
     const number = channel ? '频道 ' + numbers.get(id) : '电视直播';
     const title = channel?.name || '选择频道开始播放';
     const meta = channel ? [channel.category || channel.group, cards.get(id)?.badge.textContent].filter(Boolean).join(' · ') : '上下选择频道';
@@ -2611,12 +2676,17 @@ async function renderLive(params, stamp) {
   };
   let restoredChannel = false;
   const rank = item => item.streams.some(s => s.status === 'ok') ? 0 : item.streams.some(s => s.status === 'unknown') ? 1 : 2;
+  const inGroup = (item, name) => item.group === name || item.groups?.includes(name);
   const visibleChannels = () => {
+    if (iptv && liveCategory === '收藏') return channels.filter(item => favorites.has(item.id));
+    if (iptv && liveCategory === '最近') return recent.map(id => byId.get(id)).filter(Boolean);
+    if (iptv) return liveCategory ? channels.filter(item => inGroup(item, liveCategory)) : channels;
     const selectedGroup = group.value;
-    const available = selectedGroup ? channels.filter(item => item.group === selectedGroup) : channels;
+    const available = selectedGroup ? channels.filter(item => inGroup(item, selectedGroup)) : channels;
     return liveCategory ? available.filter(item => item.category === liveCategory || liveCategory === '央视' && /^CCTV[-\s]*\d/i.test(item.name)) : available;
   };
   function markSelected(id) {
+    if (iptv && id) showPreview(document.activeElement?.closest('.channel-card')?.dataset.channel || id);
     const card = cards.get(id)?.item;
     if (selectedCard === card) return;
     if (selectedCard) { selectedCard.classList.remove('selected'); selectedCard.setAttribute('aria-pressed', 'false'); }
@@ -2626,7 +2696,23 @@ async function renderLive(params, stamp) {
   const selectCategory = value => {
     categories.querySelectorAll('button').forEach(item => { if (item.dataset.category === value) item.click(); });
   };
+  function rememberWatched(id) {
+    if (!iptv || recent[0] === id) return;
+    recent = [id, ...recent.filter(item => item !== id)].slice(0, 20);
+    try { localStorage.setItem(iptvKeys.recent, JSON.stringify(recent)); } catch {}
+    if (liveCategory === '最近') drawChannels();
+  }
+  function toggleFavorite(id) {
+    if (!byId.has(id)) return;
+    if (favorites.has(id)) favorites.delete(id); else favorites.add(id);
+    let saved = true;
+    try { localStorage.setItem(iptvKeys.favorites, JSON.stringify([...favorites])); } catch { saved = false; }
+    cards.get(id)?.item.classList.toggle('favorite', favorites.has(id));
+    if (liveCategory === '收藏') drawChannels();
+    liveRemote.message((favorites.has(id) ? '已收藏 ' : '已取消收藏 ') + byId.get(id).name + (saved ? '' : '（仅本次有效）'));
+  }
   liveRemote = createLiveRemote({ stamp, host, getChannels: () => channels, visibleChannels, numbers, markSelected,
+    iptv, toggleFavorite, rememberWatched, favorites,
     getCard: id => cards.get(id)?.item, getLastCard: () => lastCard, playCard,
     categoryChoices, getCategory: () => liveCategory, selectCategory, retry: probeChannel, remember });
   let probingId;
@@ -2634,13 +2720,15 @@ async function renderLive(params, stamp) {
     const channel = byId.get(id);
     if (!channel) return liveRemote.message('频道暂不可用，请换台或重新检测');
     restoredChannel = true;
-    const line = preferredLiveLine(channel);
-    if (line < 0) void probeChannel(id, fullscreen);
-    else if (fullscreen && player?.live && player.channel.id === id && player.video && !player.failed && !player.video.error) {
+    if ((fullscreen || iptv) && player?.live && player.channel.id === id && player.video && !player.failed && !player.video.error) {
       tvAim(player.video);
       if (player.liveWatch?.needsGesture) attemptPlay(player, player.mediaVersion);
-      void enterLiveFullscreen(player.liveFrame);
-    } else void startLiveChannel(channel, line, stamp, undefined, fullscreen);
+      if (fullscreen) void enterLiveFullscreen(player.liveFrame);
+      return;
+    }
+    const line = preferredLiveLine(channel);
+    if (line < 0) void probeChannel(id, fullscreen);
+    else void startLiveChannel(channel, line, stamp, undefined, fullscreen);
   }
   async function probeChannel(id, fullscreen = false) {
     if (probingId || stamp !== routeVersion) return;
@@ -2691,10 +2779,11 @@ async function renderLive(params, stamp) {
     caption.append(node('strong', name));
     if (tvMode) {
       cover.append(node('span', String(numbers.get(id)), 'live-number'));
+      if (iptv && favorites.has(id)) item.classList.add('favorite');
     } else {
       const fallback = node('span', undefined, 'channel-fallback');
       fallback.append(node('small', 'TV'), node('span', name)); cover.append(fallback);
-      const url = httpUrl(logo);
+      const url = managed && logo?.startsWith('/api/live/logo?') ? logo : httpUrl(logo);
       if (url) {
         const image = node('img'); image.src = url; image.alt = ''; image.loading = 'lazy'; image.decoding = 'async'; image.referrerPolicy = 'no-referrer';
         image.addEventListener('load', () => { fallback.hidden = true; });
@@ -2714,6 +2803,10 @@ async function renderLive(params, stamp) {
     for (const channel of visible) {
       let card = cards.get(channel.id);
       if (!card || card.name !== channel.name || !tvMode && (card.group !== channel.group || card.logo !== channel.logo)) card = makeCard(channel);
+      if (iptv) {
+        const number = $('.live-number', card.item), label = String(numbers.get(channel.id));
+        if (number.textContent !== label) number.textContent = label;
+      }
       const stream = channel.streams[preferredLiveLine(channel)];
       const label = stream ? liveQualityLabel(stream) || '可播放' : rank(channel) === 1 ? '待检测' : '重试';
       const title = stream ? liveQualityDescription(stream) : '选择后优先检测本台';
@@ -2725,7 +2818,9 @@ async function renderLive(params, stamp) {
     }
     cards = nextCards;
     if (!ordered.length) {
-      const text = liveCategory ? '“' + liveCategory + '”暂无已验证可播放频道，后台会继续探测。' : '没有可用频道。';
+      const text = iptv && liveCategory === '收藏' ? '在频道上长按确定键，即可加入收藏。' :
+        iptv && liveCategory === '最近' ? '播放过的频道会显示在这里。' :
+        liveCategory ? '“' + liveCategory + '”暂无可用频道，后台会继续探测。' : '没有可用频道。';
       ordered.push(rows[0]?.tagName === 'P' && rows[0].textContent === text ? rows[0] : node('p', text, 'muted'));
     }
     if (rows.length !== ordered.length || ordered.some((item, index) => rows[index] !== item)) {
@@ -2753,7 +2848,7 @@ async function renderLive(params, stamp) {
       }
     }
     markSelected(player?.live ? player.channel.id : null);
-    showPreview(cards.has(lastCard) ? lastCard : visible[0]?.id);
+    showPreview(iptv && player?.live && !list.contains(document.activeElement) ? player.channel.id : cards.has(lastCard) ? lastCard : visible[0]?.id);
     if (firstList && visible.length) {
       firstList = false;
       const anchor = cards.get(previous?.focus)?.item;
@@ -2779,10 +2874,12 @@ async function renderLive(params, stamp) {
       const draw = result => {
       const buckets = [[], [], []];
       for (const item of result.channels || []) if (item.streams?.length) buckets[rank(item)].push(item);
-      channels = buckets.flat(); feedback.replaceChildren(); byId.clear();
+      channels = managed ? (result.channels || []).filter(item => item.streams?.length) : buckets.flat();
+      feedback.replaceChildren(); byId.clear();
+      if (managed) numbers.clear();
       for (const channel of channels) {
         byId.set(channel.id, channel);
-        if (!numbers.has(channel.id)) numbers.set(channel.id, numbers.size + 1);
+        if (!numbers.has(channel.id)) numbers.set(channel.id, managed && channel.number || numbers.size + 1);
       }
       const active = player?.live ? player : null, updated = active && byId.get(active.channel.id);
       if (updated) {
@@ -2816,10 +2913,23 @@ async function renderLive(params, stamp) {
       const failures = failuresList(result.failedSources, '直播源', channels.length);
       if (failures) { failures.open = result.failedSources.some(source => source.stale); feedback.append(failures); }
       const pending = Number.isFinite(result.checkedStreams) && Number.isFinite(result.totalStreams) && result.checkedStreams < result.totalStreams;
-      if (result.probing || pending) feedback.append(node('p', `${channels.length ? `已显示 ${channels.length} 个频道，可播放 ${buckets[0].length} 个 · ` : ''}${result.probing ? '后台正在探测' : '等待下一批探测'}${Number.isFinite(result.totalStreams) ? ` · 已检查 ${result.checkedStreams || 0}/${result.totalStreams} 条线路` : ''}…`, 'resource-progress muted'));
-      if (!channels.length && !result.probing && !pending) feedback.append(empty('暂无已验证可播放频道', '可继续刷新，探测下一批线路；也可以在资源设置中添加 M3U 直播源。', button('添加直播源', () => goto('settings'), 'button primary')));
-      const names = new Set(channels.map(channel => channel.group).filter(Boolean));
-      if (group.options.length !== names.size + 1 || [...group.options].slice(1).some(option => !names.has(option.value))) {
+      if (iptv && channels.length) feedback.append(node('p',
+        `${channels.length} 个频道 · ${buckets[0].length ? '已验证 ' + buckets[0].length + ' 台' : '选台即可检测'}${pending || result.probing ? ' · 后台检测中' : ''}`, 'resource-progress muted'));
+      else if (result.probing || pending) feedback.append(node('p', `${channels.length ? `已显示 ${channels.length} 个频道，可播放 ${buckets[0].length} 个 · ` : ''}${result.probing ? '后台正在探测' : '等待下一批探测'}${Number.isFinite(result.totalStreams) ? ` · 已检查 ${result.checkedStreams || 0}/${result.totalStreams} 条线路` : ''}…`, 'resource-progress muted'));
+      if (!channels.length && !result.probing && !pending) feedback.append(managed ?
+        empty('IPTV 频道暂不可用', '请检查 IPTV 频道管理服务，稍后将自动重试。') :
+        empty('暂无已验证可播放频道', '可继续刷新，探测下一批线路；也可以在资源设置中添加 M3U 直播源。', button('添加直播源', () => goto('settings'), 'button primary')));
+      const names = new Set(channels.flatMap(channel => channel.groups?.length ? channel.groups : [channel.group]).filter(Boolean));
+      if (iptv) {
+        const next = [...new Set(['', '收藏', '最近', ...names])];
+        if (next.length !== categoryChoices.length || next.some((name, i) => categoryChoices[i] !== name)) {
+          const focusedGroup = categories.contains(document.activeElement) ? document.activeElement.dataset.category : null;
+          categoryChoices.splice(0, categoryChoices.length, ...next);
+          if (channels.length && !next.includes(liveCategory)) liveCategory = '';
+          categories.replaceChildren(); categoryChoices.forEach(makeCategory); updateCategories();
+          if (focusedGroup !== null) tvAim([...categories.children].find(tab => tab.dataset.category === focusedGroup) || $('.selected', categories));
+        }
+      } else if (group.options.length !== names.size + 1 || [...group.options].slice(1).some(option => !names.has(option.value))) {
         const selected = firstList && previous ? previous.group : group.value; group.replaceChildren(); const all = node('option', '全部频道'); all.value = ''; group.append(all);
         for (const name of names) { const option = node('option', name); option.value = name; group.append(option); }
         group.value = [...group.options].some(option => option.value === selected) ? selected : '';
@@ -2827,10 +2937,14 @@ async function renderLive(params, stamp) {
       drawChannels();
       if (!restoredChannel && !force && !player) {
         let lastId = params.get('id');
-        if (tvMode && !lastId && !params.has('category') && !previous?.focus) {
+        if (tvMode && !managed && !lastId && !params.has('category') && !previous?.focus) {
           try { lastId = localStorage.getItem('vipvideo-live-channel'); } catch {}
         }
         const channel = lastId && byId.get(lastId);
+        if (iptv && channel && preferredLiveLine(channel) < 0 && !probingId && initial !== result) {
+          restoredChannel = true;
+          void probeChannel(channel.id);
+        }
         if (channel && preferredLiveLine(channel) >= 0) {
           const savedLine = params.has('streamId') ? channel.streams.findIndex(s => s.id === params.get('streamId')) : Number(params.get('line'));
           restoredChannel = true;
@@ -2854,7 +2968,8 @@ async function renderLive(params, stamp) {
         if (channels.length) saveLiveDirectory(sourcesAtEntry, result);
         const pending = Number.isFinite(result.checkedStreams) && Number.isFinite(result.totalStreams) && result.checkedStreams < result.totalStreams;
         let delay = 30000;
-        if (result.backgroundMode !== 'low' && (result.probing || pending)) delay = ++updates <= 3 ? 1000 : 3000;
+        if (managed && (result.probing || pending)) delay = ++updates <= 2 ? 2000 : 15000;
+        else if (result.backgroundMode !== 'low' && (result.probing || pending)) delay = ++updates <= 3 ? 1000 : 3000;
         else updates = 0;
         await new Promise(resolve => setTimeout(resolve, delay));
         if (!valid()) return;
@@ -2874,7 +2989,7 @@ async function renderLive(params, stamp) {
 }
 
 function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, categoryChoices, getCategory, selectCategory, retry, remember,
-    getCard, getLastCard, playCard, markSelected }) {
+    getCard, getLastCard, playCard, markSelected, iptv, toggleFavorite, favorites, rememberWatched }) {
   let menu, toast, hideTimer, messageTimer, numberTimer, digits = '';
   const frame = () => player?.liveFrame;
   const liveAnchor = () => $('nav a[href="#live"]');
@@ -2889,19 +3004,39 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     tvAim(card);
     return true;
   }
-  function moveInList(key, target) {
+  function moveInList(key, target, repeating) {
     const down = key === 'ArrowDown', up = key === 'ArrowUp', left = key === 'ArrowLeft';
     const active = player?.video || frame();
+    const category = $('.live-category-tabs .selected');
+    const refresh = $('.live-page .browse-controls button');
+    if (iptv && !document.fullscreenElement) {
+      if (target.closest('.iptv-groups')) {
+        if (left) tvAim(liveAnchor());
+        else if (up || down) tvAim(up ? target.previousElementSibling || refresh : target.nextElementSibling);
+        else target.click();
+        return true;
+      }
+      if (target === refresh) {
+        if (left || down) tvAim(category);
+        else tvAim($('#logout'));
+        return true;
+      }
+      if (left && active && (target === active || target === frame())) { focusList(player.channel.id); return true; }
+    }
     if (target.matches('.channel-card')) {
-      if (left) tvAim(liveAnchor());
+      if (iptv && repeating && (down || up)) {
+        let next = target;
+        for (let i = 0; i < 6; i++) next = (down ? next.nextElementSibling : next.previousElementSibling) || next;
+        tvAim(next);
+      }
+      else if (left) tvAim(iptv ? category : liveAnchor());
       else if (up) tvAim(target.previousElementSibling || $('.live-category-tabs .selected'));
       else if (down) tvAim(target.nextElementSibling);
-      else if (active) tvAim(active);
+      else if (active && (!iptv || player.channel.id === target.dataset.channel && !player.failed)) tvAim(active);
       else playCard(target.dataset.channel, false);
       return true;
     }
-    const group = $('.channel-panel select'), category = $('.live-category-tabs .selected');
-    const refresh = $('.live-page .browse-controls button');
+    const group = $('.channel-panel select');
     if (target.closest('.live-category-tabs')) {
       if (up) tvAim(group);
       else if (down) { if (!focusList()) tvAim(group); }
@@ -2933,7 +3068,37 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => close(), 8000);
   }
+  // The Android app suppresses repeated OK keydowns but preserves keyup.
+  // Use that release for the short press so a hold never starts playback.
+  let hold;
+  function cancelHold() {
+    if (!hold) return;
+    clearTimeout(hold.timer);
+    window.removeEventListener('keyup', hold.end, true);
+    window.removeEventListener('blur', cancelHold);
+    hold = undefined;
+  }
+  function pressChannel(key, target, id, shortPress) {
+    cancelHold();
+    const end = event => {
+      if (event.key !== key) return;
+      event.preventDefault(); event.stopPropagation();
+      const start = !hold.handled && stamp === routeVersion && document.activeElement === target;
+      cancelHold();
+      if (start) shortPress();
+    };
+    const timer = setTimeout(() => {
+      if (stamp !== routeVersion || document.activeElement !== target) return cancelHold();
+      hold.handled = true;
+      toggleFavorite(id);
+      if (menu?.dataset.kind === 'channels') open('channels', id);
+    }, 650);
+    hold = { end, timer, handled: false };
+    window.addEventListener('keyup', end, true);
+    window.addEventListener('blur', cancelHold);
+  }
   function clear() {
+    cancelHold();
     clearTimeout(numberTimer); clearTimeout(messageTimer);
     digits = ''; toast?.remove(); close(false);
   }
@@ -2946,7 +3111,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
   function tune(id) {
     playCard(id, false);
   }
-  function open(kind) {
+  function open(kind, focusId) {
     if (!frame()) return;
     close(false);
     const current = player;
@@ -2966,8 +3131,15 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         add(value || '全部频道', () => { selectCategory(value); open('channels'); }, getCategory() === value);
       }
     } else if (kind === 'channels') {
-      for (const channel of visibleChannels()) {
-        add(numbers.get(channel.id) + '　' + channel.name, () => tune(channel.id), current.channel.id === channel.id);
+      const choices = visibleChannels();
+      const selected = Math.max(0, choices.findIndex(item => item.id === (focusId || current.channel.id)));
+      const first = iptv ? Math.max(0, Math.min(choices.length - 17, selected - 8)) : 0;
+      for (const channel of (iptv ? choices.slice(first, first + 17) : choices)) {
+        const label = numbers.get(channel.id) + '　' + channel.name;
+        const quality = iptv && getCard(channel.id)?.querySelector('.channel-badge')?.textContent;
+        add(iptv ? label + (favorites.has(channel.id) ? ' ★' : '') + (quality ? ' · ' + quality : '') : label,
+          () => tune(channel.id), current.channel.id === channel.id);
+        list.lastElementChild.dataset.channel = channel.id;
       }
       if (!list.childElementCount) add('暂无频道，选择其他分类', () => open('categories'));
     } else {
@@ -2982,11 +3154,12 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         add('播放控制栏', () => { current.showFilmControls(true); tvAim(current.livePlay); });
       }
     }
-    menu.append(heading, list, node('small', '↑ ↓ 选择　确定 切换　返回 关闭'));
+    menu.append(heading, list, node('small', iptv && kind === 'channels' ? '长按方向键翻页　长按确定收藏' : '↑ ↓ 选择　确定 切换　返回 关闭'));
     menu.addEventListener('pointermove', armMenu);
     menu.addEventListener('focusin', armMenu);
     frame().append(menu);
-    tvAim($('.selected', list) || $('button', list));
+    const target = focusId && [...list.children].find(item => item.dataset.channel === focusId);
+    tvAim(target || $('.selected', list) || $('button', list));
     armMenu();
   }
   function confirmNumber() {
@@ -2997,6 +3170,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     tune(channel.id);
   }
   function back() {
+    cancelHold();
     if (digits) { clear(); return true; }
     if (close()) return true;
     if (tvMode && document.fullscreenElement?.matches('.live-frame') && !document.activeElement?.closest('.player-film-controls')) {
@@ -3007,6 +3181,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
       const card = getCard(player.channel.id) || $('.channel-card') || $('.live-category-tabs .selected');
       if (card) { tvAim(card); return true; }
     }
+    if (iptv && document.activeElement?.closest('.iptv-groups') && focusList()) return true;
     return false;
   }
   function keydown(event) {
@@ -3015,7 +3190,8 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
         !(target instanceof Element) || target.matches('input,textarea') || target.isContentEditable) return false;
     const confirm = ['Enter', 'Select', ' '].includes(key);
     const consume = () => { event.preventDefault(); event.stopPropagation(); return true; };
-    if (!menu && /^Arrow/.test(key) && target.closest('.live-page') && !document.fullscreenElement && moveInList(key, target)) return consume();
+    if (hold && !confirm) cancelHold();
+    if (!menu && /^Arrow/.test(key) && target.closest('.live-page') && !document.fullscreenElement && moveInList(key, target, event.repeat)) return consume();
     if (target.matches('select')) return false;
     if (['Escape', 'BrowserBack', 'GoBack', 'Backspace'].includes(key) && back()) return consume();
     if (/^\d$/.test(key)) {
@@ -3027,6 +3203,10 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
       return consume();
     }
     if (digits && confirm) { confirmNumber(); return consume(); }
+    if (iptv && confirm && (target.matches('.channel-card') || target.closest('.live-menu') && target.dataset.channel)) {
+      if (!event.repeat) pressChannel(key, target, target.dataset.channel, () => target.click());
+      return consume();
+    }
     if (!menu && confirm && target.matches('.channel-card')) {
       if (!event.repeat) playCard(target.dataset.channel, true);
       return consume();
@@ -3042,6 +3222,13 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
       } else {
         const up = key === 'ArrowUp', list = $('.live-menu-list', menu);
         const next = target.parentElement === list && (up ? target.previousElementSibling : target.nextElementSibling);
+        if (iptv && menu.dataset.kind === 'channels' && target.dataset.channel && (!next || event.repeat)) {
+          const choices = visibleChannels();
+          const index = choices.findIndex(channel => channel.id === target.dataset.channel);
+          const offset = (up ? -1 : 1) * (event.repeat ? Math.min(6, choices.length - 1) : 1);
+          if (choices.length) open('channels', choices[(index + offset + choices.length) % choices.length].id);
+          return consume();
+        }
         tvAim(next || (up ? list.lastElementChild : $('button', list)));
       }
       return consume();
@@ -3061,7 +3248,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     if (key === 'ChannelUp' || key === 'ChannelDown' || picture && (key === 'ArrowUp' || key === 'ArrowDown')) {
       if (!event.repeat) {
         clear();
-        const choices = visibleChannels().filter(item => item.streams.some(stream => stream.status === 'ok'));
+        const choices = visibleChannels().filter(item => item.streams.some(stream => stream.status === 'ok' || iptv && stream.status === 'unknown'));
         const index = choices.findIndex(item => item.id === player?.channel?.id);
         const step = key === 'ChannelUp' || key === 'ArrowDown' ? 1 : -1;
         if (choices.length) tune(choices[index < 0 ? 0 : (index + step + choices.length) % choices.length].id);
@@ -3071,7 +3258,7 @@ function createLiveRemote({ stamp, host, getChannels, visibleChannels, numbers, 
     }
     return false;
   }
-  return { open, message, back, keydown, clear, retry, focusList, remember, getCard, markSelected };
+  return { open, message, back, keydown, clear, retry, focusList, remember, getCard, markSelected, rememberWatched };
 }
 
 function liveQuality(stream) {
@@ -3147,7 +3334,7 @@ function reportLive(current, status) {
     if (status === 'ok') liveTvLines.set(current.channel.id, { id: current.liveStreamId, expires: Date.now() + 30 * 60 * 1000 });
     else if (liveTvLines.get(current.channel.id)?.id === current.liveStreamId) liveTvLines.delete(current.channel.id);
   }
-  if (status === 'ok' && tvMode) {
+  if (status === 'ok' && tvMode && !current.managed) {
     try { localStorage.setItem('vipvideo-live-channel', current.channel.id); } catch {}
   }
   if (status !== 'stall') current.channel.streams[current.line].status = status;
@@ -3225,6 +3412,7 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
   flow.seenIds.add(selected.id || selected.url || line);
   current.stationFeed = selected.stationFeed === true;
   current.programFeed = selected.programFeed === true;
+  current.managed = managedIptv();
   player = current;
   if (!frame.isConnected) host.replaceChildren(frame);
   else for (const child of [...host.children]) if (child !== frame) child.remove();
@@ -3247,7 +3435,10 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
     const pendingMenu = frame.querySelector('.live-menu')?.dataset.kind;
     Object.assign(current, playback, { started: true });
     // Older TV clients often cannot fetch cross-origin playlists or their segments directly.
-    if ((current.programFeed || current.stationFeed || tvMode && legacyTvWebView) && playback.type === 'hls' && playback.proxyUrl) current.usedProxy = true;
+    if (current.managed) {
+      if (!playback.proxyUrl?.startsWith('/api/live/media?')) throw new Error('IPTV 转发地址不可用');
+      current.usedProxy = true;
+    } else if ((current.programFeed || current.stationFeed || tvMode && legacyTvWebView) && playback.type === 'hls' && playback.proxyUrl) current.usedProxy = true;
     if (current.stationFeed && playback.type === 'hls' && tvMode && legacyTvWebView) {
       // This feed carries 1080p HEVC. Old Android WebViews cannot append
       // HEVC over MSE even on TVs with a hardware HEVC decoder.
@@ -3270,7 +3461,7 @@ async function startLiveChannel(channel, line, stamp, flow = { tried: new Set() 
 async function recoverLive(current) {
   if (player !== current || current.recovering || current.failed || current.stamp !== routeVersion || current.request !== playVersion) return;
   current.recovering = true;
-  if (current.proxyUrl && !current.programFeed && !current.stationFeed && !current.playlistSwitched && !current.transcoded && !current.liveAlternateTried && current.video && current.liveReported !== 'stall') {
+  if (current.proxyUrl && !current.managed && !current.programFeed && !current.stationFeed && !current.playlistSwitched && !current.transcoded && !current.liveAlternateTried && current.video && current.liveReported !== 'stall') {
     current.liveAlternateTried = true;
     current.usedProxy = !current.usedProxy; current.recovering = false;
     if (current.proxyButton) {
@@ -4846,7 +5037,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     if (!tvMode) playerPreferences(current, host);
     playerAds(current, host); mountDanmaku(current, surface, host);
   }
-  if (current.proxyUrl && !current.programFeed) {
+  if (current.proxyUrl && !current.managed && !current.programFeed) {
     const proxy = button(current.usedProxy ? '切回直连' : '兼容转发', () => {
       if (current.transcoded) return;
       current.request = ++playVersion; current.flow = { tried: new Set([current.live ? current.line : current.detail.source]) }; current.failed = false; current.recovering = false;
@@ -4856,7 +5047,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     }); proxy.title = '跨域或直连失败时，尝试服务器受限转发'; current.proxyButton = proxy; toolbar.append(proxy);
     proxy.classList.toggle('selected', Boolean(current.usedProxy));
   }
-  toolbar.append(externalLink('原链接 ↗', current.quarkAsset ? current.quarkUrl : current.originalUrl || current.url));
+  if (!current.managed) toolbar.append(externalLink('原链接 ↗', current.quarkAsset ? current.quarkUrl : current.originalUrl || current.url));
   const clock = node('div', undefined, 'player-clock');
   const clockText = node('span'); clockText.id = 'full-film-time'; const timeline = node('input'); timeline.id = 'full-film-progress'; timeline.type = 'range'; timeline.min = '0'; timeline.step = '1'; timeline.setAttribute('aria-label', '原片进度');
   const timelineTrack = node('div', undefined, 'player-timeline'), seekBadge = node('span', undefined, 'player-seek-preview'); seekBadge.id = 'full-film-preview'; seekBadge.hidden = true; seekBadge.setAttribute('aria-hidden', 'true');
@@ -5335,6 +5526,7 @@ function liveVideoProgress(current) {
   if (watch.ready && !watch.buffering) return false;
   watch.ready = true; watch.buffering = false;
   livePlayPrompt(current);
+  if (current.managed && tvMode) liveRemote?.rememberWatched(current.channel.id);
   if (current.transcoded) current.transcodeReady = true;
   if (!current.transcoded || current.stationFeed) reportLive(current, 'ok');
   return true;
@@ -5926,6 +6118,22 @@ function renderSettings() {
   sections.append(quarkSettingsPanel(routeVersion));
   const descriptions = { sources: ['影视源', '填写 AppleCMS JSON 接口；搜索时只查询启用的源。', 'api'], subscriptions: ['影视源订阅', '填写 api_site JSON 配置订阅地址，按源标识合并。启用后服务端定期更新，也可立即手动更新。', 'url'], liveSources: ['电视直播源', '填写 M3U / M3U8 频道列表地址；频道及线路由服务端读取，播放时可手动切换。', 'url'], platforms: ['平台入口', '首页展示的视频平台链接，不作为聚合搜索源。', 'url'], parsers: ['解析线路', '填写带 ?url= 等参数的视频解析地址前缀，也支持 {url} 占位符。', 'url'] };
   for (const [kind, [title, description, urlKey]] of Object.entries(descriptions)) {
+    if (kind === 'liveSources' && managedIptv()) {
+      const panel = settingsSection('IPTV 频道管理', '电视直播唯一来源 · 自动同步');
+      panel.append(node('p', draft.liveSources[0].url, 'muted'),
+        node('p', '在 IPTV 频道管理中调整频道和分组。映家会自动更新，服务暂时离线时保留上次同步的列表。', 'muted'));
+      if (tvMode) {
+        const label = node('label', '开机恢复上次直播频道', 'display-option');
+        const resume = node('input'); resume.type = 'checkbox'; resume.checked = iptvResumeEnabled();
+        resume.setAttribute('aria-label', label.textContent);
+        resume.addEventListener('change', () => {
+          try { localStorage.setItem(iptvKeys.resume, resume.checked ? '1' : '0'); }
+          catch { resume.checked = false; notify('本机无法保存开机设置', true); }
+        });
+        label.prepend(resume); panel.append(label, node('p', '仅限本机，启动映家时打开最近观看的频道。', 'muted'));
+      }
+      sections.append(panel); continue;
+    }
     const panel = settingsSection(title, `${draft[kind].length} 项配置 · 按需新增、编辑与排序`);
     const heading = node('div', undefined, 'section-heading'); heading.append(button('＋ 添加', () => { draft[kind].push({ id: `${kind.slice(0, -1)}-${Date.now()}`, name: '', [urlKey]: '', enabled: true, ...(kind === 'platforms' ? { category: '视频' } : {}) }); drawRows(); }, 'button small'));
     panel.append(heading, node('p', description, 'muted'));
@@ -6176,6 +6384,10 @@ function showLogin() {
 async function boot() {
   const auth = await api('/api/auth');
   if (!auth.authenticated) { showLogin(); return; }
+  if (tvMode && !location.hash && iptvResumeEnabled()) {
+    const last = iptvSavedIds(iptvKeys.recent)[0];
+    if (last) history.replaceState(null, '', '#live?id=' + encodeURIComponent(last));
+  }
   $('#login-view').hidden = true; $('#app-view').hidden = false; updateSourceStatus(); await renderRoute();
 }
 
@@ -6369,6 +6581,7 @@ document.addEventListener('visibilitychange', () => {
       if (stamp !== routeVersion) return;
       const previousVersion = resourceVersion;
       const liveChanged = JSON.stringify(config.liveSources) !== JSON.stringify(next.liveSources);
+      const wasManaged = managedIptv();
       const changed = Boolean(config.showAdult) !== Boolean(next.showAdult);
       if (applyConfig(next)) return;
       updateSourceStatus();
@@ -6377,6 +6590,7 @@ document.addEventListener('visibilitychange', () => {
       // only the affected list and keep any playing live stream mounted.
       if (!player && (changed && view !== '#detail' ||
           previousVersion !== resourceVersion && (view === '#home' || view === '#search'))) void renderRoute();
+      else if (liveChanged && view === '#live' && wasManaged !== managedIptv()) void renderRoute();
       else if (liveChanged) reloadLiveList?.();
     }).catch(error => notify(`显示设置未同步：${error.message}`, true));
   }

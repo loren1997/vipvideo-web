@@ -1,3 +1,4 @@
+import { IPTV_PATH, iptvUrl } from './iptv.mjs';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat } from 'node:fs/promises';
@@ -176,7 +177,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
     let extension = 'ts';
     try {
       const data = JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8'));
-      const suffix = new URL(data.url).pathname.match(/\.(m3u8|mp4|m4s|ts|aac|vtt|key)$/i)?.[1]?.toLowerCase();
+      const suffix = proxyPath === IPTV_PATH && data.ref ? data.suffix : new URL(data.url).pathname.match(/\.(m3u8|mp4|m4s|ts|aac|vtt|key)$/i)?.[1]?.toLowerCase();
       extension = data.type === 'hls' ? 'm3u8' : ['mp4', 'mkv', 'webm', 'avi'].includes(data.type) ? data.type : suffix || 'ts';
     } catch { throw failure('媒体清单转发凭证无效'); }
     return `${origin}/api/media/asset.${extension}?token=${token}`;
@@ -706,7 +707,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       if (typeof owner !== 'string' || !owner || owner.length > 256 || typeof isValid !== 'function' || !Number.isFinite(position) || position < 0 || position > 604800 || !speeds.has(speed) || !Object.hasOwn(inputFormats, episode?.type) || typeof episode.url !== 'string' || episode.url.length > 8192 || !/^\/api\/[a-z0-9/_-]{1,120}$/.test(proxyPath)) throw failure('兼容播放参数无效', 400);
       if (episode.colorSpace !== undefined && !colorSpaces.has(episode.colorSpace)) throw failure('兼容播放色彩参数无效', 400);
       if (episode.sourceColorSpace !== undefined && (!colorSpaces.has(episode.sourceColorSpace) || episode.sourceColorSpace === 'browser-default')) throw failure('原文件色彩参数无效', 400);
-      const url = validateUrl(episode.url).href;
+      const url = (live && mediaOverride && proxyPath === IPTV_PATH ? iptvUrl : validateUrl)(episode.url).href;
       if (current && !current.stopped && current.owner !== owner) throw failure('另一台设备正在使用兼容播放，请稍后再试', 409);
       if (bitmapSubtitle !== undefined) {
         if (!validBitmapIndex(bitmapSubtitle)) throw failure('图像字幕轨道无效', 400);
@@ -720,7 +721,7 @@ export function createTranscoder({ media, spawn = nodeSpawn, setPriority = nodeS
       try {
         if (previous) await cleanup(previous);
         assertValid(task); if (!await installed()) throw failure(lastError, 503); assertValid(task);
-        task.playback = selectedMedia.playback({ live: task.live, programRelays: task.live ? episode.programRelays : undefined, lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
+        task.playback = selectedMedia.playback({ live: task.live, lines: [{ episodes: [{ url, type: task.type }] }] }, 0, 0);
         task.dir = await mkdtemp(join(tmpRoot, 'vipvideo-transcode-')); assertValid(task);
         task.input = await bridge(task); assertValid(task);
         let acceleration = 'software';

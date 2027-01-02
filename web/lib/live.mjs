@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { IPTV_URL, iptvRequest, iptvUrl } from './iptv.mjs';
+import { createGuide } from './iptv-guide.mjs';
 import { request as networkRequest, readText, validateUrl } from './network.mjs';
 import { createPlayability } from './playability.mjs';
 
@@ -13,7 +14,13 @@ const HEALTH_LIMIT = 40_000;
 const HEALTH_AGE = 6 * 60 * 60_000;
 const PROBE_INTERVAL = 5000;
 const MANUAL_RETRY_INTERVAL = 15_000;
-const BUILTIN_URL = 'https://raw.githubusercontent.com/loren1997/vipvideo-web/main/web/live-presets.m3u';
+const isManager = source => Boolean(IPTV_URL && source?.id === 'iptv-manager' && source.url === IPTV_URL);
+function enabledSources(config) {
+  const sources = config.liveSources || [];
+  const manager = sources.find(source => source.id === 'iptv-manager');
+  if (manager) return manager.enabled !== false && isManager(manager) ? [manager] : [];
+  return sources.filter(source => source.enabled !== false);
+}
 const adultChannel = /成人|情色|伦理|三级|限制级|\badult\b|\bxxx\b/i;
 const stableId = value => createHash('sha256').update(value).digest('hex').slice(0, 24);
 // Only exact main-channel names may join different providers' TVG identifiers.
@@ -76,11 +83,7 @@ function lineCost(stream) {
 // Derive feed type from the canonical channel and actual line, never a
 // subscription flag, a query parameter or an index in a merged playlist.
 function feedType(channel, stream) {
-  if (channel.name !== '湖南卫视' || (stream.channelName ?? channel.name) !== channel.name) return;
-  if (isHunanProgramUrl(stream.url)) {
-    if (!stream.playbackUrl || stream.playbackUrl === stream.url) return 'programFeed';
-    return;
-  }
+  if (stream.source === 'iptv-manager' || channel.name !== '湖南卫视' || (stream.channelName ?? channel.name) !== channel.name) return;
   const matches = value => {
     const url = validateUrl(value);
     return (url.hostname === 'mgtv.com' || url.hostname.endsWith('.mgtv.com')) && url.pathname.includes('HNWSZGST');
@@ -90,7 +93,7 @@ function feedType(channel, stream) {
   } catch { return; }
 }
 
-const feedRank = stream => stream.programFeed ? 2 : stream.stationFeed ? 1 : 0;
+const feedRank = stream => stream.stationFeed ? 1 : 0;
 const feedFirst = (a, b) => feedRank(b) - feedRank(a);
 const healthyFeedRank = stream => stream.penalized || stream.metrics?.unstable ? 0 : feedRank(stream);
 
@@ -100,6 +103,46 @@ function fairChannels(channels) {
   const ordered = [], groups = [...buckets.values()];
   for (let row = 0; row < Math.max(0, ...groups.map(group => group.length)); row++) for (const group of groups) if (group[row]) ordered.push(group[row]);
   return ordered;
+}
+
+function channelUrl(source, value) {
+  if (!isManager(source)) return validateUrl(value);
+  const url = iptvUrl(value);
+  if (/^\/(?:assets|logo-cache|logo-pack)\//.test(url.pathname) || /\.(?:flv|mp4)$/i.test(url.pathname))
+    throw failure('非直播线路');
+  return url;
+}
+function logoUrl(source, value) {
+  if (!value || typeof value !== 'string' || value.length > 2048) return '';
+  try {
+    const url = isManager(source) ? iptvUrl(value) : validateUrl(value);
+    if (isManager(source) && url.origin === new URL(IPTV_URL).origin &&
+      !/^\/(?:logo-cache|logo-pack)\//.test(url.pathname)) return '';
+    return url.href;
+  } catch { return ''; }
+}
+function guideKey(id) {
+  return typeof id === 'string' && id.length <= 200 && !/[\u0000-\u001f]/.test(id) ? id : '';
+}
+
+// The manager rotates sports events daily. Keep existing station numbers even
+// when rows move; recycle numbers of departed events instead of growing forever.
+function numberChannels(rows, previous = []) {
+  const active = new Set(rows.map(row => row.id)), allocated = new Map(), used = new Set();
+  for (const { id, number } of previous) {
+    if (!active.has(id) || allocated.has(id) || !Number.isInteger(number) ||
+      number < 1 || number > PLAYLIST_LIMIT || used.has(number)) continue;
+    allocated.set(id, number);
+    used.add(number);
+  }
+  let next = 1;
+  for (const row of rows) {
+    if (!allocated.has(row.id)) {
+      while (used.has(next)) next++;
+      allocated.set(row.id, next++);
+    }
+    row.number = allocated.get(row.id);
+  }
 }
 
 function safeCachedChannels(rows, source) {
@@ -113,14 +156,15 @@ function safeCachedChannels(rows, source) {
     const stream = row.streams[0];
     if (!stream || stream.source !== source.id || typeof stream.url !== 'string' || stream.url.length > 8192) continue;
     try {
-      const url = validateUrl(stream.url);
-      let logo = '';
-      try { if (typeof row.logo === 'string' && row.logo.length <= 2048 && row.logo) logo = validateUrl(row.logo).href; } catch { /* 不安全的标志不影响有效频道。 */ }
+      const url = channelUrl(source, stream.url);
+      const logo = logoUrl(source, row.logo);
       const station = satellite(row.name);
       channels.push({ id: station?.id || row.id, name: station?.name || row.name, group: row.group, logo,
+        ...(isManager(source) ? { guideId: guideKey(row.guideId), number: row.number } : {}),
         streams: [{ url: url.href, type: /\.mp4$/i.test(url.pathname) ? 'mp4' : 'hls', name: source.name, source: source.id }] });
     } catch { /* 持久化列表必须重新经过公网链接校验，不能作为任意 URL 代理。 */ }
   }
+  if (isManager(source)) numberChannels(channels, channels);
   return channels;
 }
 
@@ -141,7 +185,7 @@ export function parsePlaylist(body, source) {
     const { attributes, name } = info; info = undefined;
     if (!name || name.length > 200 || adultChannel.test(`${name} ${attributes['group-title'] || ''}`)) continue;
     try {
-      const url = validateUrl(new URL(line, source.url).href);
+      const url = channelUrl(source, new URL(line, source.url).href);
       const tvg = (attributes['tvg-id'] || '').replace(/@[^@]+$/, '');
       const cleanName = name.replace(/\s*(?:\((?:\d+p|\d+i|HD|SD)\)|\[(?:Geo-blocked|Not 24\/7)\])\s*$/gi, '').trim();
       if (!cleanName) continue;
@@ -149,29 +193,14 @@ export function parsePlaylist(body, source) {
       const cctv = /^CCTV[\s_-]*(\d{1,2})(\+|plus)?(?:[\s_-]*(?:综合|财经|综艺|中文国际|体育(?:赛事)?|电影|国防军事|军事|电视剧|纪录|科教|戏曲|社会与法|新闻|少儿|音乐|奥林匹克|农业农村|农业|高清|HD|FHD|UHD))*$/i.exec(cleanName);
       const identity = cctv && Number(cctv[1]) >= 1 && Number(cctv[1]) <= 17 ? `CCTV${Number(cctv[1])}${cctv[2] ? 'Plus' : ''}.cn` : tvg && !/^\d+$/.test(tvg) ? tvg : `${normalize(cleanName)}:${normalize(group)}`;
       const station = satellite(cleanName);
-      const id = station?.id || stableId(identity);
-      let logo = '';
-      try { if (attributes['tvg-logo']) logo = validateUrl(attributes['tvg-logo']).href; } catch { /* 无效标志不影响频道。 */ }
-      channels.push({ id, name: station?.name || cleanName, group, logo, streams: [{ url: url.href, type: /\.mp4$/i.test(url.pathname) ? 'mp4' : 'hls', name: source.name, source: source.id }] });
-      if (channels.length >= 2000) break;
-    } catch { /* 不支持 UDP/RTSP、内网和带认证信息的地址。 */ }
+      // Separate matches with the same XMLTV ID but distinct language/commentary tracks.
+      const id = station?.id || stableId(isManager(source) && !cctv ? JSON.stringify([normalize(cleanName), tvg]) : identity);
+      const logo = logoUrl(source, attributes['tvg-logo']);
+      channels.push({ id, ...(isManager(source) ? { guideId: guideKey(attributes['tvg-id']) } : {}), name: station?.name || cleanName, group, logo, streams: [{ url: url.href, type: /\.mp4$/i.test(url.pathname) ? 'mp4' : 'hls', name: source.name, source: source.id }] });
+      if (channels.length >= (isManager(source) ? PLAYLIST_LIMIT : 2000)) break;
+    } catch { /* 跳过不支持的协议及订阅授权范围外的地址。 */ }
   }
   return channels;
-}
-
-// Only the packaged file defines program URLs, including each port and query.
-// Remote updates and persisted playlists never expand this list.
-const bundled = (() => {
-  try {
-    const text = readFileSync(new URL('../live-presets.m3u', import.meta.url), 'utf8');
-    const rows = parsePlaylist(text, { id: 'live-presets', name: '', url: BUILTIN_URL });
-    const urls = rows.filter(channel => channel.name === '湖南卫视').map(channel => channel.streams[0].url);
-    return { text, urls };
-  } catch (error) { return { error, urls: [] }; }
-})();
-export const HUNAN_PROGRAM_URLS = Object.freeze(bundled.urls);
-export function isHunanProgramUrl(url) {
-  return HUNAN_PROGRAM_URLS.includes(url instanceof URL ? url.href : url);
 }
 
 // Catalogs retain the original line order. Playback resolves the opaque line ID
@@ -193,7 +222,9 @@ export function liveCatalog(result) {
 
 export function createLive({ store, request = networkRequest, now = Date.now, logger = console,
   backgroundMode = process.env.BACKGROUND_MODE,
-  playability = createPlayability({ request, now }) } = {}) {
+  playability = createPlayability({ request, now }), managedRequest = iptvRequest,
+  managedPlayability = createPlayability({ request: managedRequest, validate: iptvUrl, now }) } = {}) {
+  const guide = createGuide({ url: IPTV_URL + 'playback.xml', request: managedRequest, now, logger });
   const lowBackground = backgroundMode === 'low';
   const probeInterval = lowBackground ? 60_000 : PROBE_INTERVAL;
   let cache, probeJob, timer, started = false, stopping = false;
@@ -202,7 +233,6 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
   let health = { sources: {}, streams: {}, cursor: 0, lastProbe: 0 };
   const playlists = new Map();
   const targeted = new Map(), retries = new Map(), penalties = new Map();
-  const localSeeds = new Map();
   let latestSources = new Map(), playlistsChanged = false;
   try {
     const text = store?.meta('live-health');
@@ -211,10 +241,12 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       const saved = JSON.parse(text); health = { ...health, ...saved };
       health.cursor = Number.isSafeInteger(saved.cursor) && saved.cursor >= 0 ? saved.cursor : 0;
       health.lastProbe = Number.isFinite(saved.lastProbe) && saved.lastProbe >= 0 && saved.lastProbe <= now() ? saved.lastProbe : 0;
+      const fromManager = store?.config?.().liveSources?.some(isManager);
       health.streams = Object.fromEntries(Object.entries(saved.streams || {}).slice(0, HEALTH_LIMIT).flatMap(([url, record]) => {
         try {
           if (url.length > 8192 || !['ok', 'error'].includes(record?.status) || !Number.isFinite(record.checkedAt) || record.checkedAt < 0 || record.checkedAt > now()) return [];
-          validateUrl(url);
+          if (fromManager) iptvUrl(url);
+          else validateUrl(url);
           const evidence = trustedEvidence(record);
           // Pre-upgrade probes pinned a single variant, which can expire or
           // overload the player even while the original master is healthy.
@@ -236,9 +268,9 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         if (!remaining) { playlistsChanged = true; continue; }
         if (!record || typeof record.url !== 'string' || record.url.length > 8192 || !Number.isFinite(record.checkedAt) ||
           record.checkedAt > now() || now() - record.checkedAt > PLAYLIST_AGE) { playlistsChanged = true; continue; }
-        try { validateUrl(record.url); } catch { playlistsChanged = true; continue; }
+        try { if (!isManager({ id, url: record.url })) validateUrl(record.url); } catch { playlistsChanged = true; continue; }
         const rows = Array.isArray(record.channels) ? record.channels.slice(0, remaining) : [];
-        const channels = safeCachedChannels(rows, { id, name: '' });
+        const channels = safeCachedChannels(rows, { id, name: '', url: record.url });
         if (channels.length) playlists.set(id, { url: record.url, checkedAt: record.checkedAt, channels });
         remaining -= channels.length;
         if (!channels.length || channels.length !== record.channels?.length) playlistsChanged = true;
@@ -270,7 +302,6 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         playlists.delete(id); playlistsChanged = true; cache = undefined;
       }
     }
-    for (const [id, record] of localSeeds) if (latestSources.get(id)?.url !== record.url) localSeeds.delete(id);
     if (playlistsChanged) persistPlaylists();
   }
   function currentSource(source) {
@@ -286,6 +317,11 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       for (const channel of result.channels) {
         if (!channels.has(channel.id)) channels.set(channel.id, { ...channel, streams: [] });
         const target = channels.get(channel.id);
+        if (channel.streams[0]?.source === 'iptv-manager') {
+          target.groups ??= [];
+          for (const group of channel.groups || [channel.group]) if (!target.groups.includes(group)) target.groups.push(group);
+          if (!target.guideId && channel.guideId) target.guideId = channel.guideId;
+        }
         for (const stream of channel.streams) {
           if (target.streams.some(existing => existing.url === stream.url)) continue;
           // A station may have both a regular feed and a separately labelled event feed.
@@ -306,12 +342,18 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
   }
   const view = result => {
     const copy = structuredClone(result);
+    const managed = isManager(latestSources.get('iptv-manager')), time = now();
     for (const channel of copy.channels) {
+      if (managed) {
+        Object.assign(channel, guide.current(channel.guideId, time));
+        delete channel.guideId;
+      }
       channel.category = channelCategory(channel);
       for (const stream of channel.streams) {
         const record = health.streams[stream.url];
         stream.status = record && record.checkedAt <= now() && now() - record.checkedAt < HEALTH_AGE ? record.status : 'unknown';
         if (stream.status === 'ok') Object.assign(stream, trustedEvidence(record));
+        if (managed) delete stream.playbackUrl;
         if (stream.playbackUrl && stream.url !== stream.playbackUrl && !feedType(channel, stream)) {
           delete stream.stationFeed;
           delete stream.programFeed;
@@ -323,14 +365,14 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       candidates.sort(({ stream: a }, { stream: b }) => {
         const rank = healthyFeedRank(b) - healthyFeedRank(a);
         const height = (b.quality?.height || 0) - (a.quality?.height || 0);
-        return rank || (a.programFeed && healthyFeedRank(a) ? height : 0) || score(a) - score(b)
+        return rank || score(a) - score(b)
           || height || (b.quality?.width || 0) - (a.quality?.width || 0) || (b.quality?.bandwidth || 0) - (a.quality?.bandwidth || 0);
       });
       if (candidates.length) channel.preferredLine = candidates[0].line;
     }
     const urls = [...new Set(copy.channels.flatMap(channel => channel.streams.map(stream => stream.url)))];
-    Object.assign(copy, { backgroundMode: lowBackground ? 'low' : 'normal', probeIntervalMs: probeInterval, probeBudget: lowBackground ? 5 : 20, probing: !!probeJob || !!targeted.size || !!cache?.promise, checkedStreams: urls.filter(url => health.streams[url]?.checkedAt <= now() && now() - health.streams[url].checkedAt < HEALTH_AGE).length, totalStreams: urls.length, lastProbe: health.lastProbe });
-    copy.channels.sort((a, b) => Number(b.streams.some(stream => stream.status === 'ok')) - Number(a.streams.some(stream => stream.status === 'ok')));
+    Object.assign(copy, { backgroundMode: lowBackground ? 'low' : 'normal', probeIntervalMs: probeInterval, probeBudget: lowBackground ? 5 : 20, probing: (managed && guide.loading) || !!probeJob || !!targeted.size || !!cache?.promise, checkedStreams: urls.filter(url => health.streams[url]?.checkedAt <= now() && now() - health.streams[url].checkedAt < HEALTH_AGE).length, totalStreams: urls.length, lastProbe: health.lastProbe });
+    if (!managed) copy.channels.sort((a, b) => Number(b.streams.some(stream => stream.status === 'ok')) - Number(a.streams.some(stream => stream.status === 'ok')));
     copy.channels = copy.channels.slice(0, PLAYLIST_LIMIT);
     return copy;
   };
@@ -341,10 +383,12 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       if (stopping) throw failure('直播源刷新已停止');
       return await Promise.race([
         (async () => {
-          response = await request(source.url, { timeout: 8000 });
+          const fetch = isManager(source) ? managedRequest : request;
+          response = await fetch(source.url, { timeout: 8000 });
           if (expired) { response.destroy(); throw failure('直播源请求超时'); }
           if (response.statusCode !== 200) throw failure(`直播源返回 HTTP ${response.statusCode}`);
-          return parsePlaylist(await readText(response, 2 * 1024 * 1024), { ...source, url: response.finalUrl || source.url });
+          const origin = isManager(source) ? source : { ...source, url: response.finalUrl || source.url };
+          return parsePlaylist(await readText(response, 2 * 1024 * 1024), origin);
         })(),
         new Promise((_, reject) => { timer = setTimeout(() => { expired = true; response?.destroy(); reject(failure('直播源请求超时')); }, 8000); }),
       ]);
@@ -358,7 +402,8 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
     try {
       if (!valid() || health.streams[url] !== before) return;
       const began = now();
-      const result = await playability.check({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' },
+      const checker = isManager(latestSources.get('iptv-manager')) ? managedPlayability : playability;
+      const result = await checker.check({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' },
         { live: true, retryFailed, refresh });
       if (!valid() || health.streams[url] !== before) return;
       const playable = result.playable && result.live !== false, latencyMs = Math.max(0, now() - began);
@@ -409,15 +454,9 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       });
     },
     async list(config, { refresh = false } = {}) {
-      const sources = (config.liveSources || []).filter(source => source.enabled !== false);
+      const sources = enabledSources(config);
       prunePlaylists(sources);
-      for (const source of sources) if (source.id === 'live-presets' && source.url === BUILTIN_URL && !localSeeds.has(source.id)) {
-        try {
-          if (bundled.error) throw bundled.error;
-          const channels = parsePlaylist(bundled.text, source);
-          if (currentSource(source)) localSeeds.set(source.id, { url: source.url, checkedAt: now(), channels, local: true });
-        } catch (error) { logger.error('内置直播列表无法读取', error); }
-      }
+      if (!stopping && isManager(sources[0])) guide.refresh();
       const signature = JSON.stringify(sources);
       if (cache?.signature === signature && cache.result && !refresh) {
         if (cache.expires <= now() && !cache.promise) service.list(config, { refresh: true }).catch(error => logger.error('直播列表后台更新失败', error));
@@ -427,11 +466,11 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       if (cache?.signature === signature && cache.promise) return view(await cache.promise);
       const previousResult = cache?.signature === signature ? cache.result : undefined;
       const saved = merge(sources.map(source => {
-        const seed = localSeeds.get(source.id), record = playlists.get(source.id) || seed, state = health.sources[source.id];
+        const record = playlists.get(source.id), state = health.sources[source.id];
         if (record?.url !== source.url) return { channels: [] };
         const stale = state?.url === source.url && state.status === 'error';
         const fallback = stale ? { stale: true, cachedAt: record.checkedAt } : {};
-        return { channels: merge([{ channels: safeCachedChannels(record.channels, source) }, { channels: safeCachedChannels(seed?.channels || [], source) }]).channels.map(channel => ({ ...channel, streams: channel.streams.map(stream => ({ ...stream, ...fallback })) })), ...(stale ? { error: { source: source.id, name: source.name, error: state.error, ...fallback } } : {}) };
+        return { channels: safeCachedChannels(record.channels, source).map(channel => ({ ...channel, streams: channel.streams.map(stream => ({ ...stream, ...fallback })) })), ...(stale ? { error: { source: source.id, name: source.name, error: state.error, ...fallback } } : {}) };
       }));
       const entry = { signature, expires: now() + 10 * 60_000 };
       if (previousResult || saved.channels.length) entry.result = previousResult || saved;
@@ -445,25 +484,24 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
             const began = now();
             try {
               if (!currentSource(source)) continue;
-              const channels = merge([{ channels: await load(source) }, { channels: localSeeds.get(source.id)?.channels || [] }]).channels;
+              const channels = await load(source);
               if (!currentSource(source)) continue;
-              if (!channels.length) throw failure('直播列表没有可播放的公网 HTTP 频道');
+              if (!channels.length) throw failure('直播列表没有可用的 HTTP 频道');
+              if (isManager(source)) numberChannels(channels, playlists.get(source.id)?.channels);
               results[index] = { channels };
               health.sources[source.id] = { url: source.url, status: 'ok', checkedAt: now(), latencyMs: Math.max(0, now() - began), error: '' };
               if (currentSource(source)) {
-                const saved = safeCachedChannels(channels.flatMap(channel => channel.streams.map(stream => ({
-                  ...channel, name: stream.channelName ?? channel.name, group: stream.group ?? channel.group, streams: [stream],
-                }))), source);
+                const saved = safeCachedChannels(channels, source);
                 if (saved.length) { playlists.set(source.id, { url: source.url, checkedAt: now(), channels: saved }); playlistsChanged = true; }
               }
             }
             catch (error) {
               if (!currentSource(source)) continue;
-              const saved = playlists.get(source.id) || localSeeds.get(source.id);
+              const saved = playlists.get(source.id);
               const stale = currentSource(source) && saved?.url === source.url && saved.checkedAt <= now() && now() - saved.checkedAt <= PLAYLIST_AGE;
-              const message = error.message + (stale ? saved.local ? '；使用内置频道列表' : '；使用最近可用列表' : '');
+              const message = error.message + (stale ? '；使用最近可用列表' : '');
               const fallback = stale ? { stale: true, cachedAt: saved.checkedAt } : {};
-              results[index] = { channels: stale ? merge([{ channels: safeCachedChannels(saved.channels, source) }, { channels: safeCachedChannels(localSeeds.get(source.id)?.channels || [], source) }]).channels.map(channel => ({ ...channel,
+              results[index] = { channels: stale ? safeCachedChannels(saved.channels, source).map(channel => ({ ...channel,
                 streams: channel.streams.map(stream => ({ ...stream, ...fallback })) })) : [],
                 error: { source: source.id, name: source.name, error: message, ...fallback } };
               health.sources[source.id] = { url: source.url, status: 'error', checkedAt: now(), latencyMs: Math.max(0, now() - began), error: message, ...fallback };
@@ -489,7 +527,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       }
       if (probeJob) return probeJob;
       probeJob = (async () => {
-        const signature = JSON.stringify((config.liveSources || []).filter(source => source.enabled !== false));
+        const signature = JSON.stringify(enabledSources(config));
         const previous = cache?.signature === signature ? cache.result : undefined;
         let visible = await service.list(config);
         // A manual refresh on an empty verified list can retry a cached outage.
@@ -501,7 +539,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
         }
         const result = cache?.signature === signature && cache.result ? cache.result : visible;
         const channels = fairChannels(result.channels), urls = [...new Set(channels.flatMap(channel => channel.streams.map(stream => stream.url)))];
-        const unchanged = () => !stopping && (!store?.config || signature === JSON.stringify((store.config().liveSources || []).filter(source => source.enabled !== false)));
+        const unchanged = () => !stopping && (!store?.config || signature === JSON.stringify(enabledSources(store.config())));
         const sample = [], selected = new Set(), pools = { normal: [], rescue: [], upgrade: [], retry: [] };
         for (let walked = 0; walked < channels.length; walked++) {
           const index = (health.cursor + walked) % channels.length, channel = channels[index];
@@ -555,7 +593,8 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       if (penalties.size > 256) penalties.delete(penalties.keys().next().value);
     },
     report(url, status) {
-      playability.report?.({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' }, status === 'ok', { live: true });
+      const checker = isManager(latestSources.get('iptv-manager')) ? managedPlayability : playability;
+      checker.report?.({ url, type: /\.mp4$/i.test(new URL(url).pathname) ? 'mp4' : 'hls' }, status === 'ok', { live: true });
       health.streams[url] = { status, checkedAt: now(), ...(status === 'ok' ? trustedEvidence(health.streams[url]) : {}) };
       health.streams = Object.fromEntries(Object.entries(health.streams).sort((a, b) => b[1].checkedAt - a[1].checkedAt).slice(0, HEALTH_LIMIT));
       persist();
@@ -565,7 +604,7 @@ export function createLive({ store, request = networkRequest, now = Date.now, lo
       started = true; stopping = false;
       schedule(0);
     },
-    async stop() { started = false; stopping = true; clearTimeout(timer); await Promise.allSettled([probeJob, cache?.promise, ...targeted.values()].filter(Boolean)); },
+    async stop() { started = false; stopping = true; clearTimeout(timer); await Promise.allSettled([guide.stop(), probeJob, cache?.promise, ...targeted.values()].filter(Boolean)); },
   };
   return service;
 }

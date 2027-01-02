@@ -217,6 +217,7 @@ const directory = await mkdtemp(join(tmpdir(), 'vipvideo-browser-'));
 const output = resolve('test-results');
 await mkdir(output, { recursive: true });
 const defaults = JSON.parse(readFileSync(fileURLToPath(new URL('../defaults.json', import.meta.url)), 'utf8'));
+const fixtureLiveSources = [{ id: 'fixture-live', name: '测试直播源', url: 'https://fixtures.example/live.m3u', enabled: true }];
 const app = createApp({ password: 'browser-test-password', dataDir: directory, catalog, initialConfig: { ...defaults, sources: [], parsers: [], subscriptions: [], liveSources: [], showAdult: false } });
 const failedConfigReads = [];
 await new Promise(ok => app.server.listen(0, '127.0.0.1', ok));
@@ -597,7 +598,7 @@ try {
     const reads = [], probes = [], plays = [];
     let isolated, release, mode = 'normal';
     try {
-      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig({ ...savedConfig, liveSources: defaults.liveSources });
+      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig({ ...savedConfig, liveSources: fixtureLiveSources });
       isolated = await context({ width: 1280, height: 720 }, true, false, '#home', 'VIPVideoWebTV');
       const p = isolated.page;
       await p.clock.install();
@@ -674,13 +675,123 @@ try {
       if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig(savedConfig);
     }
   }
+  async function verifyManagedIptv() {
+    const firstError = errors.length;
+    const liveSources = [{ id: 'iptv-manager', name: 'IPTV 频道管理', enabled: true }];
+    const labels = ['湖南卫视', '甘肃卫视', '第三台', '特别长的频道名称，用于检查窄屏上显示分组与频道列表的宽度'];
+    const directory = Array.from({ length: 1058 }, (_, i) => {
+      const group = i < 2 ? '卫视' : '地区 ' + (i % 65);
+      return {
+        id: 'iptv-' + i, number: i + 1, name: labels[i] || '样例频道 ' + (i + 1), group,
+        groups: i === 1 ? [group, '地区 2'] : [group], logo: '/api/live/logo?id=' + i,
+        now: '正在播放样例 ' + i, next: '下一节目样例 ' + i,
+        streams: [{ id: 'managed-' + i, status: i === 2 ? 'unknown' : 'ok', type: 'mp4', name: '管理线路' }]
+      };
+    });
+    for (const width of [960, 1280, 1920]) {
+      const viewport = { width, height: width * 9 / 16 };
+      const { page: p, value } = await context(viewport, true, false, '#search', 'VIPVideoWebTV');
+      const key = name => p.keyboard.press(name);
+      const back = async () => assert.equal(await p.evaluate(() => window.__vipTvBack()), true);
+      const list = p.locator('.iptv-live .channel-list'), cards = list.locator('.channel-card');
+      const card = i => list.locator('[data-channel="iptv-' + i + '"]');
+      const groups = p.locator('.iptv-groups button');
+      const guide = p.locator('.iptv-guide');
+      const focus = item => until(() => item.evaluate(el => document.activeElement === el), 'IPTV 焦点 ' + item);
+      const plays = [], reportStart = liveReports.length;
+      const tuned = i => p.waitForFunction(index => {
+        const video = document.querySelector('.live-frame video');
+        return video && !video.paused && video.videoWidth > 0 && video.currentTime > 0 &&
+          new URL(video.currentSrc).searchParams.get('token') === 'managed-' + index;
+      }, i);
+      try {
+        await p.route('**/api/config', route => route.fulfill({ json: { ...app.store.config(), liveSources } }));
+        await p.route('**/api/live?*', route => route.fulfill({ json: {
+          channels: directory, failedSources: [], checkedStreams: directory.length - 1, totalStreams: directory.length
+        } }));
+        await p.route('**/api/live/logo?*', route => route.fulfill({ contentType: 'image/svg+xml',
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="72" height="48"><rect width="72" height="48"/></svg>' }));
+        await p.route('**/api/live/playback?*', route => {
+          const params = new URL(route.request().url()).searchParams;
+          plays.push(params.get('id'));
+          return route.fulfill({ json: { type: 'mp4', managed: true, proxyUrl: '/api/live/media?token=' + params.get('streamId') } });
+        });
+        await p.route('**/api/live/media?*', route => route.fulfill({ contentType: 'video/mp4', body: videoMedia }));
+        if (width === 960) await p.addInitScript(() => { delete Object.hasOwn; });
+        await p.reload();
+        if (width === 960) await p.locator('script[src^="/app-legacy.js"]').waitFor({ state: 'attached' });
+        await p.locator('nav a[href="#live"]').focus(); await key('Enter'); await focus(card(0));
+        assert.deepEqual((await groups.allTextContents()).slice(0, 4), ['全部', '收藏', '最近', '卫视']);
+        assert.equal(await groups.count(), 69, '按管理端 66 个组去重并保留收藏与最近');
+        assert.equal(await cards.count(), directory.length);
+        assert.equal(await cards.nth(2).getAttribute('data-channel'), 'iptv-2', '待检测频道不排到末尾');
+        assert.equal(Number(await card(2).locator('.live-number').textContent()), 3);
+        assert.match(await guide.textContent(), /正在播放样例 0.*下一节目样例 0/);
+        const layout = await list.evaluate(el => {
+          const bounds = node => node.getBoundingClientRect();
+          const left = bounds(document.querySelector('.iptv-groups')), box = bounds(el);
+          const right = bounds(document.querySelector('.iptv-guide'));
+          const visible = [...el.children].slice(0, 16).map(bounds).filter(r =>
+            r.height > 0 && r.top >= Math.max(0, box.top) - 1 && r.bottom <= Math.min(innerHeight, box.bottom) + 1);
+          return { count: visible.length, aligned: left.right <= box.left + 1 && box.right <= right.left + 1,
+            fits: right.bottom <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth + 1 };
+        });
+        assert.ok(layout.aligned && layout.fits && layout.count >= 7, width + ' IPTV 三栏布局 ' + JSON.stringify(layout));
+        await p.screenshot({ path: join(output, 'iptv-live-' + width + '.png') });
+        await key('ArrowDown'); await focus(card(1));
+        assert.match(await guide.textContent(), /正在播放样例 1.*下一节目样例 1/);
+        await p.keyboard.down('Enter');
+        try { await list.locator('.channel-card.favorite[data-channel="iptv-1"]').waitFor(); }
+        finally { await p.keyboard.up('Enter'); }
+        await key('ArrowLeft'); await focus(groups.first()); await key('ArrowDown'); await key('Enter');
+        await focus(card(1)); assert.equal(await cards.count(), 1);
+        assert.equal(Number(await card(1).locator('.live-number').textContent()), 2, '收藏后保留原台号');
+        assert.deepEqual(plays, [], '上下浏览与长按收藏均不起播');
+        await key('ArrowLeft'); await key('ArrowUp'); await key('ArrowRight'); await focus(card(0));
+        await key('ArrowRight'); await tuned(0); await key('ArrowLeft'); await focus(card(0));
+        await key('ArrowDown'); await key('ArrowRight'); await tuned(1);
+        assert.deepEqual(plays, ['iptv-0', 'iptv-1'], '预览时可直接切到新焦点频道');
+        assert.equal(await p.evaluate(() => document.fullscreenElement === null), true);
+        await back(); await focus(card(1)); await key('Enter');
+        await p.waitForFunction(() => document.fullscreenElement?.matches('.live-frame'));
+        await key('Enter');
+        const menu = p.locator('.live-menu[data-kind="channels"] .live-menu-list');
+        await menu.locator('button:focus').waitFor();
+        assert.ok(await menu.locator('button').count() <= 17, '千台列表的全屏菜单只渲染可视窗口');
+        for (let i = 0; i < 23; i++) await key('ArrowDown');
+        assert.match(await menu.locator('button:focus').textContent(), /样例频道 25\b/);
+        await menu.locator('button:focus').dispatchEvent('keydown', { key: 'ArrowDown', repeat: true, bubbles: true, cancelable: true });
+        assert.match(await menu.locator('button:focus').textContent(), /样例频道 31\b/, '长按方向键加速翻页');
+        await back(); await key('ArrowLeft');
+        await p.locator('.live-menu[data-kind="categories"] button:focus').waitFor();
+        await back();
+        for (const digit of '1058') await key(digit);
+        await key('Enter'); await tuned(1057);
+        await until(() => liveReports.slice(reportStart).some(report => report.id === 'iptv-1057' && report.status === 'ok'), '成功解码后记入最近');
+        await back(); await focus(card(1057));
+        await key('ArrowLeft'); await key('ArrowDown'); await key('ArrowDown'); await key('Enter');
+        await focus(card(1057)); assert.ok(await cards.count() < directory.length, '最近仅显示播放过的频道');
+        await p.locator('nav a[href="#settings"]').focus(); await key('Enter');
+        const section = await openSettingsSection(p, 'IPTV 频道管理');
+        assert.equal(await section.getByRole('button', { name: '＋ 添加' }).count(), 0, '管理模式没有额外加源入口');
+        const resume = p.getByLabel('开机恢复上次直播频道', { exact: true });
+        assert.equal(await resume.isChecked(), false);
+        await resume.check();
+        await p.evaluate(() => history.replaceState(null, '', '/')); await p.reload();
+        await tuned(1057);
+        await list.locator('.channel-card.favorite[data-channel="iptv-1"]').waitFor({ state: 'attached' });
+        console.log('PASS ' + width + ' IPTV 分组与台号、节目单、长按收藏、跨台预览、千台菜单、数字选台、返回焦点、最近与开机恢复');
+      } finally { await value.close(); }
+    }
+    assert.deepEqual(errors.slice(firstError), []);
+  }
   async function verifyTvLounge() {
     const savedConfig = app.store.config(), firstError = errors.length;
     const tvOutput = resolve(process.env.TV_TEST_OUTPUT || '.test-output');
     await mkdir(tvOutput, { recursive: true });
     const films = [movie, moviePage2, ...facetFilms];
     const names = ['安徽卫视', '东方卫视', '河北卫视', '北京卫视', '浙江卫视', '湖南卫视', '甘肃卫视', '江苏卫视'];
-    app.store.setConfig({ ...savedConfig, liveSources: defaults.liveSources,
+    app.store.setConfig({ ...savedConfig, liveSources: fixtureLiveSources,
       sources: [{ id: 'first', name: '第一源', api: 'https://api.example.com/first', enabled: true }] });
     try {
       for (const width of [960, 1280, 1920]) {
@@ -783,7 +894,7 @@ try {
     const saved = channels.splice(0, channels.length, ...testChannels);
     let isolated;
     try {
-      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig({ ...savedConfig, liveSources: defaults.liveSources });
+      if (!savedConfig.liveSources?.some(item => item.enabled !== false)) app.store.setConfig({ ...savedConfig, liveSources: fixtureLiveSources });
       for (const viewport of [{ width: 1280, height: 720 }, { width: 1920, height: 1080 }]) {
         isolated = await context(viewport, true, false, '#home', 'VIPVideoWebTV');
         await checkTv(isolated.page, viewport);
@@ -5669,6 +5780,7 @@ try {
   if (process.argv.includes('--tab-memory-only')) await verifyTabMemory();
   else if (process.argv.includes('--library-interactions-only')) await verifyLibraryInteractions();
   else if (process.argv.includes('--live-directory-only')) await verifyLiveDirectory();
+  else if (process.argv.includes('--iptv-only')) await verifyManagedIptv();
   else if (process.argv.includes('--tv-lounge-only')) await verifyTvLounge();
   else if (process.argv.includes('--live-remote-only')) await verifyLiveRemote();
   else if (process.argv.includes('--home-pagination-only')) await verifyHomePagination();
@@ -6685,6 +6797,7 @@ try {
   await verifyLibraryInteractions();
   await verifyBitstreamInitialLevel();
   await verifyLiveDirectory();
+  await verifyManagedIptv();
   await verifyTvLounge();
   await verifyLiveRemote();
   await verifyHomePagination();
@@ -6764,8 +6877,11 @@ try {
   }
   // 显式启用联网验收；固定样例保持可离线重复，不把清单200等同于实际解码。
   if (process.env.VIPVIDEO_REAL_LIVE === '1') {
-    const source = defaults.liveSources.find(item => item.id === 'live-presets');
-    const samples = parsePlaylist(readFileSync(fileURLToPath(new URL('../live-presets.m3u', import.meta.url)), 'utf8'), source).slice(0, 2);
+    const file = process.env.VIPVIDEO_REAL_LIVE_M3U;
+    assert.ok(file, '请用 VIPVIDEO_REAL_LIVE_M3U 指定联网验收用的本地 M3U 文件');
+    const source = fixtureLiveSources[0];
+    const samples = parsePlaylist(readFileSync(file, 'utf8'), source).slice(0, 2);
+    assert.ok(samples.length, '联网验收需要至少一条可用的绝对播放地址');
     for (const sample of samples) for (const stream of sample.streams) stream.status = 'ok';
     const reports = [];
     const liveApp = createApp({ password: 'browser-test-password', dataDir: join(directory, 'real-live'),
@@ -6779,7 +6895,7 @@ try {
     livePage.setDefaultTimeout(10000);
     const diagnostics = [];
     livePage.on('pageerror', error => diagnostics.push(error.message));
-    livePage.on('requestfailed', request => { if (diagnostics.length < 20) diagnostics.push(`${request.failure()?.errorText}: ${request.url()}`); });
+    livePage.on('requestfailed', request => { if (diagnostics.length < 20) diagnostics.push(request.failure()?.errorText); });
     try {
       await livePage.goto(liveBase);
       await livePage.locator('#password').fill('browser-test-password');

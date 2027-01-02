@@ -374,6 +374,55 @@ html[data-tv="true"] .live-watch .player-host > .player-toolbar .button,html[dat
   min-height:5.8vh; padding:4px .9vw; font-size:var(--tv-text);
 }
 html[data-tv="true"] .live-watch #live-lines .meta { font-size:var(--tv-text); }
+
+/* The management service owns the group list, which can span dozens of rows. */
+html[data-tv="true"] .iptv-live {
+  grid-template-columns:42vw minmax(0,1fr) auto; grid-gap:0 1.1vw;
+}
+html[data-tv="true"] .iptv-hints {
+  grid-column:1; grid-row:1; color:var(--muted); font-size:1.55vw; white-space:nowrap;
+}
+html[data-tv="true"] .iptv-live .live-layout {
+  padding-top:1.7vh; grid-template-columns:11.4vw 29.5vw minmax(0,1fr); grid-gap:1.1vw;
+}
+html[data-tv="true"] .iptv-live .iptv-groups {
+  position:static; height:auto; min-width:0; min-height:0; margin:-4px; padding:4px;
+  grid-column:1; grid-row:1; display:block; overflow:auto; scrollbar-width:none;
+}
+html[data-tv="true"] .iptv-groups::-webkit-scrollbar { display:none; }
+html[data-tv="true"] .iptv-groups .button.small {
+  display:block; width:100%; margin-bottom:.65vh; height:7.7vh; padding:0 .9vw;
+  font-size:1.84vw; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+html[data-tv="true"] .iptv-groups .button.selected { box-shadow:inset 4px 0 var(--accent); }
+html[data-tv="true"] .iptv-live .channel-panel { grid-column:2; }
+html[data-tv="true"] .iptv-live .channel-card { height:8.7vh; }
+html[data-tv="true"] .iptv-live .live-number { font-size:1.68vw; font-variant-numeric:tabular-nums; }
+html[data-tv="true"] .iptv-live .channel-caption strong { font-size:1.89vw; }
+html[data-tv="true"] .iptv-live .channel-caption { padding-right:7.6vw; }
+html[data-tv="true"] .iptv-live .channel-card.favorite strong::before { content:"★ "; color:var(--accent); }
+html[data-tv="true"] .iptv-live .channel-card.favorite:focus strong::before { color:#512b00; }
+html[data-tv="true"] .iptv-live .live-watch { grid-column:3; min-width:0; }
+html[data-tv="true"] .iptv-live .live-preview-hints { margin-top:3vh; }
+html[data-tv="true"] .iptv-live .live-preview-title { font-size:3.35vw; }
+html[data-tv="true"] .iptv-live .iptv-guide {
+  flex:none; margin-top:1.3vh; background:var(--surface); padding:1.6vh 1.2vw; border-radius:.7vw;
+  font-size:var(--tv-text); line-height:1.55;
+}
+html[data-tv="true"] .iptv-guide img {
+  float:right; width:6vw; height:6vh; object-fit:contain; margin:0 0 .4vh 1vw;
+}
+html[data-tv="true"] .iptv-guide strong,html[data-tv="true"] .iptv-guide span {
+  display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+html[data-tv="true"] .iptv-guide strong { font-size:2vw; color:var(--accent); }
+html[data-tv="true"] .iptv-guide span:last-child { color:var(--muted); }
+html[data-tv="true"] .iptv-live .live-menu { width:38vw; }
+html[data-tv="true"] .iptv-live .live-menu-list .button {
+  font-size:1.85vw; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+html[data-tv="true"] .iptv-live .live-menu-list .button.selected::before { content:"在播 · "; }
+html[data-tv="true"] .iptv-live .live-menu[data-kind="categories"] .button.selected::before { content:""; }
 @supports not (width:clamp(1px,2vw,3px)) {
   html[data-tv="true"] .live-watch .player-host > .player-toolbar > *,html[data-tv="true"] .live-watch #live-lines > * { margin:0 10px 0 0; }
 }

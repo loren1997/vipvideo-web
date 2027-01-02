@@ -1,3 +1,4 @@
+import { IPTV_URL } from './iptv.mjs';
 import { createHash } from 'node:crypto';
 import { request as networkRequest, readText, validateUrl } from './network.mjs';
 import { importConfig, validateConfig } from './config.mjs';
@@ -66,6 +67,7 @@ function links(value,hint,name) {
 
 export function createSourceDiscovery({store,maintenance,playability,request=networkRequest,now=Date.now,logger=console,backgroundMode=process.env.BACKGROUND_MODE}={}) {
   if(!store?.config||!store?.setConfig||!store?.meta||!store?.setMeta||!maintenance?.verify||!maintenance?.update||!playability?.check)throw new Error('自动发现需要配置、影视验证和可播放性模块');
+  const allowed = ([kind]) => kind !== 'live' || !IPTV_URL;
   let state={lastDiscovery:0,discoveryCursor:0,liveLifecycleCursor:0,candidates:[],managed:Object.create(null),backoff:Object.create(null),paths:Object.create(null),sourceCursor:Object.create(null)};
   const low=backgroundMode==='low',interval=low?60*60_000:INTERVAL;
   let limits={http:24,verify:20,parallel:2,add:4};
@@ -79,11 +81,11 @@ export function createSourceDiscovery({store,maintenance,playability,request=net
       if(Number.isFinite(data.lastDiscovery)&&data.lastDiscovery>=0)state.lastDiscovery=data.lastDiscovery;
       if(Number.isSafeInteger(data.discoveryCursor)&&data.discoveryCursor>=0)state.discoveryCursor=data.discoveryCursor;
       if(Number.isSafeInteger(data.liveLifecycleCursor)&&data.liveLifecycleCursor>=0)state.liveLifecycleCursor=data.liveLifecycleCursor;
-      if(Array.isArray(data.candidates))state.candidates=data.candidates.slice(0,20).filter(row=>row&&typeof row.name==='string'&&typeof row.status==='string').flatMap(row=>{
+      if(Array.isArray(data.candidates))state.candidates=data.candidates.slice(0,20).filter(row=>row&&(!IPTV_URL||row.kind!=='live')&&typeof row.name==='string'&&typeof row.status==='string').flatMap(row=>{
         try{return[{name:cleanTitle(row.name),url:publicUrl(row.url),kind:['vod','live','provider'].includes(row.kind)?row.kind:'vod',status:row.status.slice(0,30),added:row.added===true,...(row.error?{error:String(row.error).slice(0,300)}:{}),...failureFields(row)}];}catch{return[];}
       });
       if(data.managed&&typeof data.managed==='object'&&!Array.isArray(data.managed))for(const[url,record]of Object.entries(data.managed)){
-        try{if(record&&typeof record.id==='string'&&record.id.length<=200)state.managed[publicUrl(url)]={
+        try{if(record&&(!IPTV_URL||record.kind!=='live')&&typeof record.id==='string'&&record.id.length<=200)state.managed[publicUrl(url)]={
           id:record.id,kind:record.kind==='live'?'live':'vod',blocked:record.blocked===true,...(record.target?{target:publicUrl(record.target)}:{}),
           ...(record.automatic===true&&typeof record.name==='string'&&record.name.length<=200?{automatic:true,name:record.name}:{}),
           hardFailures:Number.isSafeInteger(record.hardFailures)&&record.hardFailures>=0?Math.min(record.hardFailures,1000):0,
@@ -226,7 +228,7 @@ export function createSourceDiscovery({store,maintenance,playability,request=net
     limits=low&&!force?{http:12,verify:6,parallel:1,add:2}:{http:24,verify:20,parallel:2,add:4};
     httpCount=0;
     const baseline=store.config();reconcile(baseline);
-    for(const[kind,rows]of[['vod',baseline.subscriptions||[]],['live',baseline.liveSources||[]]])for(const row of rows){
+    for(const[kind,rows]of[['vod',baseline.subscriptions||[]],['live',baseline.liveSources||[]]].filter(allowed))for(const row of rows){
       try{const url=publicUrl(row.url);state.managed[url]={...state.managed[url],id:row.id,kind,blocked:row.enabled===false};}catch{/* 无效的现有链接不用于恢复。 */}
     }
     for(const result of maintenance.status?.().subscriptions||[])subscriptionResult(result);
@@ -245,7 +247,7 @@ export function createSourceDiscovery({store,maintenance,playability,request=net
         const data=JSON.parse(result.body);
         if(!data||!Array.isArray(data.subscriptions)||!Array.isArray(data.liveSources))throw fail('公开订阅目录格式不正确');
         const received=[];
-        for(const[kind,entries]of[['vod',data.subscriptions],['live',data.liveSources]])for(const row of entries.slice(0,20)){
+        for(const[kind,entries]of[['vod',data.subscriptions],['live',data.liveSources]].filter(allowed))for(const row of entries.slice(0,20)){
           if(!row||typeof row.name!=='string')throw fail('公开订阅目录项目无效');
           received.push({name:cleanTitle(row.name),url:publicUrl(row.url),kind,status:'pending',added:false});
         }
@@ -255,7 +257,7 @@ export function createSourceDiscovery({store,maintenance,playability,request=net
         const data=JSON.parse(result.body);if(!Array.isArray(data))throw fail('公开分支列表无效');
         for(const item of data.slice(0,5)){const parts=repository(item,true);if(parts)forks.push(...links('https://raw.githubusercontent.com/'+parts.join('/')+'/config.json','vod',item.full_name));}
       })),
-      ...[['vod','LibreTV config in:name,description,readme'],['live','IPTV China in:name,description']].map(([kind,query])=>{
+      ...[['vod','LibreTV config in:name,description,readme'],['live','IPTV China in:name,description']].filter(allowed).map(([kind,query])=>{
         const url='https://api.github.com/search/repositories?'+new URLSearchParams({q:query,sort:'updated',order:'desc',per_page:'3'});
         return provider(kind==='vod'?'GitHub 影视配置搜索':'GitHub 电视订阅搜索',url,async result=>{
           const data=JSON.parse(result.body);if(!Array.isArray(data.items))throw fail('公开仓库搜索无效');
@@ -264,7 +266,7 @@ export function createSourceDiscovery({store,maintenance,playability,request=net
           }
         });
       }),
-      ...[['vod','api_site config.json 影视 源'],['live','IPTV m3u 中国 电视 订阅']].map(([kind,query])=>{
+      ...[['vod','api_site config.json 影视 源'],['live','IPTV m3u 中国 电视 订阅']].filter(allowed).map(([kind,query])=>{
         const url='https://www.bing.com/search?'+new URLSearchParams({format:'rss',q:query});
         return provider(kind==='vod'?'公开网页影视搜索':'公开网页电视搜索',url,async result=>{
           for(const item of rssItems(result.body)){try{const direct=links(item.url,kind,item.title);if(direct.length)searched.push(...direct);else if(pages.length<2)pages.push({...item,kind,url:publicUrl(item.url)});}catch{/* 私网和不支持协议不会进入请求队列。 */}}
@@ -289,7 +291,7 @@ export function createSourceDiscovery({store,maintenance,playability,request=net
       subscriptionResult({...result,checkedAt:now()});
     }));
     const retired=Object.entries(state.managed).filter(([,record])=>record.automatic&&record.retiredAt&&!record.blocked&&!record.target).map(([url,record])=>({name:record.name.replace(/^自动发现 · /,''),url,kind:record.kind,status:'pending',added:false,recovering:true}));
-    const unique=new Map(curated.concat(seeds,searched,github,forks,retired).filter(Boolean).map(row=>{
+    const unique=new Map(curated.concat(seeds,searched,github,forks,retired).filter(row=>row&&(!IPTV_URL||row.kind!=='live')).map(row=>{
       const resolved=state.paths[row.url];
       return[resolved?.url||row.url,resolved?{...row,originalUrl:row.url,url:resolved.url}:row];
     }));

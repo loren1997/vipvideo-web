@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createStore } from './lib/store.mjs';
 import { validateConfig, importConfig, validateRecord, validatePlayerPreferences, text, badRequest } from './lib/config.mjs';
 import { createCatalog } from './lib/catalog.mjs';
-import { requestHomeSource } from './lib/network.mjs';
+import { readBuffer, requestHomeSource } from './lib/network.mjs';
+import { IPTV_PATH, IPTV_URL, iptvRequest } from './lib/iptv.mjs';
 import { createMedia } from './lib/media.mjs';
 import { createSourceMaintenance } from './lib/source-maintenance.mjs';
 import { createLive, liveCatalog } from './lib/live.mjs';
@@ -120,13 +121,18 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
   }
   const adService = adMarkers ?? createAdMarkers();
   const discoveryService = discovery ?? createSourceDiscovery({ store, request: homeRequest, maintenance: sourceService, playability: playabilityService, logger });
+  const managedMedia = IPTV_URL && createMedia({ request: iptvRequest, proxyPath: IPTV_PATH, managed: true });
   const liveService = live ?? createLive({ store, request: homeRequest, logger, playability: playabilityService });
   async function liveListing(params, options) {
     const snapshot = store.config();
     const result = await liveService.list(snapshot, options);
-    if (params.get('catalog') !== '1') return result;
+    if (!IPTV_URL && params.get('catalog') !== '1') return result;
     if (JSON.stringify(snapshot.liveSources) !== JSON.stringify(store.config().liveSources)) throw Object.assign(new Error('直播源已修改，请刷新频道列表'), { status: 409 });
-    return liveCatalog(result);
+    const listing = liveCatalog(result);
+    if (IPTV_URL) for (const channel of listing.channels) {
+      if (channel.logo) channel.logo = '/api/live/logo?id=' + encodeURIComponent(channel.id);
+    }
+    return listing;
   }
   function liveLine(channel, line, streamId) {
     if (!channel || !Number.isSafeInteger(line) || line < 0) throw badRequest('请选择有效的频道和线路');
@@ -139,12 +145,8 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
     if (!channel.streams[line]) throw badRequest('请选择有效的频道和线路');
     return channel.streams[line];
   }
-  function liveEpisode(channel, stream) {
-    const url = stream.playbackUrl || stream.url;
-    if (!stream.programFeed) return stream.playbackUrl ? { ...stream, url } : stream;
-    const mirrors = channel.streams.filter(other => other !== stream && other.programFeed && other.status === 'ok')
-      .map(other => other.playbackUrl || other.url);
-    return { ...stream, url, programRelays: [url, ...mirrors] };
+  function liveEpisode(stream) {
+    return stream.playbackUrl ? { ...stream, url: stream.playbackUrl } : stream;
   }
   const ratingService = ratings ?? createRatings({ store });
   const danmakuService = danmaku ?? createDanmaku({ store });
@@ -540,7 +542,8 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           } else if (body?.liveId !== undefined) {
             const result = await liveService.list(snapshot);
             const channel = result.channels.find(item => item.id === text(body.liveId, '频道标识', 200));
-            selected = liveEpisode(channel, liveLine(channel, line, body.streamId));
+            selected = liveEpisode(liveLine(channel, line, body.streamId));
+            if (managedMedia) { mediaOverride = managedMedia; proxyPath = IPTV_PATH; }
             unchanged = () => JSON.stringify(snapshot.liveSources) === JSON.stringify(store.config().liveSources);
             if (position !== 0 || speed !== 1) throw badRequest('直播兼容播放不支持跳转或倍速');
           } else {
@@ -591,6 +594,27 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           await liveService.list(store.config(), { refresh: true });
           return json(res, 200, { ...result, liveSources: liveService.status?.(store.config()) ?? [], discovery: discoveryService.status() });
         }
+        if (managedMedia && path === IPTV_PATH && ['GET', 'HEAD'].includes(method)) {
+          return await managedMedia.serve(req, res, url.searchParams.get('token'));
+        }
+        if (managedMedia && path === '/api/live/logo' && method === 'GET') {
+          const id = url.searchParams.get('id');
+          if (!/^[a-f0-9]{24}$/.test(id || '')) throw badRequest('频道标识无效');
+          const result = await liveService.list(store.config());
+          const logo = result.channels.find(item => item.id === id)?.logo;
+          if (!logo) return json(res, 404, { error: '频道没有台标' });
+          const upstream = await iptvRequest(logo, { timeout: 5000, signal: AbortSignal.timeout(6000) });
+          try {
+            if (upstream.statusCode !== 200) return json(res, 404, { error: '台标暂不可用' });
+            const bytes = await readBuffer(upstream, 512 * 1024);
+            const mime = bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' ? 'image/png'
+              : bytes.subarray(0, 3).toString('hex') === 'ffd8ff' ? 'image/jpeg'
+              : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP' ? 'image/webp' : '';
+            if (!mime) return json(res, 415, { error: '不支持的台标格式' });
+            res.writeHead(200, { 'Content-Type': mime, 'Cache-Control': 'private, max-age=21600', 'X-Content-Type-Options': 'nosniff' });
+            return res.end(bytes);
+          } finally { upstream.destroy(); }
+        }
         if (path === '/api/live' && method === 'GET') {
           const result = await liveListing(url.searchParams, { refresh: url.searchParams.get('refresh') === '1' });
           return json(res, 200, url.searchParams.get('verified') === '1'
@@ -608,8 +632,9 @@ export function createApp({ password = process.env.APP_PASSWORD, dataDir = proce
           if (JSON.stringify(snapshot.liveSources) !== JSON.stringify(store.config().liveSources)) throw Object.assign(new Error('直播源已修改，请刷新频道列表'), { status: 409 });
           const channel = result.channels.find(item => item.id === url.searchParams.get('id'));
           const line = Number(url.searchParams.get('line') ?? 0);
-          const stream = liveEpisode(channel, liveLine(channel, line, url.searchParams.get('streamId') ?? undefined));
-          const playback = media.playback({ live: true, programRelays: stream.programRelays, lines: [{ episodes: [stream] }] }, 0, 0);
+          const stream = liveEpisode(liveLine(channel, line, url.searchParams.get('streamId') ?? undefined));
+          const playback = (managedMedia || media).playback({ live: true, lines: [{ episodes: [stream] }] }, 0, 0);
+          if (managedMedia) return json(res, 200, { ...playback, managed: true });
           if (stream.programFeed) return json(res, 200, { ...playback, programFeed: true });
           return json(res, 200, stream.stationFeed ? { ...playback, stationFeed: true } : playback);
         }

@@ -659,30 +659,6 @@ test('pending browse/search responses are rejected when their configured sources
   }
 });
 
-test('only healthy same-channel program mirrors reach both HLS playback and the live transcoder', async t => {
-  const { HUNAN_PROGRAM_URLS: urls } = await import('../lib/live.mjs');
-  const streams = urls.map((url, i) => ({ url, type: 'hls', programFeed: true, status: i === 1 ? 'error' : 'ok' }));
-  streams.push({ url: 'https://other.example/live.m3u8', type: 'hls', stationFeed: true, status: 'ok' });
-  let playback, transcode;
-  const live = { async list() { return { channels: [{ id: 'hunan', streams }] }; }, start() {}, async stop() {} };
-  const { call, login } = await running(t, { live,
-    media: { playback(input) { playback = input; return { type: 'hls', proxyUrl: '/api/media?test' }; } },
-    transcoder: { async start(input) { transcode = input; return { id: 'job' }; }, async stop() {} }
-  });
-  const cookie = await login();
-  const response = await call('/api/live/playback?id=hunan&line=2&programRelays=other', undefined, cookie);
-  assert.equal(response.status, 200);
-  const body = await response.json();
-  assert.equal(body.programFeed, true);
-  assert.equal(body.programRelays, undefined);
-  assert.equal(playback.live, true);
-  assert.deepEqual(playback.programRelays, [urls[2], urls[0]]);
-  const job = await call('/api/transcode/start', { liveId: 'hunan', line: 2, position: 0, speed: 1 }, cookie);
-  assert.equal(job.status, 200);
-  assert.equal(transcode.live, true);
-  assert.deepEqual(transcode.episode.programRelays, [urls[2], urls[0]]);
-});
-
 test('verified live listing omits unverified channels while preserving original playback line indices', async t => {
   const streams = [{ url: 'https://media.example/a.m3u8', status: 'error' }, { url: 'https://media.example/b.m3u8', status: 'ok' }];
   const result = { channels: [{ id: 'ready', streams }, { id: 'unknown', streams: [{ status: 'unknown' }] },

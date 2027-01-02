@@ -165,13 +165,13 @@ function playlist(text, liveProbe = false) {
   throw new Error('HLS 清单没有可用分片');
 }
 
-export function createPlayability({ request = networkRequest, now = Date.now } = {}) {
+export function createPlayability({ request = networkRequest, now = Date.now, validate = validateUrl } = {}) {
   const cache = new Map(), flights = new Map(), queue = [];
   let active = 0;
 
   function identity(episode) {
     if (!['mp4', 'hls'].includes(episode?.type)) throw new Error('仅检测 MP4 / HLS 媒体');
-    return { url: validateUrl(episode.url).href, type: episode.type };
+    return { url: validate(episode.url).href, type: episode.type };
   }
   const keyOf = value => `${value.type}\n${value.url}`;
   const result = (playable, error) => ({ playable, checkedAt: now(), ...(error ? { error: String(error).slice(0, 200) } : {}) });
@@ -202,14 +202,14 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
     const assertTime = scope => { if (expired || Date.now() >= deadline) throw new Error('播放探测超时（8 秒）'); if (scope && (scope.expired || Date.now() >= scope.deadline)) throw new Error('此 HLS 清晰度探测超时'); };
     async function open(url, options = {}, scope) {
       assertTime(scope);
-      const value = validateUrl(url).href;
+      const value = validate(url).href;
       const response = await request(value, { ...options, timeout: Math.max(1, Math.min(deadline, scope?.deadline || deadline) - Date.now()) });
       if (expired || scope?.expired || Date.now() >= (scope?.deadline || deadline)) { response.on('error', () => {}); response.destroy(); assertTime(scope); }
       responses.add(response);
       for (let parent = scope; parent; parent = parent.parent) parent.responses.add(response);
       // 超时销毁的错误由整个探测结果记录；保留监听以避免响应尚未进入读取时的未处理错误。
       response.on('error', () => {});
-      response.finalUrl = validateUrl(response.finalUrl || value).href;
+      response.finalUrl = validate(response.finalUrl || value).href;
       return response;
     }
     function success(response) {
@@ -251,7 +251,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
       const keys = new Map();
       async function hls(url, depth = 0, visited = new Set(), quality, externalAudio = false, scope) {
         if (depth >= 3) throw new Error('HLS 清单嵌套超过 3 层');
-        const requested = validateUrl(url).href;
+        const requested = validate(url).href;
         if (visited.has(requested)) throw new Error('HLS 清单循环引用');
         visited.add(requested);
         const response = await open(requested, {}, scope);
@@ -270,7 +270,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
             let branchTimer;
             try {
               return await Promise.race([
-                hls(validateUrl(new URL(child.uri, base)).href, depth + 1, new Set(visited), child.quality || quality, externalAudio || child.externalAudio, branch),
+                hls(validate(new URL(child.uri, base)).href, depth + 1, new Set(visited), child.quality || quality, externalAudio || child.externalAudio, branch),
                 new Promise((_, reject) => { branchTimer = setTimeout(() => { branch.expired = true; for (const value of branch.responses) value.destroy(new Error('此 HLS 清晰度探测超时')); reject(new Error('此 HLS 清晰度探测超时')); }, Math.max(1, branch.deadline - Date.now())); }),
               ]);
             } catch (error) { lastError = error; assertTime(scope); }
@@ -280,7 +280,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
         }
         async function decode(value, encryption, requireIv, sequence) {
           if (!encryption) return value;
-          const keyUrl = validateUrl(new URL(encryption.URI, base)).href;
+          const keyUrl = validate(new URL(encryption.URI, base)).href;
           if (!keys.has(keyUrl)) keys.set(keyUrl, (await sample(keyUrl, undefined, true, false, scope)).bytes);
           let iv;
           if (encryption.IV) {
@@ -297,7 +297,7 @@ export function createPlayability({ request = networkRequest, now = Date.now } =
         let samples = 0, sampleMs = 0, bytesRead = 0, unstable = false;
         async function checkSample(uri, range, encryption, isMap = false, sequence = data.sequence) {
           const start = Date.now();
-          const value = await sample(validateUrl(new URL(uri, base)).href, range, false, true, scope);
+          const value = await sample(validate(new URL(uri, base)).href, range, false, true, scope);
           const bytes = await decode(value.bytes, encryption, isMap, sequence);
           if (looksHtml(bytes) || !mediaBytes(bytes) || (!mediaType(value.headers) && /^(?:text\/html|application\/(?:json|xml))/i.test(String(value.headers['content-type'] || '')))) throw new Error('分片不是可用音视频内容');
           if (!isMap) { samples++; sampleMs += Math.max(1, Date.now() - start); bytesRead += bytes.length; }

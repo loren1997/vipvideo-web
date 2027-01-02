@@ -1,3 +1,4 @@
+import { IPTV_URL, managerSources } from './iptv.mjs';
 import { isIP } from 'node:net';
 import { validateUrl, isPublicAddress } from './network.mjs';
 import { repairAddress, repairImport } from './import-repair.mjs';
@@ -28,6 +29,10 @@ export function validateConfig(input) {
   if (input.showAdult !== undefined && typeof input.showAdult !== 'boolean') throw badRequest('三级分类显示设置必须是布尔值');
   const result = { showAdult: input.showAdult === true };
   for (const kind of ['sources', 'platforms', 'parsers', 'subscriptions', 'liveSources']) {
+    if (kind === 'liveSources' && IPTV_URL) {
+      result.liveSources = managerSources();
+      continue;
+    }
     const optional = kind === 'subscriptions' || kind === 'liveSources';
     const entries = input[kind] === undefined ? (optional ? [] : undefined) : input[kind];
     const limit = optional ? 20 : 200;

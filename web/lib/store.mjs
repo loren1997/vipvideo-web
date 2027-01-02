@@ -1,3 +1,4 @@
+import { IPTV_URL, managerSources } from './iptv.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -18,19 +19,35 @@ export function createStore(directory, defaults) {
   const getMeta = db.prepare('SELECT value FROM meta WHERE key=?');
   const setMeta = db.prepare('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
   if (!getMeta.get('config')) setMeta.run('config', JSON.stringify(defaults));
-  if (!getMeta.get('builtin-live-sources-v2')) {
-    const current = JSON.parse(getMeta.get('config').value);
-    if (Array.isArray(current.liveSources)) {
-      let managed = {};
-      try { managed = JSON.parse(getMeta.get('source-discovery-v1')?.value || '{}').managed || {}; } catch { /* 损坏的发现记录不参与升级；现有配置仍保留。 */ }
-      const rows = [...current.liveSources];
-      for (const source of defaults.liveSources || []) {
-        if (!['vbskycn-ipv4', 'tvbox-live'].includes(source.id) || rows.length >= 20 || managed[source.url]?.blocked || rows.some(row => row.id === source.id || row.url === source.url)) continue;
-        rows.push(source);
+  if (IPTV_URL && (getMeta.get('iptv-manager-v1')?.value !== IPTV_URL ||
+      JSON.stringify(JSON.parse(getMeta.get('config').value).liveSources) !== JSON.stringify(managerSources()))) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = JSON.parse(getMeta.get('config').value);
+      setMeta.run('config', JSON.stringify({ ...current, liveSources: managerSources() }));
+      db.exec("DELETE FROM meta WHERE key IN ('live-health','live-playlists-v1','builtin-live-sources-v2','iptv-guide-v1')");
+      const saved = getMeta.get('source-discovery-v1')?.value;
+      if (saved) {
+        let discovery;
+        try { discovery = JSON.parse(saved); } catch { discovery = null; }
+        if (discovery && typeof discovery === 'object') {
+          const removed = new Set(Object.keys(discovery.managed || {}).filter(url => discovery.managed[url]?.kind === 'live'));
+          discovery.candidates = (Array.isArray(discovery.candidates) ? discovery.candidates : []).filter(row => {
+            if (row?.kind !== 'live' && !(row?.kind === 'provider' && /电视|IPTV/i.test(row.name))) return true;
+            removed.add(row.url);
+            return false;
+          });
+          for (const url of removed) for (const key of ['managed','backoff','paths','sourceCursor']) delete discovery[key]?.[url];
+          setMeta.run('source-discovery-v1', JSON.stringify(discovery));
+        }
       }
-      if (rows.length !== current.liveSources.length) setMeta.run('config', JSON.stringify({ ...current, liveSources: rows }));
+      setMeta.run('iptv-manager-v1', IPTV_URL);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      db.close();
+      throw error;
     }
-    setMeta.run('builtin-live-sources-v2', '1');
   }
   return {
     meta(key) { return getMeta.get(key)?.value; },
