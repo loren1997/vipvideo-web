@@ -754,6 +754,20 @@ try {
         assert.equal(await p.evaluate(() => document.fullscreenElement === null), true);
         await back(); await focus(card(1)); await key('Enter');
         await p.waitForFunction(() => document.fullscreenElement?.matches('.live-frame'));
+        await tuned(1);
+        // A live playlist can end and reattach on the same fullscreen video.
+        // End state pins the toolbar until the replacement stream plays.
+        await p.locator('.live-frame video').evaluate(video => {
+          video.loop = true;
+          Object.defineProperty(video, 'ended', { configurable: true, value: true });
+          video.dispatchEvent(new Event('ended'));
+          delete video.ended;
+        });
+        const toolbar = p.locator('.live-frame .player-film-controls');
+        await toolbar.waitFor({ state: 'visible' });
+        await p.locator('.live-frame video').dispatchEvent('playing');
+        await toolbar.waitFor({ state: 'hidden', timeout: 5500 });
+        assert.ok(await p.evaluate(() => document.fullscreenElement?.matches('.live-frame')), '直播恢复后自动隐藏控制栏，保留全屏');
         await key('Enter');
         const menu = p.locator('.live-menu[data-kind="channels"] .live-menu-list');
         await menu.locator('button:focus').waitFor();

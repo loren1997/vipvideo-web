@@ -5101,7 +5101,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
     return isFullscreen() || !playbackPaused(current) && !controlsBuffering && !controlsHovered;
   };
   const hideControls = () => {
-    clearTimeout(controlsTimer);
+    clearTimeout(controlsTimer); controlsTimer = undefined;
     if (player !== current || !canHideControls()) return;
     if (filmControls.contains(document.activeElement)) video.focus({ preventScroll: true });
     clearTimeout(controlsTimer);
@@ -5109,7 +5109,7 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   };
   const scheduleControls = () => {
     clearTimeout(controlsTimer);
-    if (player === current && canHideControls()) controlsTimer = setTimeout(hideControls, 3000);
+    controlsTimer = player === current && canHideControls() ? setTimeout(hideControls, 3000) : undefined;
   };
   // Back on a TV is an explicit dismissal, including while paused. A delayed
   // media event or pointerenter from the layout change must not reopen it.
@@ -5217,6 +5217,10 @@ function mountPlayer(current, { muted, volume: initialVolume } = {}) {
   for (const event of ['play', 'pause', 'playing', 'canplay', 'waiting', 'loadstart', 'ended', 'error']) video.addEventListener(event, () => {
     if (event === 'waiting' || event === 'loadstart') controlsBuffering = true;
     else if (event === 'playing' || event === 'canplay' || event === 'ended' || event === 'error') controlsBuffering = false;
+    // A live decoder restart can leave the error toolbar visible with no timer.
+    // Resume hiding only when playback returns, preserving any active deadline.
+    if (event === 'playing' && tvMode && current.live && isFullscreen() && controlsTimer === undefined &&
+        !frame.classList.contains('player-controls-idle')) scheduleControls();
     // Late pause/play and buffering events aren't mouse activity. User actions
     // already wake the controls, including keyboard and remote shortcuts.
     if (isFullscreen() && event !== 'ended' && event !== 'error') return;
