@@ -79,6 +79,28 @@ test('opaque IPTV tokens scope HLS descendants and reject public-to-local refere
   assert.throws(() => play(createMedia(), feed), { status: 403 });
 });
 
+test('manager cast variants and extensionless segments stay behind opaque media references', async () => {
+  const entry = root + 'relay/cctv1.m3u8';
+  const variant = '/ysp-cast/cast/channel-cctv1.m3u8';
+  const segment = '/ysp-cast/media/' + '1a'.repeat(16);
+  const media = createMedia({ managed: true, proxyPath: IPTV_PATH, request: async url => {
+    if (url === entry) return response('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n' + variant);
+    assert.equal(url, new URL(variant, root).href);
+    return response('#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\n' + segment);
+  } });
+  const child = (await manifest(media, play(media, entry).url)).split('\n').at(-1);
+  const chunk = (await manifest(media, child)).split('\n').at(-1);
+  for (const path of [child, chunk]) {
+    assert.ok(path.startsWith(IPTV_PATH + '?token='));
+    assert.doesNotMatch(Buffer.from(getToken(path).split('.')[0], 'base64url').toString(), /ysp-cast|192\.168|cctv1/);
+  }
+  for (const invalid of [segment + '1', segment + '?path=admin', segment.slice(0, -1) + 'z',
+    '/ysp-cast/cast/api/users.m3u8', '/ysp-cast/cast/%2fadmin.m3u8', '/ysp-cast/media/users']) {
+    assert.throws(() => iptvUrl(new URL(invalid, root)), { status: 403 });
+  }
+  assert.throws(() => iptvUrl(new URL(segment, 'http://192.168.10.21:1905/')), { status: 403 });
+});
+
 test('migration removes previous live state once, preserving VOD, favorites and the manager snapshot after restart', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'vipvideo-manager-'));
   t.after(() => rm(dir, { recursive: true, force: true }));

@@ -27,8 +27,10 @@ export function iptvUrl(value) {
   const path = url.pathname;
   const rootChannel = /^\/(?:\d+|[a-z0-9_]+(?:-[a-z0-9_]+)+)$/i;
   const assets = /^\/(?:proxy|relay)\/(?:[\w.-]+\/)*[\w.-]+\.(?:m3u8|ts|m4s|aac|mp4|key|vtt)$/i;
+  // The manager's cast variant uses extensionless MPEG-TS segment IDs.
+  const cast = !url.search && /^\/ysp-cast\/(?:cast\/[\w-]{1,128}\.m3u8|media\/[a-f0-9]{32})$/.test(path);
   const logo = /^\/(?:logo-cache|logo-pack)\/[\p{L}\d_. +()（）-]+\.(?:png|webp|jpe?g)$/iu;
-  if (!rootChannel.test(path) && !assets.test(path) && !logo.test(decodeURIComponent(path))) throw denied();
+  if (!rootChannel.test(path) && !assets.test(path) && !cast && !logo.test(decodeURIComponent(path))) throw denied();
   url.hash = '';
   return url;
 }
